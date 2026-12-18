@@ -275,45 +275,46 @@ def _has_login(addr: str) -> bool:
 def _private_env_file(values: dict) -> str:
     """A file only you can read (in your runtime folder: memory, gone at log-out) holding these settings for a
     command to read when it runs. The same settings always give the same file. "" if it couldn't be written."""
-    import hashlib
     body = "".join(f"{k}={shlex.quote(str(v))}\n" for k, v in sorted(values.items())
                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k))
+    name = hashlib.sha256(body.encode()).hexdigest()[:20] + ".env"
     rt = os.environ.get("XDG_RUNTIME_DIR")
-    # (no runtime folder — cron, some SSH logins: memory (/dev/shm) in a folder of yours, else — someone else made
-    # that folder first — your private settings folder; never in config backups, files older than a day removed)
-    bases = [Path(rt)] if rt and os.path.isdir(rt) else \
+    # (no runtime folder — cron, some SSH logins — or one that can't be written: memory (/dev/shm) in a folder of
+    # yours, else — someone else made that folder first — your private settings folder; never in config backups,
+    # files older than a day removed. Each place is tried in turn until the file is written)
+    bases = ([Path(rt)] if rt and os.path.isdir(rt) else []) + \
         [Path("/dev/shm") / f"backupmanager-{os.getuid()}", CONFIG_DIR / "run"]
     for base in bases:
-        if base == Path(rt or "/nonexistent"):
-            break
         try:
-            base.mkdir(mode=0o700, parents=base.parent == CONFIG_DIR, exist_ok=True)
-            if base.is_symlink() or base.stat().st_uid != os.getuid():
+            if base != Path(rt or "/nonexistent"):
+                base.mkdir(mode=0o700, parents=base.parent == CONFIG_DIR, exist_ok=True)
+                if base.is_symlink() or base.stat().st_uid != os.getuid():
+                    continue
+                os.chmod(base, 0o700)
+                for old in (base / "backupmanager-env").glob("*.env"):
+                    if time.time() - old.stat().st_mtime > 86400:
+                        old.unlink()
+            d = base / "backupmanager-env"
+            d.mkdir(mode=0o700, exist_ok=True)
+            if d.is_symlink() or d.stat().st_uid != os.getuid():
                 continue
-            os.chmod(base, 0o700)
-            for old in (base / "backupmanager-env").glob("*.env"):
-                if time.time() - old.stat().st_mtime > 86400:
-                    old.unlink()
-            break
+            os.chmod(d, 0o700)
+            f = d / name
+            if not f.exists():
+                # (a name of its own: two commands writing the same settings at once never share a half-written file)
+                fd, part = tempfile.mkstemp(dir=d, prefix=".part-")
+                try:
+                    with os.fdopen(fd, "w") as fh:
+                        fh.write(body)
+                    os.replace(part, f)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.unlink(part)
+                    raise
+            return str(f)
         except OSError:
             continue
-    else:
-        return ""
-    d = base / "backupmanager-env"
-    f = d / (hashlib.sha256(body.encode()).hexdigest()[:20] + ".env")
-    try:
-        d.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if d.is_symlink() or d.stat().st_uid != os.getuid():
-            return ""
-        os.chmod(d, 0o700)
-        if not f.exists():
-            fd = os.open(str(f) + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(body)
-            os.replace(str(f) + ".part", f)
-        return str(f)
-    except OSError:
-        return ""
+    return ""
 
 
 def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
@@ -341,6 +342,11 @@ def restic_ctx_cmd(ctx: dict, *args: str) -> list[str]:
                     ["sh", "-c", 'n=$1; shift; while [ "$n" -gt 0 ]; do if [ -r "$1" ]; then set -a; . "$1"; set +a; '
                      'fi; shift; n=$((n-1)); done; exec restic "$@"', "restic-ctx", str(len(files)), *files,
                      *ctx.get("flags", []), *args])
+        # (never on to the plain command below: that would put the login where `ps` and the logs show it)
+        return ["sh", "-c", 'printf "%s\\n" "$1" >&2; exit 1', "refused",
+                "Not run: this repository's login couldn't be put in a private file (your runtime folder, /dev/shm "
+                "and the settings folder couldn't be written), and it never goes on a command line, where others "
+                "could see it. Free some space or check those folders' permissions, then try again."]
     if ctx.get("env_file"):
         env += [f"{k}={v}" for k, v in (ctx.get("env") or {}).items() if k in RESTIC_CTX_PLAIN_ENV]
         # (root's commands: the login file never decides the password, the repository or the cache — what was set

@@ -16,6 +16,23 @@ def quiet(monkeypatch):
     monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
 
 
+@pytest.fixture(autouse=True)
+def no_alerts_set_up():
+    """Start clean: no alert address left by another test in this worker's home folder (one there means "alerts are set
+    up": nothing is asked, and a run waits minutes on an address that's gone)."""
+    kept = {}
+    for f in (BM.NOTIFY_SECRETS, BM.DISCORD_CHANNELS_DIR):
+        if f.exists():
+            kept[f] = f.with_name(f.name + ".kept-by-test")
+            f.rename(kept[f])
+    try:
+        yield
+    finally:
+        for f, k in kept.items():
+            shutil.rmtree(f) if f.is_dir() else f.unlink(missing_ok=True)
+            k.rename(f)
+
+
 def _saved(app, label="docs", **more):
     job = {"id": f"who-{label}", "label": label, "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual", **more}
     app._sync_saved(job, True, "saved", [], "", False, True)
@@ -83,9 +100,19 @@ def test_a_syncs_alert_reaches_the_desktop(tmp_path, quiet):
         assert n, "the script's PATH line wasn't found: not run"
         s.write_text(text)
         env = {"HOME": os.environ["HOME"], "PATH": f"{bins}:/usr/bin:/bin"}      # (as from a timer: no desktop of its own)
-        r = subprocess.run(["bash", job["script_path"]], env=env, capture_output=True, text=True, timeout=120)
+        p = subprocess.Popen(["bash", job["script_path"]], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            out, err = p.communicate(timeout=120)
+        except subprocess.TimeoutExpired:                           # (say what it was waiting on, then stop it)
+            ps = subprocess.run(["ps", "-eo", "pid,ppid,etime,wchan:20,args"], capture_output=True, text=True).stdout
+            p.kill()
+            out, err = p.communicate()
+            pytest.fail(f"the sync script didn't end in 120 s:\n{out}{err}\n{ps}")
+        r = subprocess.CompletedProcess(p.args, p.returncode, out, err)
         assert r.returncode == 3, r.stdout + r.stderr
         text = said.read_text()
-        assert "Sync Skipped" in text and "who-desk" in text and text.startswith("unix:path=/run/user/"), text
+        assert "Sync Skipped" in text and "who-desk" in text, text
+        bus = f"/run/user/{os.getuid()}/bus"                         # (behind the wall there's no desktop session to find)
+        assert text.startswith(f"unix:path={bus}|" if os.path.exists(bus) else "|"), text
     finally:
         BM.STATE_FILE.write_bytes(before) if before is not None else BM.STATE_FILE.unlink(missing_ok=True)

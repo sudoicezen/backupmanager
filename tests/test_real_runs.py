@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import load_bm
+from conftest import load_bm, needs_root_owned_system
 
 BM = load_bm()
 
@@ -5475,6 +5475,7 @@ def test_restic_hold_ends_after_30_days_and_thins_after_three(tmp_path):
     assert not held() and not BM.held_backups(job) and all(sorted(x["tags"]) == ["backupmanager", "hold30"] for x in snaps()), (out[-900:], [x["tags"] for x in snaps()])
 
 
+@needs_root_owned_system      # (the ACL names 'nobody': no such account inside a user namespace)
 def test_extra_details_survive_rsync_and_tar(tmp_path):
     """Upgrades: hard links, ACLs and extended attributes, when chosen."""
     if not all(shutil.which(x) for x in ("rsync", "setfacl", "setfattr")) or not BM.keeps_extra([str(tmp_path)]):

@@ -402,7 +402,7 @@ def test_unit_finds_a_script_with_a_dollar_in_its_path(tmp_path):
     unit.write_text(svc)
     r = subprocess.run(["systemd-analyze", "--user", "verify", str(unit)], capture_output=True, text=True, timeout=60,
                        env={**os.environ, "XDG_RUNTIME_DIR": str(tmp_path), "LC_ALL": "C"})
-    if "Failed to initialize manager" in r.stderr:
+    if "Failed to initialize manager" in r.stderr or "Failed to connect to system bus" in r.stderr:
         pytest.skip("systemd-analyze can't work here")
     assert "not executable" not in r.stderr and "No such file" not in r.stderr, r.stderr
 

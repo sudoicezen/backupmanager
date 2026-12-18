@@ -5,7 +5,7 @@ import re
 
 import pytest
 
-from conftest import load_bm
+from conftest import ROOT_OWNS_SYSTEM, load_bm
 
 BM = load_bm()
 VIEWS = sorted(BM.VIEW_TO_CATEGORY)
@@ -645,11 +645,11 @@ def test_review5_fixes(tmp_path, monkeypatch):
                                                              "mode": "oneway", "trigger": "cron-root"})
     assert f'RCLONE_CONFIG="{BM.ROOT_RCLONE_CONFIG}"' in sh and str(BM.rclone_config_path()) not in sh
     assert 'if [[ "1" == 1 ]]; then' in sh and subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
-    assert BM.root_safe_dir("/usr/bin") and not BM.root_safe_dir(str(tmp_path))
+    assert (BM.root_safe_dir("/usr/bin") or not ROOT_OWNS_SYSTEM) and not BM.root_safe_dir(str(tmp_path))
     d = {"name": "p", "rclone_conf": str(BM.HOME / ".config" / "rclone" / "rclone.conf")}
     assert BM.br_rclone_conf(d) == str(BM.BR_SECRET_DIR / "p.rclone.conf")
     # (the strict rule: a real root file in root's folders is used directly; one that isn't there gets root's copy)
-    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/passwd"}) == "/etc/passwd"
+    assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/passwd"}) == "/etc/passwd" or not ROOT_OWNS_SYSTEM
     assert BM.br_rclone_conf({"name": "p", "rclone_conf": "/etc/backrest-missing/rclone.conf"}) == \
         str(BM.BR_SECRET_DIR / "p.rclone.conf")
     # VM restore: the copy goes next to the disk first; the current disk is kept under a name of its own each time
@@ -774,8 +774,16 @@ def test_tier1_ssh_firewall_fstab_cfgbak(tmp_path, monkeypatch):
     assert BM._ufw_rule_is_ssh("2222/tcp  LIMIT IN  Anywhere  # SSH", ["2222"])
     assert BM._ufw_rule_is_ssh("OpenSSH  ALLOW IN  Anywhere", [])
     assert not BM._ufw_rule_is_ssh("12222/tcp  ALLOW IN  Anywhere", ["2222"])
-    cp = next(x for x in BM.ssh_mux_options() if x.startswith("ControlPath="))
-    assert not cp.startswith("ControlPath=/tmp/")
+    # (a private runtime folder with a short name, as /run/user/1000 is: the sockets go there, not in a shared temp folder.
+    # The tests' own runtime folder is too long for ssh, so the app rightly uses its private one under /tmp instead)
+    import tempfile
+    rt = BM.Path(tempfile.mkdtemp(prefix="r"))
+    monkeypatch.setattr(BM, "_RUNTIME_DIR", rt)
+    try:
+        cp = next(x for x in BM.ssh_mux_options() if x.startswith("ControlPath="))
+        assert cp.startswith(f"ControlPath={rt}/") or len(str(rt)) > 30, cp
+    finally:
+        rt.rmdir()
     fst = tmp_path / "fstab"
     fst.write_text("UUID=a / ext4 defaults 0 1\n")
     monkeypatch.setattr(BM, "FSTAB_PATH", fst)
@@ -7002,6 +7010,9 @@ def test_alerts_work_without_the_app(tmp_path, monkeypatch):
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    # (this worker's later tests share the home folder: a webhook left pointing at this server, gone afterwards, made
+    # a later sync's alert wait minutes on curl's retries)
+    kept = {f: f.read_bytes() if f.exists() else None for f in (BM.NOTIFY_SECRETS, BM.STATE_FILE)}
     try:
         outbox = tmp_path / "outbox"
         monkeypatch.setattr(BM, "OUTBOX_BASE", outbox)
@@ -7027,6 +7038,8 @@ def test_alerts_work_without_the_app(tmp_path, monkeypatch):
         assert "n1.json" in json.loads(BM.OUTBOX_SEEN.read_text())["done"]
     finally:
         srv.shutdown()
+        for f, b in kept.items():
+            f.write_bytes(b) if b is not None else f.unlink(missing_ok=True)
     hook = BM.notify_hook_line()
     assert str(BM.ALERT_BIN) in hook and "BM_ALERTS_SENT=1" in hook
     assert subprocess.run(["bash", "-n"], input="TITLE=a; " + hook, text=True).returncode == 0

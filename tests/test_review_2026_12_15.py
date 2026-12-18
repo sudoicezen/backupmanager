@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from conftest import load_bm
+from conftest import load_bm, needs_root_owned_system
 
 BM = load_bm()
 ROOT = BM.Path(__file__).resolve().parents[1]
@@ -447,6 +447,7 @@ def test_round5_cycle1_fixes(tmp_path, monkeypatch):
     assert own.exists()
 
 
+@needs_root_owned_system
 def test_root_files_decided_as_root(tmp_path, monkeypatch):
     """Round 5 cycle 2 (the root-files loop): whether root may use a file directly is asked of root — a /root path
     that leads into a home folder gets a copy; root's own (root's folders all the way) is used directly; nothing
@@ -529,6 +530,7 @@ def test_hand_made_kept_folders_follow_the_rules(tmp_path):
 
 
 
+@needs_root_owned_system
 def test_root_files_strict_rule(tmp_path):
     """The owner's strict rule (round 6): a link on the way to a file root would use — even one leading to a root-owned
     file — or a missing file means root's own copy; a key file a config names that's missing is said (never left
@@ -2223,6 +2225,7 @@ def test_root_steps_at_merge_save_and_decline(monkeypatch):
     _in_app(check)
 
 
+@needs_root_owned_system
 def test_a_yes_for_root_is_for_one_job(monkeypatch):
     """Third review, 1: a second new root sync with the same command wasn't asked about, and was saved without its steps."""
     if not BM.shutil.which("rsync"):

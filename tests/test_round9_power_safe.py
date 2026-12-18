@@ -334,7 +334,7 @@ def test_a_run_is_ok_once_its_on_the_disk(tmp_path, monkeypatch, mode, tool):
     # nothing to copy: no disk is woken for it
     log.write_text("")
     assert s.run() == 0, s.out
-    assert "-f" not in log.read_text()
+    assert not [x for x in log.read_text().splitlines() if x.startswith("-f")], log.read_text()   # (not "-f" anywhere: a temp folder's random name can hold it)
 
 
 def test_a_disk_that_never_answers(tmp_path, monkeypatch):

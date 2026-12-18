@@ -264,6 +264,10 @@ def test_the_app_knows_the_restore_script_was_cut_off(tmp_path, monkeypatch):
         async def go():
             app = BM.BackupManagerApp()
             said = []
+            # (the app looks again by itself 4 s after it starts: on a slow run that lands inside this test, a third
+            # warning, right but not one of the calls counted here)
+            timer = app.set_timer
+            app.set_timer = lambda delay, cb=None, *a, **k: None if cb == app._after_restore_script else timer(delay, cb, *a, **k)
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause()
                 monkeypatch.setattr(app, "_result", lambda t, ok, x: said.append((t, ok, x)))

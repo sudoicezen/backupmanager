@@ -671,7 +671,10 @@ def deliver_outbox(state: dict, budget: float | None = None) -> int:
                         json.dump({"done": done, "ck": ck, "part": part, "first": first}, fh)
                     os.replace(tmp, where)
                     if where == OUTBOX_SEEN:
-                        spare.unlink(missing_ok=True)
+                        # (only tidying: the list IS saved. A runtime folder that can't be written made this fail, and
+                        # delivery stopped after each note as if nothing could be remembered)
+                        with contextlib.suppress(OSError):
+                            spare.unlink(missing_ok=True)
                     return True
                 except OSError:
                     if tmp:

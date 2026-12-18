@@ -16,8 +16,15 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+# In a user namespace (the test wall) root's files show as "nobody" and / as yours: a check that a folder is root's
+# own can't pass there. Everywhere else (CI, a plain run) these tests run as always.
+ROOT_OWNS_SYSTEM = os.stat("/usr").st_uid == 0 and os.stat("/").st_uid == 0
+needs_root_owned_system = pytest.mark.skipif(not ROOT_OWNS_SYSTEM, reason="root's files don't show as root's here (a user namespace)")
 _HOME = tempfile.mkdtemp(prefix="bm-test-home-")
 os.environ["HOME"] = _HOME
+# (the runtime folder too: private login files and the outbox's spare copy go there — never into this computer's own)
+os.environ["XDG_RUNTIME_DIR"] = str(Path(_HOME) / ".run")
+(Path(_HOME) / ".run").mkdir(mode=0o700)
 os.environ.pop("SSH_CONNECTION", None)
 (Path(_HOME) / ".config" / "backupmanager").mkdir(parents=True, exist_ok=True)
 

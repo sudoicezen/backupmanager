@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A login that can't be kept private stops the command (decided 2026-12-17)](#a-login-that-cant-be-kept-private-stops-the-command-decided-2026-12-17)
 - [A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)](#a-backups-folders-are-looked-at-again-after-it-and-a-mirrors-count-must-be-whole-decided-2026-12-17)
 - [A new password is typed twice (decided 2026-12-17)](#a-new-password-is-typed-twice-decided-2026-12-17)
 - [The second full review: what was decided while fixing it (decided 2026-12-17)](#the-second-full-review-what-was-decided-while-fixing-it-decided-2026-12-17)
@@ -110,6 +111,17 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A login that can't be kept private stops the command (decided 2026-12-17)
+
+Planned for the next release. Found by the test wall, whose runtime folder couldn't be written.
+
+- Your own restic commands read a repository's login (cloud keys, an address with its password) from a private file. When that file
+  couldn't be written, the command went ahead with the login on its command line, where `ps`, sudo's log and the activity log show it.
+- Now every safe place is tried in turn (the runtime folder, then `/dev/shm`, then the private settings folder), and if none can be
+  written the command doesn't run and says why. No override: a typed "I agree" would still put the secret where every user on the
+  computer can read it, and freeing space or fixing a folder's permissions is the way out. Nothing changes for anyone whose runtime
+  folder works, which is nearly everyone.
 
 ## A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)
 

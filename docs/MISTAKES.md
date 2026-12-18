@@ -16,6 +16,7 @@ Ids are findings in the reviews of December 2026.
 | Two names for one place don't match | `/srv/repo` and `local:/srv/repo`, links, a slash at the end | compare with the shared function (`repo_key`), never with `==` |
 | A folder right under `/`, or named like its parent | `/home` in Btrfs replication, `/data/nas/data` in tar | try both with every path rule |
 | A warning that never ends, or comes when nothing is wrong | two-way syncs held after a change of time zone | for each warning: what ends it? what harmless thing sets it off? |
+| A test leaves a setting in the worker's shared home folder; a later test there trips on it | a webhook left pointing at a stopped server: a sync test waited minutes on curl's retries, and "who should hear" wasn't asked (alerts looked set up) | put back what you change in the home folder (`finally`); a test that depends on a setting starts from a clean one |
 | Found, noted, not fixed, found again | ST-16, ST-18, LA-18, RN-27 | every finding ends as fixed, decided against with the reason, or on the open list |
 
 ## Before a fix

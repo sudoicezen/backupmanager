@@ -15890,6 +15890,12 @@ def sync_job_tag(job: dict) -> str:
     return hashlib.md5(f"{job.get('id', '')} {os.uname().nodename}".encode()).hexdigest()[:6]
 
 
+def kept_inside(side: str) -> str:
+    """A sync side's own .backupmanager-kept folder — one rule for every place that names it ('gdrive:' → 'gdrive:.backupmanager-kept':
+    a whole remote has no '/' to add, and 'gdrive:/x' would be another folder)."""
+    return side + ".backupmanager-kept" if side.endswith(":") else side.rstrip("/") + "/.backupmanager-kept"
+
+
 def sync_kept_locations(job: dict) -> list[str]:
     """Where a sync keeps copies it didn't throw away — the same places its script uses, for EVERY destination
     (round 6: only the first was looked at): a mirror / copy inside each Path 2 (.backupmanager-kept); a two-way
@@ -15901,7 +15907,7 @@ def sync_kept_locations(job: dict) -> list[str]:
             if d.startswith("/"):
                 out.append(d.rstrip("/") + "/.backupmanager-kept")
             elif ":" in d and job.get("tool", "rclone") == "rclone":   # (rsync over SSH: not listed from here)
-                out.append(d + ".backupmanager-kept" if d.endswith(":") else d.rstrip("/") + "/.backupmanager-kept")
+                out.append(kept_inside(d))
         return out
     src = job.get("source", "")
     for d in dests:
@@ -15922,7 +15928,7 @@ def sync_kept_locations(job: dict) -> list[str]:
                 if p:
                     dd, b = os.path.dirname(p), os.path.basename(p)
                     out.append(f"{r}:{a}{dd + '/' if dd else ''}.backupmanager-kept/{b}")
-                out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+                out.append(kept_inside(side))
     return list(dict.fromkeys(out))
 
 
@@ -15938,7 +15944,7 @@ def sync_kept_folders(job: dict, state: dict | None = None) -> list[dict]:
     for o in (state or {}).get("syncs") or []:
         if isinstance(o, dict) and o.get("id") != job.get("id"):
             shared.update(sync_kept_locations(o))
-    sides = {(s.rstrip("/") + "/.backupmanager-kept") for s in [job.get("source", ""), *sync_dests(job)] if s} \
+    sides = {kept_inside(s) for s in [job.get("source", ""), *sync_dests(job)] if s} \
         if job.get("mode") == "bisync" else set()
     for loc in sync_kept_locations(job):
         if loc.startswith("/"):
@@ -18663,6 +18669,17 @@ bm_back_hold() {   # TAG DAYS, the lines (bm_since_lines) on stdin → 0: no fil
     (( $2 < 0 )) && return 1
     (( $2 > 0 )) && HT+=(--add "bm-until-$(date -d "$2 days" +%Y%m%d)")
     for ID in "${!HOLD[@]}"; do restic "${BM_RF[@]}" "${RL[@]}" tag "${HT[@]}" "$ID" </dev/null >>"${RUN_LOG:-/dev/null}" 2>&1 || RC=2; done
+    # (restic gives a snapshot a new id when its tags change: the alert names the ids that are there now — found again by their time.
+    # It named the old ones, which no list showed any more)
+    local AFTER NID
+    if AFTER=$(bm_snap_times "$1" </dev/null); then
+        BACK_IDS=""
+        for ID in "${!HOLD[@]}"; do
+            T=$(awk -F'\t' -v id="$ID" '$2 == id { print $1; exit }' <<<"$LIST")
+            NID=$(awk -F'\t' -v t="$T" '$1 == t { print $2; exit }' <<<"$AFTER")
+            NID="${NID:-$ID}"; BACK_IDS+="${BACK_IDS:+ }${NID:0:8}"
+        done
+    fi
     return $RC
 }
 bm_clock_odd() {   # stdin: the tool's own JSON list → the newest one dated after now (10 minutes' grace), as "id date"; else nothing
@@ -49707,6 +49724,12 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
         lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
                      + ("" if (a.get("limits") or {}).get("auto_unlock") else f" ('{b['name']}' had it on)") + ".")
+    lost = [w for k, w in (("check", "scheduled repository check"), ("drill", "monthly restore drill"))
+            if (b.get(k) or {}).get("enabled") and not (a.get(k) or {}).get("enabled")]
+    if lost:   # (they're 'b's own: they go with it — a safety net that stopped without a word)
+        lines.append(f"⚠️ '{b['name']}'s {' and '.join(lost)} stop{'s' if len(lost) == 1 else ''} with it — '{a['name']}' has "
+                     f"{'none' if len(lost) == 1 else 'neither'}. Turn {'it' if len(lost) == 1 else 'them'} on for '{a['name']}' "
+                     "afterwards to keep checking these destinations.")
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")
@@ -61916,9 +61939,17 @@ class BackupManagerApp(App):
         kind = ctx["kind"]
         what = f"the whole backup {snap.get('short_id', '')}" if path is None else \
             f"{'folder' if is_dir else 'file'} {path}"
+        others = []
+        if kind == "kopia" and path is None:
+            # (Kopia keeps one snapshot per folder: "the whole backup" was one folder of a job with several — the rest stayed lost)
+            mine = (snap.get("paths") or [""])[0]
+            what = f"the backup {snap.get('short_id', '')} of {escape_markup(mine)}"
+            others = [s for s in ctx.get("sources") or [] if s.rstrip("/") != mine.rstrip("/")]
         stamp = (snap.get("time", "")[:16] or "x").replace(":", "").replace("T", "-")
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
+            *([{"kind": "note", "value": "⚠️ Kopia keeps a snapshot per folder: this restores only this one. This job also backs up "
+                + ", ".join(escape_markup(o) for o in others) + " — restore each from its own newest snapshot in the list."}] if others else []),
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
              "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},
@@ -63689,6 +63720,11 @@ class BackupManagerApp(App):
                 odd = links_on_the_way(dest) if root and v["where"] == "original" else []
                 if odd:
                     return 1, f"{'; '.join(odd)}. Root doesn't write through a link: restore into a separate folder, and copy from there."
+                if v["where"] == "original" and not os.path.isdir(os.path.dirname(dest)):
+                    # (its whole folder was deleted too: made again first — cp can't, and this is when the file is needed most)
+                    rc, out = _run_quiet(sudo + ["mkdir", "-p", "--", os.path.dirname(dest)], timeout=60)
+                    if rc != 0:
+                        return rc, f"Its folder {os.path.dirname(dest)} is gone and can't be made again: {out.strip()[-200:]}. Nothing was copied."
                 rc, out = _run_quiet(sudo + ["cp", "-a", *(["--remove-destination"] if root else []), *(["-T"] if m["type"] == "dir" else []),
                                              "--", m["src"], dest], timeout=3600)
                 unsafe = on_disk_problem(dest, root) if rc == 0 else ""

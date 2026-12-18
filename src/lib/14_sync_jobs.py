@@ -4831,6 +4831,12 @@ def sync_job_tag(job: dict) -> str:
     return hashlib.md5(f"{job.get('id', '')} {os.uname().nodename}".encode()).hexdigest()[:6]
 
 
+def kept_inside(side: str) -> str:
+    """A sync side's own .backupmanager-kept folder — one rule for every place that names it ('gdrive:' → 'gdrive:.backupmanager-kept':
+    a whole remote has no '/' to add, and 'gdrive:/x' would be another folder)."""
+    return side + ".backupmanager-kept" if side.endswith(":") else side.rstrip("/") + "/.backupmanager-kept"
+
+
 def sync_kept_locations(job: dict) -> list[str]:
     """Where a sync keeps copies it didn't throw away — the same places its script uses, for EVERY destination
     (round 6: only the first was looked at): a mirror / copy inside each Path 2 (.backupmanager-kept); a two-way
@@ -4842,7 +4848,7 @@ def sync_kept_locations(job: dict) -> list[str]:
             if d.startswith("/"):
                 out.append(d.rstrip("/") + "/.backupmanager-kept")
             elif ":" in d and job.get("tool", "rclone") == "rclone":   # (rsync over SSH: not listed from here)
-                out.append(d + ".backupmanager-kept" if d.endswith(":") else d.rstrip("/") + "/.backupmanager-kept")
+                out.append(kept_inside(d))
         return out
     src = job.get("source", "")
     for d in dests:
@@ -4863,7 +4869,7 @@ def sync_kept_locations(job: dict) -> list[str]:
                 if p:
                     dd, b = os.path.dirname(p), os.path.basename(p)
                     out.append(f"{r}:{a}{dd + '/' if dd else ''}.backupmanager-kept/{b}")
-                out.append(f"{side}.backupmanager-kept" if side.endswith(":") else f"{side.rstrip('/')}/.backupmanager-kept")
+                out.append(kept_inside(side))
     return list(dict.fromkeys(out))
 
 
@@ -4879,7 +4885,7 @@ def sync_kept_folders(job: dict, state: dict | None = None) -> list[dict]:
     for o in (state or {}).get("syncs") or []:
         if isinstance(o, dict) and o.get("id") != job.get("id"):
             shared.update(sync_kept_locations(o))
-    sides = {(s.rstrip("/") + "/.backupmanager-kept") for s in [job.get("source", ""), *sync_dests(job)] if s} \
+    sides = {kept_inside(s) for s in [job.get("source", ""), *sync_dests(job)] if s} \
         if job.get("mode") == "bisync" else set()
     for loc in sync_kept_locations(job):
         if loc.startswith("/"):

@@ -771,6 +771,12 @@ def merge_plan_text(a: dict, b: dict, schedule: str, excl_mode: str, mode: str, 
     if (a.get("limits") or {}).get("auto_unlock") or (b.get("limits") or {}).get("auto_unlock"):
         lines.append("Always unlock: on — stale locks are removed on every destination before it's backed up"
                      + ("" if (a.get("limits") or {}).get("auto_unlock") else f" ('{b['name']}' had it on)") + ".")
+    lost = [w for k, w in (("check", "scheduled repository check"), ("drill", "monthly restore drill"))
+            if (b.get(k) or {}).get("enabled") and not (a.get(k) or {}).get("enabled")]
+    if lost:   # (they're 'b's own: they go with it — a safety net that stopped without a word)
+        lines.append(f"⚠️ '{b['name']}'s {' and '.join(lost)} stop{'s' if len(lost) == 1 else ''} with it — '{a['name']}' has "
+                     f"{'none' if len(lost) == 1 else 'neither'}. Turn {'it' if len(lost) == 1 else 'them'} on for '{a['name']}' "
+                     "afterwards to keep checking these destinations.")
     if kind == "tar" and (a.get("compression") != b.get("compression")):
         lines.append(f"Compression: '{a['name']}'s ({a.get('compression', 'zstd')}) from now on — old archives keep "
                      "theirs and still restore.")

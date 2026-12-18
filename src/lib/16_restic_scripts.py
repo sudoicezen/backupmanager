@@ -701,6 +701,17 @@ bm_back_hold() {   # TAG DAYS, the lines (bm_since_lines) on stdin → 0: no fil
     (( $2 < 0 )) && return 1
     (( $2 > 0 )) && HT+=(--add "bm-until-$(date -d "$2 days" +%Y%m%d)")
     for ID in "${!HOLD[@]}"; do restic "${BM_RF[@]}" "${RL[@]}" tag "${HT[@]}" "$ID" </dev/null >>"${RUN_LOG:-/dev/null}" 2>&1 || RC=2; done
+    # (restic gives a snapshot a new id when its tags change: the alert names the ids that are there now — found again by their time.
+    # It named the old ones, which no list showed any more)
+    local AFTER NID
+    if AFTER=$(bm_snap_times "$1" </dev/null); then
+        BACK_IDS=""
+        for ID in "${!HOLD[@]}"; do
+            T=$(awk -F'\t' -v id="$ID" '$2 == id { print $1; exit }' <<<"$LIST")
+            NID=$(awk -F'\t' -v t="$T" '$1 == t { print $2; exit }' <<<"$AFTER")
+            NID="${NID:-$ID}"; BACK_IDS+="${BACK_IDS:+ }${NID:0:8}"
+        done
+    fi
     return $RC
 }
 bm_clock_odd() {   # stdin: the tool's own JSON list → the newest one dated after now (10 minutes' grace), as "id date"; else nothing

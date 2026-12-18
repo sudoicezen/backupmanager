@@ -429,3 +429,31 @@ def test_a_new_job_inherits_none_of_the_new_notes(tmp_path):
         (tmp_path / f".j.{n}").write_text("x")
     BM.forget_job_notes(tmp_path, "j")
     assert not list(tmp_path.iterdir())
+
+
+def test_the_alert_names_the_kept_backups_by_the_ids_they_have_now(box):
+    """r2-backrest-10: the backup from before is marked to be kept with a tag — and restic gives a snapshot a new id when its
+    tags change. The alert named the old id, which no list shows: 'get files back from it' led nowhere."""
+    import re
+    tmp, src, pw = box
+    usb, away = tmp / "usb", tmp / "away"
+    usb.mkdir()
+    for i in range(6):
+        (usb / f"pic-{i}.jpg").write_text(f"{i}")
+    (src / "doc.txt").write_text("x")
+    job, script = make("restic", "r8ids", box, sources=[str(src), str(usb)])
+    run(script)
+    usb.rename(away)
+    (src / "more.txt").write_text("more")
+    run(script)
+    away.rename(usb)
+    for i in range(5):
+        (usb / f"pic-{i}.jpg").unlink()
+    out = run(script)
+    m = re.search(r"The backup from before \(([0-9a-f ]+)\)", out)
+    assert m, out[-2000:]
+    env = {**os.environ, "RESTIC_REPOSITORY": job["repo"], "RESTIC_PASSWORD_FILE": str(pw)}
+    ids = [x["id"] for x in json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True,
+                                                       timeout=120).stdout)]
+    for short in m.group(1).split():
+        assert any(i.startswith(short) for i in ids), (short, ids)

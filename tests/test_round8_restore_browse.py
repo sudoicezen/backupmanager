@@ -565,3 +565,20 @@ def test_a_snapshot_copy_into_a_folder_that_cant_be_made(monkeypatch, tmp_path):
     app.set_status = lambda *_a: None
     got["forms"].pop()[1]({"where": "folder", "target": str(tmp_path / "file" / "sub")})
     assert got["results"] and not got["results"][0][0] and "can't be made" in got["results"][0][1]
+
+
+def test_a_snapshot_copy_back_to_where_its_whole_folder_was_deleted(monkeypatch, tmp_path):
+    """r2-app-c-7: 'The original location' went straight to cp — with the whole folder deleted too, cp failed: exactly when the
+    file was needed most. Its folder is made again first."""
+    put(tmp_path / "snap" / "a")
+    gone = tmp_path / "Documents" / "Taxes 2025"
+    app = BM.BackupManagerApp()
+    got = catch(app, monkeypatch)
+    monkeypatch.setattr(app, "_markers_after_restore", lambda *a: None)
+    app._ff_restore({"kind": "fs"}, {"path": str(gone / "a"), "src": str(tmp_path / "snap" / "a"), "type": "file",
+                                     "snap": {"id": "s", "short_id": "s", "time": ""}})
+    app._in_background = lambda work, done, *_a: done(work())
+    app.set_status = lambda *_a: None
+    got["forms"].pop()[1]({"where": "original", "target": ""})
+    assert got["results"] and got["results"][0][0], got["results"]
+    assert (gone / "a").read_bytes() == (tmp_path / "snap" / "a").read_bytes()

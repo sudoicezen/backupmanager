@@ -555,6 +555,11 @@
                 odd = links_on_the_way(dest) if root and v["where"] == "original" else []
                 if odd:
                     return 1, f"{'; '.join(odd)}. Root doesn't write through a link: restore into a separate folder, and copy from there."
+                if v["where"] == "original" and not os.path.isdir(os.path.dirname(dest)):
+                    # (its whole folder was deleted too: made again first — cp can't, and this is when the file is needed most)
+                    rc, out = _run_quiet(sudo + ["mkdir", "-p", "--", os.path.dirname(dest)], timeout=60)
+                    if rc != 0:
+                        return rc, f"Its folder {os.path.dirname(dest)} is gone and can't be made again: {out.strip()[-200:]}. Nothing was copied."
                 rc, out = _run_quiet(sudo + ["cp", "-a", *(["--remove-destination"] if root else []), *(["-T"] if m["type"] == "dir" else []),
                                              "--", m["src"], dest], timeout=3600)
                 unsafe = on_disk_problem(dest, root) if rc == 0 else ""

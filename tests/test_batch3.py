@@ -687,3 +687,38 @@ def test_disk_health_reads_ext4s_own_error_count(bm, tmp_path):
     (sysd / "sdz1" / "errors_count").write_text("0\n")
     out = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True, timeout=60, env=env).stdout
     assert "ext4" not in out, out
+
+
+def test_a_two_way_sync_with_a_whole_remote_finds_its_deleted_and_replaced_folders(bm, monkeypatch):
+    """r2-sync-3-10: with 'gdrive:' as a side, the deleted-/replaced-<date> folders were looked for in 'gdrive:/.backupmanager-kept'
+    and never matched — the kept copies of 'apply the deletion' / 'bring them back' couldn't be found or cleaned up."""
+    job = {"id": "w", "source": "/data/w", "dest": "gdrive:", "dests": ["gdrive:"], "mode": "bisync", "tool": "rclone"}
+    monkeypatch.setattr(bm, "_run_quiet", lambda argv, **k: (0, "deleted-2026-12-01_101010/\n") if argv[-1] == "gdrive:.backupmanager-kept"
+                        else (0, ""))
+    got = bm.sync_kept_folders(job, {"syncs": [job]})
+    assert [f["path"] for f in got] == ["gdrive:.backupmanager-kept/deleted-2026-12-01_101010"], got
+
+
+def test_merging_says_when_the_other_jobs_check_and_drill_stop(bm):
+    """r2-tools-doctor-9: b's scheduled check and restore drill went away with it; the merge plan said nothing."""
+    a = {"name": "docs", "repo": "/r/a", "password_file": "/p"}
+    b = {"name": "photos", "repo": "/r/b", "password_file": "/p", "check": {"enabled": True}, "drill": {"enabled": True}}
+    t = bm.merge_plan_text(a, b, "daily", "union", "backup")
+    assert "'photos's scheduled repository check and monthly restore drill stop with it" in t, t
+    assert "stop" not in bm.merge_plan_text({**a, "check": {"enabled": True}, "drill": {"enabled": True}}, b, "daily", "union", "backup").split("removed")[0].split("Notifications")[1]
+
+
+def test_kopias_whole_snapshot_restore_says_it_is_one_folder_of_several(bm, monkeypatch):
+    """x-journeys-6: Kopia keeps a snapshot per folder; 'Restore Whole Snapshot' said 'the whole backup' and restored one folder
+    of a two-folder job — after losing everything, the other folder stayed lost without a word."""
+    app = bm.BackupManagerApp()
+    shown = []
+    monkeypatch.setattr(app, "push_screen", lambda scr, *a, **k: shown.append(scr))
+    ctx = {"kind": "kopia", "name": "home", "sources": ["/data/Photos [2024]", "/data/Docs"]}
+    app._engine_restore(ctx, {"short_id": "k1", "time": "2026-12-18T10:00", "paths": ["/data/Photos [2024]"]}, None, True)
+    notes = " ".join(f.get("value", "") for f in shown[-1].fields if f.get("kind") == "note")
+    assert "the whole backup" not in notes and "of /data/Photos \\[2024]" in notes, notes
+    assert "only this one" in notes and "/data/Docs" in notes, notes
+    shown.clear()
+    app._engine_restore({**ctx, "sources": ["/data/Photos [2024]"]}, {"short_id": "k1", "time": "", "paths": ["/data/Photos [2024]"]}, None, True)
+    assert "only this one" not in " ".join(f.get("value", "") for f in shown[-1].fields if f.get("kind") == "note")

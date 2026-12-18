@@ -260,9 +260,17 @@
         kind = ctx["kind"]
         what = f"the whole backup {snap.get('short_id', '')}" if path is None else \
             f"{'folder' if is_dir else 'file'} {path}"
+        others = []
+        if kind == "kopia" and path is None:
+            # (Kopia keeps one snapshot per folder: "the whole backup" was one folder of a job with several — the rest stayed lost)
+            mine = (snap.get("paths") or [""])[0]
+            what = f"the backup {snap.get('short_id', '')} of {escape_markup(mine)}"
+            others = [s for s in ctx.get("sources") or [] if s.rstrip("/") != mine.rstrip("/")]
         stamp = (snap.get("time", "")[:16] or "x").replace(":", "").replace("T", "-")
         fields = [
             {"kind": "note", "value": f"Restore [bold]{what}[/bold] ({kind}, {snap.get('time', '')[:16].replace('T', ' ')})"},
+            *([{"kind": "note", "value": "⚠️ Kopia keeps a snapshot per folder: this restores only this one. This job also backs up "
+                + ", ".join(escape_markup(o) for o in others) + " — restore each from its own newest snapshot in the list."}] if others else []),
             {"kind": "select", "id": "where", "label": "Restore to:", "value": "folder",
              "options": [("📁 A separate folder (a new one: nothing of yours is touched)", "folder"),
                          ("↩️ The original location (puts the files back in place)", "original")]},

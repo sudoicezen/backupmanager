@@ -113,6 +113,8 @@ def uninstall_plan(state: dict) -> dict:
                 continue
             if _made_by_us(p):
                 files.add(str(p))
+                if p.name.startswith("borg-backup-"):     # (its lists, beside it: a Borg job's that's no longer in the settings)
+                    files.update(str(h) for h in (helper_path(p, k) for k in BORG_HELPERS) if h.exists())
             else:
                 kept.append(f"{p} (named like ours, but not made by backupmanager)")
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()

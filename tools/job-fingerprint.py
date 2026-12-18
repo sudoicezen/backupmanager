@@ -100,6 +100,10 @@ def _collect(bm, out, state, restic, engines, plan, syncs, reps, snaps, vm) -> N
         for p in sorted(Path(d).rglob("*")) if Path(d).is_dir() else []:
             if p.is_file() and p.suffix in (".sh", ".service", ".timer", ".py", ".path"):
                 out[f"{d.name}/{p.relative_to(d)}"] = p.read_text(errors="replace")
+    # Borg's helper files (its folders, destinations, excludes…: read by its script, beside it)
+    for p in sorted(Path(bm.SCRIPTS_DIR).glob("borg-backup-*")) if Path(bm.SCRIPTS_DIR).is_dir() else []:
+        if p.is_file() and p.suffix[1:] in bm.BORG_HELPERS:
+            out[f"borg-helper/{p.name}"] = p.read_text(errors="replace")
     for j in syncs:
         out[f"sync-{j['trigger']}"] = bm.render_sync_script(state, j)
     out["backrest"] = bm.br_script(plan)

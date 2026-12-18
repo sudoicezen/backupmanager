@@ -17444,15 +17444,21 @@ def crumb_fn_bash(job: str) -> str:
         "@@MADE@@", _bash_dq(str(backup_logs_dir("tar"))))
 
 
-def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
-    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
+def crumb_dst_paths(kind: str, job: dict) -> list[str]:
+    """Each destination's folder whose breadcrumb is checked ('' = not one on this computer), in the order of restic_repos."""
+    return [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+
+
+def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS", dsts_read: bool = False) -> str:
+    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations.
+    dsts_read: the script reads CRUMB_DST_PATHS from a helper file (Borg's .crumbdests) — not written in here."""
     ids = ensure_job_crumbs(kind, job)
     srcs = [os.path.expanduser(s) for s in job_sources(job)]
-    dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+    dsts = crumb_dst_paths(kind, job)
     q = shlex.quote
     return (DEST_THERE_BASH + crumb_fn_bash(f"{kind}:{job.get('name')}") +
-            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
-            "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
+            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n" +
+            ("" if dsts_read else "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n") +
             "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
 
 
@@ -18074,6 +18080,13 @@ bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. Aft
 
 
 def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
+    """SRC_EMPTY_SKIP / SRC_EMPTY_PRUNE quoted into a script (src_empty_skip_args says what they hold)."""
+    args, prune = src_empty_skip_args(job, engine)
+    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\n"
+            "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
+
+
+def src_empty_skip_args(job: dict, engine: str = "restic") -> tuple[list[str], list[str]]:
     """What the "source emptied" check doesn't count as a file (round 6: an editor lock or a temp file left in an
     emptied folder made it "not empty", and old backups were thinned): the same leftovers a sync leaves alone, the
     marker and breadcrumb, and the job's own excludes that are a plain name or a full path. Counting too little only
@@ -18095,8 +18108,7 @@ def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
                 prune += ["-o", "-name", ex]
             else:
                 args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
-    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\n"
-            "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
+    return args, prune
 
 
 def keep_old_password(p: Path, new: str) -> None:
@@ -18241,12 +18253,31 @@ def restic_literal(path: str) -> str:
     return re.sub(r"([\[\]*?\\])", r"\\\1", path)
 
 
+def borg_fm_literal(path: str) -> str:
+    """A real name in Borg's usual (fm:) pattern: [ * ? match themselves."""
+    return re.sub(r"([\[*?])", r"[\1]", path)
+
+
+# (a name Borg's usual exclude can't say exactly: one ending in a space — an exclude line is stripped — or with a line break)
+BORG_INEXACT_RE = r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$"
+
+
+def borg_exact_exclude(path: str) -> str:
+    """That one path and what's in it, nothing else, as a Borg regex (checked with borg 1.2.8: "trail " left out, "trail" and
+    "trailX" kept). Borg matches paths without their first /; control characters are written as \\xHH, so the line stays one."""
+    body = "".join(f"\\x{ord(c):02x}" if ord(c) < 0x20 else f"\\u{ord(c):04x}" if c in "\x85\u2028\u2029" else re.escape(c)
+                   for c in path.lstrip("/"))
+    return f"re:^{body}$"
+
+
 def path_as_exclude(kind: str, path: str, source: str = "") -> str:
     """A real file or folder as an exclude: [ ] * ? and \\ in its name match themselves, in each tool's own way. ('Film [2020]'
     left out 'Film 2' instead, and itself stayed in every backup.) source: the job's folder it's in."""
+    if kind == "borg" and path.startswith("/") and re.search(BORG_INEXACT_RE, path):
+        return borg_exact_exclude(path)
     head = source.rstrip("/") if kind == "kopia" and source and path.startswith(source.rstrip("/") + "/") else ""
     rest = path[len(head):]      # (Kopia's script looks for the job's folder at the start, as it is)
-    rest = re.sub(r"([\[*?])", r"[\1]", rest) if kind == "borg" else restic_literal(rest)
+    rest = borg_fm_literal(rest) if kind == "borg" else restic_literal(rest)
     # (excludes are kept one per line, without spaces around them: such a character matches as "any one")
     return head + re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$", "?", rest)
 
@@ -20276,7 +20307,8 @@ def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> 
     side, side_units = job_side_paths(engine, job or {"name": slug, "engine": engine})
     if job is not None:
         trash_save(engine, job, [SYSTEMD_USER_DIR / f"{base}.timer", SYSTEMD_USER_DIR / f"{base}.service",
-                                 backup_script_path(engine, slug), *side], [(f"{base}.timer", "user"), *side_units])
+                                 backup_script_path(engine, slug), *backup_helper_paths(engine, slug), *side],
+                   [(f"{base}.timer", "user"), *side_units])
     remove_job_side_files(engine, job or {"name": slug, "engine": engine}, side)
     skipped_reports_remove(base)   # (its 📄 skipped-files reports)
     run_systemctl_user("disable", "--now", f"{base}.timer")
@@ -20285,6 +20317,7 @@ def remove_backup_job_files(engine: str, slug: str, job: dict | None = None) -> 
         SYSTEMD_USER_DIR / f"{base}.timer",
         SYSTEMD_USER_DIR / f"{base}.service",
         backup_script_path(engine, slug),
+        *backup_helper_paths(engine, slug),     # (its lists: Borg's)
     ):
         if p.exists():
             p.unlink()
@@ -20370,7 +20403,11 @@ def resolve_link_sources(sources: list[str], excludes: str, kind: str = "restic"
         for old, new in moved:
             if ex == old or ex.startswith(old + "/"):
                 # (tar's and Kopia's scripts look for the job's folder at the start, as it is)
-                parts[i] = (path_as_exclude(kind, new) if kind in ("restic", "borg") else new) + ex[len(old):]
+                # (Borg: a folder below it follows the link's own name, whose end is then no line's end — written as a
+                # usual pattern; only the link's folder itself may need the exact form)
+                head = borg_fm_literal(new) if kind == "borg" and ex != old else \
+                    path_as_exclude(kind, new) if kind in ("restic", "borg") else new
+                parts[i] = head + ex[len(old):]
     return out, (excl_text(parts) if moved else excludes), notes
 
 
@@ -20422,8 +20459,17 @@ def _bash_array(paths: list[str]) -> str:
 
 def _backup_script_preamble(engine_label: str, slug: str, unit_base: str, sources: list[str],
                             target_display: str, discord_webhook: str, log_dir: Path, extras: bool = True,
-                            gate_key: str = "", repeat: str = "hourly") -> str:
+                            gate_key: str = "", repeat: str = "hourly", lists: tuple[str, str] = ("", "")) -> str:
+    """lists: (bash that reads the job's helper files, bash that stops a run when one couldn't be read) — Borg's
+    (borg_lists_bash); without them the folders and destinations are written into the script (Kopia, tar)."""
     bm_tag_src = bm_tag_bash(f"{engine_label} backup", slug)
+    read_lists, check_lists = lists
+    if read_lists:
+        where = read_lists
+    else:
+        where = f"""SOURCE_DIRS=({_bash_array(sources)})
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
+TARGET_DISPLAY="{_bash_dq(target_display)}\""""
     return f"""#!/usr/bin/env bash
 set -o pipefail
 export BORG_EXIT_CODES=legacy   # (Borg: 1 = warning, 2 = error — "modern" codes set elsewhere would read as failures)
@@ -20431,9 +20477,7 @@ export BORG_EXIT_CODES=legacy   # (Borg: 1 = warning, 2 = error — "modern" cod
 
 # --- {engine_label.upper()} BACKUP JOB: {slug} (Auto-generated by backupmanager) ---
 # Modes: (none)=backup+prune | --list | --restore ID TARGET_DIR | --prune-only
-SOURCE_DIRS=({_bash_array(sources)})
-SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
-TARGET_DISPLAY="{_bash_dq(target_display)}"
+{where}
 LOG_DIR="{log_dir}"
 LOCK_FILE="$LOG_DIR/.{unit_base}.lock"   # in your folder: one in /tmp could be made by anyone to block backups
 DISCORD_WEBHOOK={discord_webhook}
@@ -20515,7 +20559,7 @@ EOF
     bm_gate_sent $(( $? != 0 ))
 }}
 bm_watchdog log_line   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving). Started here: it knows only the functions defined above, and it has to be able to tell you
-
+{check_lists}
 if ! exec 200>"$LOCK_FILE"; then
     log_line "ERROR: couldn't open the lock file $LOCK_FILE - not backing up."
     notify_discord "⚠️ Backup Didn't Run" 15158332 "Couldn't open its lock file $LOCK_FILE."
@@ -20767,17 +20811,109 @@ exit 0
 """
 
 
+# ── Borg's helper files (decided with the owner 2026-12-18): its folders, destinations, password files and excludes in
+# plain files beside its script, one per line, read by bm_read_list — a name is never bash code, and never quoted in.
+BORG_HELPERS = {
+    "sources": "the folders to back up",
+    "repos": "the destinations (Borg repositories), in order",
+    "passfiles": "each destination's password file, in the same order",
+    "crumbdests": "each destination's folder on this computer whose breadcrumb is checked (empty line: none)",
+    "excludes": "what's left out: Borg's own patterns, read by borg --exclude-from",
+    "emptyskip": "what the \"folder emptied\" check doesn't count as a file (find arguments, one per line)",
+}
+# (these can't be empty in a job that runs: one that is was cut off by a power cut — the Doctor says so)
+BORG_HELPERS_NEVER_EMPTY = ("sources", "repos", "passfiles")
+
+
+def backup_helper_paths(engine: str, slug: str) -> list[Path]:
+    """A backup job's helper files (Borg's; Kopia and tar still have their lists in the script)."""
+    if engine != "borg":
+        return []
+    return [helper_path(backup_script_path(engine, slug), k) for k in BORG_HELPERS]
+
+
+def _borg_exclude_forms(ex: str) -> list[str]:
+    """(borg matches whole paths, without their first /: a pattern that doesn't start at / — a bare name, or
+    .local/share/Trash — matches anywhere, as restic's does. With a / in it, also as it stands: home/alex/videos is
+    a whole path to borg, and "*/home/alex/videos" alone never matches it — round 7)"""
+    if ex.startswith(("/", "*")) or re.match(r"(fm|sh|re|pp|pf):", ex):
+        return [ex]
+    return [ex, "*/" + ex] if "/" in ex else ["*/" + ex]
+
+
+def borg_exclude_lines(job: dict) -> list[str]:
+    """The job's excludes as lines of borg's --exclude-from file, meaning exactly what --exclude PATTERN meant (borg reads
+    both with the same parser; checked with borg 1.2.8). The file's own rules: each line is stripped of spaces (excl_list
+    already strips them) and a line starting with # is a comment — so such a pattern gets borg's default style written
+    in front (fm:), which is what it had on the command line."""
+    return [("fm:" + p if p.startswith("#") else p) for ex in excl_list(job.get("excludes", "")) for p in _borg_exclude_forms(ex)]
+
+
+def _not_utf8(name: str) -> bool:
+    try:
+        name.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def borg_names_problem(sources: list[str], excludes, repos=(), pass_files=()) -> str:
+    """'' or why a Borg job can't be saved with these names: one with a line break can't be a line of its helper files;
+    one that isn't UTF-8 makes Borg 1.2 stop with an error (on the command line and in an exclude file) at every run."""
+    lb = line_break_problem([*sources, *excl_list(excludes), *repos, *pass_files])
+    if lb:
+        return lb
+    for n in [*sources, *excl_list(excludes)]:
+        if _not_utf8(n):
+            show = n.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+            return (f"Borg can't back up or leave out “{show}”: its name has characters that aren't UTF-8 text (shown as �), "
+                    "and Borg stops with an error on such a name. Back up the folder it's in instead, or give it a new name "
+                    "first (e.g. with a file manager).")
+    return ""
+
+
+def borg_helper_texts(job: dict) -> dict[str, str]:
+    """What each of a Borg job's helper files holds (helper_text: one value per line, as written)."""
+    repos = restic_repos(job)
+    return {"sources": helper_text(job_sources(job)),
+            "repos": helper_text(r["repo"] for r in repos),
+            "passfiles": helper_text(r["password_file"] for r in repos),
+            "crumbdests": helper_text(crumb_dst_paths("borg", job)),
+            "excludes": helper_text(borg_exclude_lines(job)),
+            "emptyskip": helper_text(src_empty_skip_args(job, "borg")[0])}
+
+
+def borg_lists_bash(slug: str) -> tuple[str, str]:
+    """For _backup_script_preamble: (read the helper files, stop the run when one couldn't be read)."""
+    stem = str(backup_script_path("borg", slug))[:-3]
+    names = "\n".join(f"#   {os.path.basename(stem)}.{k:<10} {what}" for k, what in BORG_HELPERS.items())
+    read = f"""# This job's folders, destinations and excludes are in files beside this script, one per line, read exactly as written
+# (never bash code). Edit them in Backup Manager — or by hand, one per line, then save the job there once:
+{names}
+BM_LISTS={shlex.quote(stem)}
+{BM_READ_LIST_BASH.strip()}
+BM_LIST_FAIL=""
+bm_read_list SOURCE_DIRS "$BM_LISTS.sources" || BM_LIST_FAIL+=" sources"
+bm_read_list REPOS "$BM_LISTS.repos" || BM_LIST_FAIL+=" repos"
+bm_read_list PASS_FILES "$BM_LISTS.passfiles" || BM_LIST_FAIL+=" passfiles"
+bm_read_list CRUMB_DST_PATHS "$BM_LISTS.crumbdests" || BM_LIST_FAIL+=" crumbdests"
+bm_read_list SRC_EMPTY_SKIP "$BM_LISTS.emptyskip" || BM_LIST_FAIL+=" emptyskip"
+[[ -f "$BM_LISTS.excludes" && -r "$BM_LISTS.excludes" ]] || {{ echo "❌ $BM_LISTS.excludes is missing or can't be read - save the job again in Backup Manager" >&2; BM_LIST_FAIL+=" excludes"; }}
+[[ -z "$BM_LIST_FAIL" ]] && (( ${{#SOURCE_DIRS[@]}} == 0 )) && BM_LIST_FAIL=" sources (it lists no folder)"
+[[ -z "$BM_LIST_FAIL" ]] && (( ${{#REPOS[@]}} == 0 )) && BM_LIST_FAIL=" repos (it lists no destination)"
+SOURCE_DIR="${{SOURCE_DIRS[*]}}"   # for messages
+TARGET_DISPLAY=$(printf '%s, ' "${{REPOS[@]}}"); TARGET_DISPLAY="${{TARGET_DISPLAY%, }}\""""
+    check = """if [[ -n "$BM_LIST_FAIL" ]]; then   # (never a run with an empty list, or the one from before)
+    log_line "ERROR: this job's list file(s) are missing, empty or can't be read:$BM_LIST_FAIL (beside $0) - not backed up. Save the job again in Backup Manager (Enter on it › ✏️ Edit › Save) to write them."
+    [[ "${BM_MODE:-}" == --* ]] || notify_discord "⚠️ Backup Didn't Run" 15158332 "This job's list file(s) are missing, empty or can't be read:$BM_LIST_FAIL - nothing was backed up. Save the job again in Backup Manager to write them."
+    exit 1
+fi
+"""
+    return read, check
+
+
 def _borg_script_body(job: dict) -> str:
     slug = job["name"]
-    excludes = excl_list(job.get("excludes", ""))
-    # (borg matches whole paths, without their first /: a pattern that doesn't start at / — a bare name, or
-    # .local/share/Trash — matches anywhere, as restic's does. With a / in it, also as it stands: home/alex/videos is
-    # a whole path to borg, and "*/home/alex/videos" alone never matches it — round 7)
-    def forms(ex: str) -> list[str]:
-        if ex.startswith(("/", "*")) or re.match(r"(fm|sh|re|pp|pf):", ex):
-            return [ex]
-        return [ex, "*/" + ex] if "/" in ex else ["*/" + ex]
-    exclude_flags = "".join(f'        --exclude "{_bash_dq(p)}" \\\n' for ex in excludes for p in forms(ex))
     repos = restic_repos(job)
     prefixes = [r.get("tag") or slug for r in repos]   # a merged-in repository keeps its old job's archive names
     keeps = [" ".join(str(int(r.get(k, job.get(k, d)) or 0)) for k, d in (("keep_daily", 7), ("keep_weekly", 4),
@@ -20785,8 +20921,7 @@ def _borg_script_body(job: dict) -> str:
              for r in repos]
     return f"""
 JOB_SLUG="{slug}"
-REPOS=({_bash_array([r['repo'] for r in repos])})
-PASS_FILES=({_bash_array([r['password_file'] for r in repos])})
+# (REPOS and PASS_FILES: read from this job's .repos and .passfiles at the top)
 ALLOW_INITS=({" ".join("0" if r.get("import_existing") else "1" for r in repos)})   # 0 = existing: never init
 PREFIXES=({_bash_array(prefixes)})   # archive names per repository: <prefix>-<date>
 KEEPS=({_bash_array(keeps)})   # daily weekly monthly yearly, per repository
@@ -20873,9 +21008,11 @@ backup_current() {{
     if borg list --lock-wait 600 --short --glob-archives "$PREFIX-$(date +%Y-%m-%dT%H:%M)*" "$BORG_REPO" 2>/dev/null | grep -qF -- "$(date +%Y-%m-%dT%H:%M:%S)"; then sleep 1.1; fi
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
+    # (your excludes: in this job's .excludes file; the folders after "--": a name that starts with - is a folder, not an option)
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} \\
-{exclude_flags}        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
+        --exclude-from "$BM_LISTS.excludes" \\
+        "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" -- "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
     (( RC == 1 )) && BACKUP_NOTE="⚠️ finished with warnings (Borg exit 1: a file changed or couldn't be read) - see the log"
@@ -21618,17 +21755,35 @@ def _write_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     log_dir = backup_logs_dir(engine)
     log_dir.mkdir(parents=True, exist_ok=True)
     unit_base = backup_unit_base(engine, slug)
-    body = src_empty_skip_bash(job, engine) + f"\nAWAY_DAYS={adv_value(job, 'away_days')}   # a folder is away or empty: old backups stay " \
+    helpers, lists = {}, ("", "")
+    if engine == "borg":
+        repos = restic_repos(job)
+        bad = borg_names_problem(job_sources(job), job.get("excludes", ""), [r["repo"] for r in repos],
+                                 [r.get("password_file") or "" for r in repos])
+        if bad:
+            return False, bad
+        helpers, lists = borg_helper_texts(job), borg_lists_bash(slug)
+        # (SRC_EMPTY_SKIP: read from its .emptyskip file at the top; Borg's prune list is always the same)
+        empty_skip = "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in src_empty_skip_args(job, engine)[1]) + ")"
+    else:
+        empty_skip = src_empty_skip_bash(job, engine)
+    body = empty_skip + f"\nAWAY_DAYS={adv_value(job, 'away_days')}   # a folder is away or empty: old backups stay " \
         "until it's back (0), for this many days, or are cleaned up all the same (-1)\n" + \
         {"borg": _borg_script_body, "kopia": _kopia_script_body, "tar": _tar_script_body}[engine](job)
     label = BACKUP_ENGINES[engine]["label"]
     script = _backup_script_preamble(
         label, slug, unit_base, job_sources(job), ", ".join(r["repo"] for r in restic_repos(job)),
         job_webhook_bash(state, job), log_dir, job_extras(state, job), f"{engine}-{slug}",
-        job.get("alert_repeat", "hourly")
-    ) + crumb_bash(engine, job) + body
+        job.get("alert_repeat", "hourly"), lists
+    ) + crumb_bash(engine, job, dsts_read=bool(helpers)) + body
     script_path = backup_script_path(engine, slug)
-    put_file(script_path, script, 0o700)   # (0700: holds no secrets itself, but reads the password file)
+    if helpers:      # (its lists first, then the script: a run never finds a new script without its lists)
+        ok, err = write_job_files(script_path, script, helpers)
+        if not ok:
+            return False, f"its files couldn't be written: {err}"
+        script_path.chmod(0o700)
+    else:
+        put_file(script_path, script, 0o700)   # (0700: holds no secrets itself, but reads the password file)
     check_script_again(job["engine"], job, state)
     return _write_user_backup_units(
         unit_base, f"{label} Backup ({slug})", script_path,
@@ -46863,6 +47018,9 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         base = f"restic-backup-{name}" if kind == "restic" else backup_unit_base(kind, name)
         script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, name)
         f(script, "the backup script (does everything: backup, retention, notifications)")
+        if kind == "borg":
+            for k, what in BORG_HELPERS.items():
+                f(helper_path(script, k), f"read by the script: {what}")
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")
         f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
@@ -47132,7 +47290,8 @@ def emptied_files(state: dict) -> list[dict]:
         except OSError:
             continue
         for n in names:
-            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path)", n)
+            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path|"
+                             r"\.(?:" + "|".join(BORG_HELPERS_NEVER_EMPTY) + r"))", n)     # (a Borg job's lists)
             if not m:
                 continue
             kind, job = stems.get(m[1]) or (("own", {"name": "Monthly disk scrub"}) if m[1].startswith(f"{DISK_HEALTH_UNIT}-scrub-") else ("", {}))
@@ -47546,8 +47705,9 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # What a full disk can refuse comes first, while the job is still whole (OSError = nothing was changed): its password
     # files (only the ones backupmanager made) under the new name, and room for the new script and the settings.
     copies: dict[str, tuple[Path, Path]] = {}      # password_file as saved → (old file, new file)
-    files = [script, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
-                       for ext in ("timer", "service"))]
+    helpers = backup_helper_paths(kind, old)      # (a Borg job's lists: they go with the script)
+    files = [script, *helpers, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
+                                 for ext in ("timer", "service"))]
     try:
         with tempfile.TemporaryFile(dir=script.parent if script.parent.is_dir() else CONFIG_DIR) as fh:
             fh.write(b"0" * (2 * len(json.dumps(state)) + (script.stat().st_size if script.is_file() else 0) + 65536))
@@ -47591,6 +47751,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         run_systemctl_user("disable", "--now", u)
         (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
     script.unlink(missing_ok=True)
+    for h in helpers:
+        h.unlink(missing_ok=True)
     for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         run_systemctl_user("disable", "--now", f"{b}.timer")
         for ext in ("timer", "service"):
@@ -50743,6 +50905,8 @@ def uninstall_plan(state: dict) -> dict:
                 continue
             if _made_by_us(p):
                 files.add(str(p))
+                if p.name.startswith("borg-backup-"):     # (its lists, beside it: a Borg job's that's no longer in the settings)
+                    files.update(str(h) for h in (helper_path(p, k) for k in BORG_HELPERS) if h.exists())
             else:
                 kept.append(f"{p} (named like ours, but not made by backupmanager)")
     cron_user = [ln for ln in (crontab_read(False)[1] if shutil.which("crontab") else "").splitlines()
@@ -72845,6 +73009,11 @@ class BackupManagerApp(App):
             if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
+            # (a name with a line break can't be a line of the job's list files; one that isn't UTF-8 stops Borg at every run)
+            why = borg_names_problem(v.get("source") or [], v.get("excludes") or "", [v["repo"]], [v.get("passfile") or ""]) \
+                if engine == "borg" else ""
+            if why:
+                return why
             needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
             # (a new one's only: an existing Borg or tar backup may really have such a password, and its file keeps the space)
             why = typed_password_problem(v.get("rawpass") or "") if needs_pass and not editing and not v.get("import") else None

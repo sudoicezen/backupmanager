@@ -75,6 +75,9 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         base = f"restic-backup-{name}" if kind == "restic" else backup_unit_base(kind, name)
         script = SCRIPTS_DIR / f"{base}.sh" if kind == "restic" else backup_script_path(kind, name)
         f(script, "the backup script (does everything: backup, retention, notifications)")
+        if kind == "borg":
+            for k, what in BORG_HELPERS.items():
+                f(helper_path(script, k), f"read by the script: {what}")
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")
         f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
@@ -344,7 +347,8 @@ def emptied_files(state: dict) -> list[dict]:
         except OSError:
             continue
         for n in names:
-            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path)", n)
+            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path|"
+                             r"\.(?:" + "|".join(BORG_HELPERS_NEVER_EMPTY) + r"))", n)     # (a Borg job's lists)
             if not m:
                 continue
             kind, job = stems.get(m[1]) or (("own", {"name": "Monthly disk scrub"}) if m[1].startswith(f"{DISK_HEALTH_UNIT}-scrub-") else ("", {}))
@@ -758,8 +762,9 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
     # What a full disk can refuse comes first, while the job is still whole (OSError = nothing was changed): its password
     # files (only the ones backupmanager made) under the new name, and room for the new script and the settings.
     copies: dict[str, tuple[Path, Path]] = {}      # password_file as saved → (old file, new file)
-    files = [script, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
-                       for ext in ("timer", "service"))]
+    helpers = backup_helper_paths(kind, old)      # (a Borg job's lists: they go with the script)
+    files = [script, *helpers, *(SYSTEMD_USER_DIR / f"{b}.{ext}" for b in (base, check_unit_base(kind, job), drill_unit_base(kind, job))
+                                 for ext in ("timer", "service"))]
     try:
         with tempfile.TemporaryFile(dir=script.parent if script.parent.is_dir() else CONFIG_DIR) as fh:
             fh.write(b"0" * (2 * len(json.dumps(state)) + (script.stat().st_size if script.is_file() else 0) + 65536))
@@ -803,6 +808,8 @@ def rename_backup_job(state: dict, kind: str, job: dict, new: str) -> list[str]:
         run_systemctl_user("disable", "--now", u)
         (SYSTEMD_USER_DIR / u).unlink(missing_ok=True)
     script.unlink(missing_ok=True)
+    for h in helpers:
+        h.unlink(missing_ok=True)
     for b in (check_unit_base(kind, job), drill_unit_base(kind, job)):
         run_systemctl_user("disable", "--now", f"{b}.timer")
         for ext in ("timer", "service"):

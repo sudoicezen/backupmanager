@@ -6950,10 +6950,11 @@ def test_data_safety_backrest_net_mounts_and_borg_names():
     import inspect
     assert "bm_net_mounts \"${PATHS[@]}\"" in inspect.getsource(BM.br_script) or \
         "bm_net_mounts" in inspect.getsource(BM)
-    body = BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r",
-                                 "excludes": "build, *.tmp, a/b, re:\\.bak$, sh:**/cache"})
-    assert '--exclude "*/build"' in body and '--exclude "*.tmp"' in body and '--exclude "*/a/b"' in body
-    assert '"*/re:' not in body and '--exclude "re:' in body and '--exclude "sh:**/cache"' in body   # (kept as written)
+    # (the job's excludes are lines of its .excludes file now, read by borg --exclude-from: helper files, 2026-12-18)
+    lines = BM.borg_exclude_lines({"excludes": "build, *.tmp, a/b, re:\\.bak$, sh:**/cache"})
+    assert "*/build" in lines and "*.tmp" in lines and "*/a/b" in lines and "a/b" in lines
+    assert not [x for x in lines if x.startswith("*/re:")] and "re:\\.bak$" in lines and "sh:**/cache" in lines   # (kept as written)
+    assert '--exclude-from "$BM_LISTS.excludes"' in BM._borg_script_body({"name": "b", "source": "/s", "repo": "/r"})
 
 
 def test_data_safety_firewall_auto_revert(tmp_path):

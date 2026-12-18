@@ -954,15 +954,21 @@ def crumb_fn_bash(job: str) -> str:
         "@@MADE@@", _bash_dq(str(backup_logs_dir("tar"))))
 
 
-def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS") -> str:
-    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations."""
+def crumb_dst_paths(kind: str, job: dict) -> list[str]:
+    """Each destination's folder whose breadcrumb is checked ('' = not one on this computer), in the order of restic_repos."""
+    return [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+
+
+def crumb_bash(kind: str, job: dict, sources_var: str = "SOURCE_DIRS", dsts_read: bool = False) -> str:
+    """Bash: crumb_guard / crumb_write and the ids of this job's sources (CRUMB_SRC_IDS) and destinations.
+    dsts_read: the script reads CRUMB_DST_PATHS from a helper file (Borg's .crumbdests) — not written in here."""
     ids = ensure_job_crumbs(kind, job)
     srcs = [os.path.expanduser(s) for s in job_sources(job)]
-    dsts = [os.path.expanduser(r["repo"]) if _is_local(r["repo"]) and kind != "kopia" else "" for r in restic_repos(job)]
+    dsts = crumb_dst_paths(kind, job)
     q = shlex.quote
     return (DEST_THERE_BASH + crumb_fn_bash(f"{kind}:{job.get('name')}") +
-            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n"
-            "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n"
+            "CRUMB_SRC_IDS=(" + " ".join(q(ids.get(s, "")) for s in srcs) + ")\n" +
+            ("" if dsts_read else "CRUMB_DST_PATHS=(" + " ".join(q(d) for d in dsts) + ")\n") +
             "CRUMB_DST_IDS=(" + " ".join(q(ids.get(d, "")) for d in dsts) + ")\n")
 
 

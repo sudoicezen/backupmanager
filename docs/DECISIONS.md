@@ -8,6 +8,9 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)](#a-jobs-folders-live-in-plain-files-beside-its-script-never-in-its-text-decided-2026-12-18)
+- ["Copied" means arrived, also through a cloud mount (decided 2026-12-18)](#copied-means-arrived-also-through-a-cloud-mount-decided-2026-12-18)
+- [Disk health reads ext4's own error count (decided 2026-12-18)](#disk-health-reads-ext4s-own-error-count-decided-2026-12-18)
 - [A file of yours that's a link stays a link when it's put back (decided 2026-12-18)](#a-file-of-yours-thats-a-link-stays-a-link-when-its-put-back-decided-2026-12-18)
 - [A safety copy that can't be kept is said; the change still goes ahead (decided 2026-12-18)](#a-safety-copy-that-cant-be-kept-is-said-the-change-still-goes-ahead-decided-2026-12-18)
 - [What you type on Settings stays until you save (decided 2026-12-18)](#what-you-type-on-settings-stays-until-you-save-decided-2026-12-18)
@@ -120,6 +123,55 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)
+
+Syncs, restic and Borg jobs used to have their folders, destinations and lists written into the script's own text, quoted for
+bash, and the app sometimes read them back out of an installed script. That was where most quoting bugs came from: a folder
+called `Photos (2024)` once cut a list short. Now each job keeps them in small files beside its script, one per line, and the
+script reads them with bash's own `mapfile`. A value read from a file is never run as code, so brackets, quotes, `$`, `#`,
+backslashes and spaces at either end are taken exactly as written.
+
+- Syncs: six files (`.source`, `.dests`, `.own-excludes`, `.skip`, `.watch-exclude`, `.places`). Two-way syncs keep their
+  memory: the exclude arrays are rebuilt with the same items, so the pair's signature and baseline name don't change.
+  Root's syncs get root-owned files (0600) in root's own folder; nothing under your home is read at run time.
+- Restic: `.sources` (given to restic with `--files-from-verbatim`, never `--files-from`, which trims spaces, treats `#` as a
+  comment and expands wildcards) and `.excludes`. Because restic skips a folder that's gone and still says OK, the script
+  checks each folder itself right before the backup; one that vanished then fails that destination loudly.
+- Borg: six files (`.sources`, `.repos`, `.passfiles`, `.crumbdests`, `.excludes`, `.emptyskip`), excludes through
+  `--exclude-from`, which reads them as `--exclude` does.
+- Excludes stay patterns, as before (`*.tmp` keeps working). Excluding one exact path keeps working as it was written.
+- A list that's missing, empty where it can't be, or changed by hand so it no longer fits the script stops the run with the
+  job's usual failure alert. It never runs with an empty or old list. Saving the job again writes it.
+- A name with a line break (a folder name that runs over two lines) can't be one line: it's refused when you save the job,
+  with a ready-to-copy `mv` command to rename it. Decided with the owner: nobody makes such names on purpose. For Borg, a
+  folder or exclude name that isn't valid UTF-8 is refused too: Borg 1.2 stops with an error on it at every run.
+- Config backups carry the files and the restore kit lets them back, so a restored job runs without being saved again.
+- Kopia, tar and imported Backrest plans are unchanged in this release (Backrest plans run the owner's main system; they move
+  only after this has held up in a release).
+- What it means for you: existing jobs get their files when this version rewrites them (settings format 44, asked once).
+  Until then an old script keeps working as it did.
+
+## "Copied" means arrived, also through a cloud mount (decided 2026-12-18)
+
+A job writing into a folder that's an rclone mount (with its cache, as the app sets mounts up) was done as soon as the files
+were in the cache on this computer. The upload happens afterwards, and only while the mount runs. Proven with a real run: a
+copy said done in 0.07 seconds with nothing on the other side. Until it's up, the "off-site" copy is only on this computer.
+
+Now the job's end waits for that mount's pending uploads, up to 2 minutes, so small runs end with a plain ✅ that's true.
+What's still uploading after that is said: a sync logs a warning (and alerts once a day while it lasts), a backup ends
+"completed with warnings" naming the destination. It isn't a failure: the files are safe in the cache here and keep
+uploading. The count is rclone's own "not uploaded yet" mark in that mount's cache. Where one mount's can't be told from
+another's, all are counted (it waits longer, never says "arrived" too early); when the mount isn't one of your rclone's, it
+isn't guessed.
+
+## Disk health reads ext4's own error count (decided 2026-12-18)
+
+The kernel keeps how many errors an ext4 filesystem met, with the first and last one's time, until it's checked with the disk
+unmounted (`/sys/fs/ext4/<disk>/errors_count`). An I/O error, a damaged folder or a bad cable shows there before files are lost,
+and SMART may know nothing of it. The daily disk check reads it (no disk is woken, nothing is written): above 0 is a warning, once,
+with what to do (back up first, then `e2fsck -f` with the disk unmounted, which also resets the count). It clears when the count is
+0 again. The 5 % reserve and spare superblocks (road map 13, 14) stay for later.
 
 ## A file of yours that's a link stays a link when it's put back (decided 2026-12-18)
 

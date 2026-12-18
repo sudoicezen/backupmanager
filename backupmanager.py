@@ -14881,6 +14881,80 @@ def _write_user_script(path: Path, content: str) -> None:
     put_file(path, content, 0o755)
 
 
+# ── Helper files: a job's folders, destinations and exclude lists in plain files beside its script ──────────────────
+# (decided with the owner 2026-12-18, docs/DECISIONS.md) The script READS them (bm_read_list: one value per line, taken
+# exactly as written), so a folder name is never bash code — no quoting of names into the script, no reading them back
+# out of it. A name with a line break can't be one line: it's refused when the job is saved (line_break_problem).
+
+def line_break_problem(names) -> str:
+    """'' when every name fits on one line; else what to do (said when the job is saved)."""
+    bad = [n for n in names if isinstance(n, str) and ("\n" in n or "\r" in n)]
+    if not bad:
+        return ""
+    show = bad[0].replace("\n", "⏎").replace("\r", "␍")
+    fixed = re.sub(r"[\r\n]+", " ", bad[0]).strip() or "new-name"
+    return (f"The folder or name “{show}” has a line break in it (⏎). Jobs keep each folder on its own line, so it can't "
+            "be used as it is. Rename it first, e.g. in a terminal:\n"
+            f"  mv {shlex.quote(bad[0])} {shlex.quote(fixed)}")
+
+
+def helper_text(values) -> str:
+    """One value per line, as written (a value with a line break raises ValueError — check line_break_problem first)."""
+    vals = [str(v) for v in values]
+    if line_break_problem(vals):
+        raise ValueError(line_break_problem(vals))
+    return "".join(v + "\n" for v in vals)
+
+
+def helper_path(script: Path | str, kind: str) -> Path:
+    """Where a script's helper file lives: beside it, same name, '.<kind>' instead of '.sh' (photos.sh → photos.sources)."""
+    script = Path(script)
+    return script.with_name((script.name[:-3] if script.name.endswith(".sh") else script.name) + "." + kind)
+
+
+def write_job_files(script: Path | str, content: str, helpers: dict, root: bool = False) -> tuple[bool, str]:
+    """Write a job's helper files FIRST, then its script: a run that starts in between finds the new lists with the old
+    script — never a new script without its lists. Root's are root-owned (a list you could edit would steer root)."""
+    script = Path(script)
+    for kind, text in helpers.items():
+        dest = helper_path(script, kind)
+        data = text.encode("utf-8", "surrogateescape")
+        if root:
+            ok, err = _sudo_install_bytes(data, dest, 0o600)
+            if not ok:
+                return False, f"{dest}: {err}"
+        else:
+            try:
+                fh_keep(dest, "", data)
+                put_file(dest, data, 0o600)
+            except OSError as e:
+                return False, f"{dest}: {e.strerror or e}"
+    if root:
+        return _sudo_install_bytes(content.encode(), script, 0o755)
+    try:
+        _write_user_script(script, content)
+    except OSError as e:
+        return False, f"{script}: {e.strerror or e}"
+    return True, ""
+
+
+# The script's reader. A missing file stops the run (never the list from before, never an empty guess); a Windows
+# line end is dropped; an array that must not be empty (the folders to back up) is checked by the caller.
+BM_READ_LIST_BASH = r"""
+bm_read_list() {   # bm_read_list ARRAY FILE — one value per line, exactly as written
+    local -n _bm_l="$1"
+    _bm_l=()
+    if [[ ! -f "$2" || ! -r "$2" ]]; then
+        echo "❌ $2 is missing or can't be read — save the job again in Backup Manager" >&2
+        return 1
+    fi
+    mapfile -t _bm_l < "$2" || return 1
+    (( ${#_bm_l[@]} )) && _bm_l=("${_bm_l[@]%$'\r'}")
+    return 0
+}
+"""
+
+
 CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
 
 

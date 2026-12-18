@@ -1,0 +1,77 @@
+"""Helper files (decided 2026-12-18): a job's folders and lists in plain files beside its script, read by bash, never
+quoted into it. These check the shared pieces every job type uses."""
+import subprocess
+
+AWKWARD = ["/data/Photos (2024)", "/data/it's \"quoted\"", "/data/$HOME and $(date)", "/data/back\\slash",
+           "/data/ leading and trailing ", "/data/#not a comment", "-starts-with-a-dash", "/data/star*?[x]",
+           "/data/tab\there", "/data/ünï cødé", "/data/a;b&c|d`e`"]
+
+
+def read_back(bm, tmp_path, text: bytes | None, check="") -> subprocess.CompletedProcess:
+    f = tmp_path / "list"
+    if text is not None:
+        f.write_bytes(text)
+    script = bm.BM_READ_LIST_BASH + f'''
+X=(stale entry)
+bm_read_list X "$1" || exit 7
+{check}
+(( ${{#X[@]}} )) && printf '%s\\0' "${{X[@]}}"; true
+'''
+    return subprocess.run(["bash", "-c", script, "bash", str(f)], capture_output=True)
+
+
+def test_every_awkward_name_comes_back_exactly(bm, tmp_path):
+    names = AWKWARD + ["/data/not-utf8-\udcff-byte"]
+    r = read_back(bm, tmp_path, bm.helper_text(names).encode("utf-8", "surrogateescape"))
+    assert r.returncode == 0, r.stderr
+    got = [x.decode("utf-8", "surrogateescape") for x in r.stdout.split(b"\0")[:-1]]
+    assert got == names
+
+
+def test_a_missing_list_stops_and_never_keeps_the_old_values(bm, tmp_path):
+    r = read_back(bm, tmp_path, None)
+    assert r.returncode == 7 and b"missing" in r.stderr and not r.stdout
+
+
+def test_an_empty_list_is_empty_and_windows_line_ends_are_dropped(bm, tmp_path):
+    r = read_back(bm, tmp_path, b"")
+    assert r.returncode == 0 and r.stdout == b""
+    r = read_back(bm, tmp_path, b"/a b\r\n/c\r\n")
+    assert r.stdout.split(b"\0")[:-1] == [b"/a b", b"/c"]
+
+
+def test_a_name_with_a_line_break_is_refused_with_a_way_out(bm):
+    assert bm.line_break_problem(AWKWARD) == ""
+    msg = bm.line_break_problem(["/ok", "/data/Holiday\nPhotos"])
+    assert "Holiday⏎Photos" in msg and "mv '/data/Holiday\nPhotos' '/data/Holiday Photos'" in msg, msg
+    assert bm.line_break_problem(["/x\r"]) and bm.line_break_problem(["\n"])
+    try:
+        bm.helper_text(["/a\nb"])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("helper_text wrote a name with a line break")
+
+
+def test_helper_files_are_written_before_the_script_and_private(bm, tmp_path, monkeypatch):
+    order = []
+    real = bm.put_file
+    monkeypatch.setattr(bm, "put_file", lambda p, d, mode=0o600, **k: order.append(str(p)) or real(p, d, mode, **k))
+    script = tmp_path / "scripts" / "photos.sh"
+    script.parent.mkdir()
+    ok, err = bm.write_job_files(script, "#!/bin/bash\n", {"sources": "/a\n", "excludes": ""})
+    assert ok, err
+    assert order == [str(tmp_path / "scripts/photos.sources"), str(tmp_path / "scripts/photos.excludes"), str(script)]
+    assert (script.with_suffix(".sources").stat().st_mode & 0o777) == 0o600 and (script.stat().st_mode & 0o777) == 0o755
+    # a helper that can't be written: the script isn't either (the old one keeps running with its old lists)
+    script.write_text("old\n")
+    monkeypatch.setattr(bm, "put_file", lambda p, d, mode=0o600, **k: (_ for _ in ()).throw(OSError(28, "No space left")))
+    ok, err = bm.write_job_files(script, "new\n", {"sources": "/b\n"})
+    assert not ok and "No space left" in err and script.read_text() == "old\n"
+
+
+def test_root_helper_files_go_through_roots_installer_first(bm, tmp_path, monkeypatch):
+    got = []
+    monkeypatch.setattr(bm, "_sudo_install_bytes", lambda data, dest, mode, keep_bak="": got.append((str(dest), mode)) or (True, ""))
+    ok, _ = bm.write_job_files(tmp_path / "bm-sync-x.sh", "#!/bin/bash\n", {"sources": "/a\n"}, root=True)
+    assert ok and got == [(str(tmp_path / "bm-sync-x.sources"), 0o600), (str(tmp_path / "bm-sync-x.sh"), 0o755)]

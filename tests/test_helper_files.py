@@ -140,3 +140,19 @@ def test_config_backup_carries_every_backup_jobs_lists_and_the_kit_lets_them_bac
     # the restore kit holds the same list (it runs without the app)
     kit = _re.search(r"^BACKUP_LISTS = (\(.*\))$", bm.RESTORE_KIT_SH, _re.M)
     assert kit and eval(kit[1]) == bm.BACKUP_LIST_SUFFIXES
+
+
+def test_what_is_still_quoted_into_scripts_comes_back_exactly_in_bash(bm):
+    """After the helper files, a few app-made values are still written into scripts (labels, root's remote map, the check script):
+    each through one quoting style. Every awkward name must come back from real bash exactly as it went in."""
+    import shlex
+    names = AWKWARD + ["/data/two\nlines", "/data/!bang", "/data/'single'", "/data/\\$(x)"]
+    for v in names:
+        for script in (f'x="{bm._bash_dq(v)}"', f"x={shlex.quote(v)}"):
+            r = subprocess.run(["bash", "-c", script + '; printf %s "$x"'], capture_output=True, text=True)
+            assert r.stdout == v, (script, r.stdout, v)
+    # the shield pairs use $'…'
+    job = {"id": "x", "source": "/data/it's (1) $x", "dest": "/srv/b\\c", "dests": ["/srv/b\\c"], "trigger": "cron-root"}
+    vr = bm.sync_shield_vr(job)
+    r = subprocess.run(["bash", "-c", vr.replace(" bm_shielded ", "") + '; printf %s "$BM_SHIELD_PAIRS"'], capture_output=True, text=True)
+    assert all(p in r.stdout for p in ("/data/it's (1) $x::", "/srv/b\\c::")), r.stdout

@@ -10776,8 +10776,20 @@ BMCUT
     case "$(tail -c 12 "$CT/w" | tr '\0' '\n' | tail -n 1)" in bm-up) return 1 ;; bm-end) ;; *) return 2 ;; esac
     sed -i -z '/^bm-end$/d; s|^\./||' "$CT/w"
 }
+bm_list_opts() {   # → LIST_OPTS: the job's rclone settings (password prompt off, time-outs, speed limit…) for a run over a list of files:
+    # without its excludes (a list of files and excludes don't go together), its remote control, its own retries and how it logs (each
+    # run over a list says that itself: rclone refuses -v beside --log-level)
+    local O SKIPNEXT=0
+    LIST_OPTS=()
+    for O in "${OPTS[@]}"; do
+        (( SKIPNEXT )) && { SKIPNEXT=0; continue; }
+        case "$O" in --exclude|--filter|--include) SKIPNEXT=1 ;;
+            --rc|--rc-*|--exclude=*|--filter=*|--include=*|--retries=*|--log-level=*|--log-file=*|--stats=*|--stats-one-line|-v|-vv) ;;
+            *) LIST_OPTS+=("$O") ;; esac
+    done
+}
 bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good side. What's replaced is kept aside. → $CT/done: their names
-    local A="$1" B="$2" RC K=() O CO=() SKIPNEXT=0
+    local A="$1" B="$2" RC K=() CO=() LIST_OPTS
     if [[ "$SYNC_TOOL" == rsync ]]; then
         [[ -n "$CKEEP" ]] && K=(--backup --backup-dir="$CKEEP")
         bm_cut_rsync "$A" "$B" "$CT/fix" -I --out-format='%n' "${K[@]}"; RC=$?
@@ -10787,13 +10799,14 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     fi
     bm_cut_carried "$B" "$CT/fix" > "$CT/done" || return 1
     [[ -s "$CT/done" ]] || return 0
-    for O in "${OPTS[@]}"; do      # (a list of files and excludes don't go together)
-        (( SKIPNEXT )) && { SKIPNEXT=0; continue; }
-        case "$O" in --exclude) SKIPNEXT=1 ;; --rc|--rc-*|--exclude=*|--retries=*) ;; *) CO+=("$O") ;; esac
-    done
+    bm_list_opts; CO=("${LIST_OPTS[@]}")
     [[ -n "$CKEEP" ]] && K=(--backup-dir "$CKEEP")
     @@VR@@rclone copy "$A" "$B" "${CO[@]}" --retries=3 --files-from-raw "$CT/done" --ignore-times "${K[@]}" --log-file="$CT/e" && return 0
-    log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"; return 1
+    log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
+    # (rclone moves the damaged one aside BEFORE the good one has arrived: cut short, a file was in neither place, and missing counts as
+    # deleted. The damaged one goes back - this repair is still owed and is tried again - and a good one that did arrive stays)
+    [[ -n "$CKEEP" ]] && @@VR@@rclone move "$CKEEP" "$B" "${CO[@]}" --ignore-existing --files-from-raw "$CT/done" --retries=1 >/dev/null 2>&1
+    return 1
 }
 bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each
     if [[ "$SYNC_TOOL" == rsync ]]; then bm_cut_rsync "$2" "$1" "$3" -n -I --out-format='%n' && { LC_ALL=C grep -v '/$' "$CT/o" > "$CT/n2"; true; }
@@ -11321,14 +11334,15 @@ bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: fal
 bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclone moves the old version aside before the new one has arrived: a file
     # that can't be read, a source that dropped out or a full disk left that side with neither. Those old versions go back (a file that's
     # there stays as it is, and what the run deleted stays deleted). NOTE: which ones, and how they look, for bm_known_older
-    local K="$1" S="$2" L N F
+    local K="$1" S="$2" L N F LIST_OPTS
     [[ -n "$K" && "$EXIT_CODE" != 0 && "$EXIT_CODE" != 7 ]] || return 0
+    bm_list_opts      # (the job's own settings: no password prompt, its time-outs and speed limit)
     L=$(mktemp) || return 0
     awk '{ sub(/\r$/, "") } !/ INFO +: / { next } { sub(/^.* INFO +: /, "") }
          sub(/: Moved into backup dir$/, "") { delete A[$0]; next }
          sub(/: (Moved|Copied) \(server-side( copy)?\)$/, "") { A[$0] = 1 } END { for (F in A) print F }' "$RUN_LOG" > "$L" 2>/dev/null
     if [[ -s "$L" ]] && ( check_marker "$S" ) >/dev/null 2>&1; then
-        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
+        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
         # (none kept there: the other side's, or they all arrived)
         if grep -q ' ERROR ' <<<"$N" && ! grep -q 'directory not found' <<<"$N"; then
             log_msg "WARNING: files may be missing in $S until a run goes through - their earlier versions are in $K"
@@ -11340,6 +11354,11 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
         done <<<"$N"
         N=$(grep -c . <<<"$N")
         (( N )) && log_msg "$N file(s) in $S couldn't be replaced by their new version: the earlier one was put back"
+        # (a run that fails every time: no empty kept folder left by each one, and one line per file in the note, the newest)
+        [[ "$K" == /* ]] && find "$K" -depth -type d -empty -delete 2>/dev/null
+        if [[ -n "${3:-}" && -s "$3" ]]; then
+            awk '{ k = $0; sub(/^[^ ]* [^ ]* /, "", k); L[k] = $0 } END { for (k in L) print L[k] }' "$3" > "$3.tmp" 2>/dev/null && mv -f -- "$3.tmp" "$3"
+        fi
     fi
     rm -f -- "$L"
     return 0
@@ -12280,33 +12299,36 @@ sync_worker() {
                 END { for (f in at) { g++; if (g <= 10) print "  not there any more: " f > "/dev/stderr" } print o + 0, e + 0, g + 0, n + 0 }' "$2" "$1"
         }
         bm_many_changed() {
-            local I=0 S L NOW LAST O E G T; LAST=$(bm_lists)
+            local I=0 S L NOW LAST O E G T WB SH NONE; LAST=$(bm_lists)
             (( MC_PCT > 0 )) || return 1
             for S in "$SOURCE" "$DEST"; do
                 I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
                 [[ "$S" == /* ]] || continue
-                if [[ -n "$LAST" && -s "$LAST.path$I.lst" ]]; then
-                    NOW=$(mktemp) || continue
-                    if (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
-                        read -r O E G T < <(bm_went_back "$NOW" "$LAST.path$I.lst" 2>"$NOW.names")
-                        if (( O >= 3 && O > E )); then
-                            MC_OLD=$O MC_N=$((O + E + G)) MC_T=$T MC_SIDE="$S" MC_I=$I MC_NAMES=$(cat "$NOW.names" 2>/dev/null)
-                            MC_SINCE=$(date -r "$LAST.path$I.lst" '+%Y-%m-%d %H:%M' 2>/dev/null); rm -f "$NOW" "$NOW.names"; return 0
-                        fi
-                    fi
-                    rm -f "$NOW" "$NOW.names"
-                fi
-                [[ -s "$L" ]] || continue
+                # (one listing of the side serves both checks: a big folder was read twice every run)
+                WB=0; SH=0
+                [[ -n "$LAST" && -s "$LAST.path$I.lst" ]] && WB=1
                 # (what's left out changed since the list was made: files now left out would look deleted — not
                 # compared; the list is made again after this run)
-                bm_list_known "$L" || continue
+                [[ -s "$L" ]] && bm_list_known "$L" && SH=1
+                (( WB || SH )) || continue
                 NOW=$(mktemp) || continue
                 if ! (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
-                    log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
+                    (( SH )) && log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
                     rm -f "$NOW"; continue
                 fi
+                if (( WB )); then
+                    read -r O E G T < <(bm_went_back "$NOW" "$LAST.path$I.lst" 2>"$NOW.names")
+                    if (( O >= 3 && O > E )) && [[ "${STATUS_FILE%.last}.restored" -nt "$LAST.path$I.lst" ]]; then
+                        # (backupmanager put files back here since the last run: they have the dates they had then - no older drive)
+                        log_msg "(files were put back by a restore since the last run: the $O older ones in $S aren't taken for an older copy)"
+                    elif (( O >= 3 && O > E )); then
+                        MC_OLD=$O MC_N=$((O + E + G)) MC_T=$T MC_SIDE="$S" MC_I=$I MC_NAMES=$(cat "$NOW.names" 2>/dev/null)
+                        MC_SINCE=$(date -r "$LAST.path$I.lst" '+%Y-%m-%d %H:%M' 2>/dev/null); rm -f "$NOW" "$NOW.names"; return 0
+                    fi
+                fi
+                if (( ! SH )); then rm -f "$NOW" "$NOW.names"; continue; fi
                 read -r MC_N MC_T < <(bm_side_share "$NOW" "$L" 2>"$NOW.names")
-                local NONE=1; [[ -s "$NOW" ]] && NONE=0
+                NONE=1; [[ -s "$NOW" ]] && NONE=0
                 MC_NAMES=$(cat "$NOW.names" 2>/dev/null); rm -f "$NOW" "$NOW.names"
                 # (no file left at all: that's "everything deleted on one side" — its own hold, with bring-back, follows.
                 # Every file CHANGED is held here: rclone's own stop only sees those changed since the last run)
@@ -12324,6 +12346,7 @@ sync_worker() {
             #   changed: either way at most half the limit a day becomes normal, and it never stays old for good;
             # held (bm_many_changed) when more than the limit changed since it was made, whatever its age.
             local I=0 S L C T NEW
+            rm -f -- "${STATUS_FILE%.last}.restored"      # (a restore's note is for the run after it only)
             if (( MC_PCT <= 0 )); then      # (switched off: switched on later, it starts with what's there then)
                 rm -f -- "$BISYNC_MARKER".files.[12] "$BISYNC_MARKER".files.[12].sig; return 0
             fi
@@ -12699,7 +12722,7 @@ sync_worker() {
                 fi
             elif (( ALLOWED == 0 )) && bm_many_changed; then
                 if (( MC_OLD )); then
-                    hold "manychanged $MC_N $MC_T $MC_I $MC_OLD" "$MC_SIDE looks like an older copy: $MC_OLD files there are older than when this sync last ran ($MC_SINCE), and $((MC_N - MC_OLD)) more changed or aren't there any more. Is it a clone or a backup of the drive, or were files put back from before? Nothing was changed. Not what you want? Bring the files back from the other side in backupmanager, or plug in the right drive. If the older files are right, approve it once there (what's overwritten is kept aside)."
+                    hold "manychanged $MC_N $MC_T $MC_I $MC_OLD" "$MC_SIDE looks like an older copy: $MC_OLD files there are older than when this sync last ran ($MC_SINCE), and $((MC_N - MC_OLD)) more changed or aren't there any more. Were files put back from before (a restore), or is it a clone or a backup of the drive? Nothing was changed. Not what you want? Bring the files back from the other side in backupmanager, or plug in the right drive. If the older files are right, approve it once there (what's overwritten is kept aside)."
                 else hold "manychanged $MC_N $MC_T $MC_I" "$MC_N of $MC_T files on $MC_SIDE were changed or deleted since $MC_SINCE - more than ${MC_PCT}%. A two-way sync stops instead of copying that to the other side (it can mean ransomware encrypting files). Nothing was changed. Open a few of them (listed below); if the change is right, approve it once in backupmanager (what's overwritten is kept aside) - if not, bring the files back from the other side there."; fi
                 [[ -n "$MC_NAMES" ]] && { log_msg "$MC_NAMES"; printf '%s\n' "$MC_NAMES" >> "$RUN_LOG"; }
             else
@@ -26855,8 +26878,27 @@ def reverse(j, src, dst, dry, newer, names=None):    # the sync the other way ro
     if r.returncode:
         bad = ([x.get("msg", "") for x in L if x.get("level") in ("error", "critical", "fatal")] or [""])[-1]
         if "backup-dir" in bad: bad = "this rclone can't keep what it replaces: a newer one is needed (https://rclone.org/downloads/)"
+        if newer and not dry: put_back(j, src, L, root)
         raise No(bad[:300] or f"rclone: exit code {r.returncode}")
     return [x.get("object", "?") for x in L if x.get("skipped") == "copy" or str(x.get("msg", "")).startswith(("Copied (new)", "Skipped copy", "Not copying as --dry-run"))], [], []
+def put_back(j, src, L, root):    # after a copy back that failed: rclone moves the old version aside BEFORE the new one has arrived, so a file
+    # it couldn't finish was in neither place, and the mirror, turned on again, deleted it on the other side too. Those old versions go back; a file
+    # whose new version did arrive stays as it is (the same as the sync's own bm_put_back)
+    moved = {}
+    for x in L:
+        o, m = x.get("object"), str(x.get("msg", ""))
+        if o and m.startswith(("Moved (server-side)", "Copied (server-side")): moved[o] = 1
+        elif o and m.startswith("Moved into backup dir"): moved.pop(o, None)
+    if not moved: return
+    k = src + ("" if src.endswith(":") else "/") + KEPT
+    fd, lst = tempfile.mkstemp(dir=W)
+    with os.fdopen(fd, "w") as f: f.write("".join(n + "\n" for n in sorted(moved)))
+    try:
+        a = ["rclone", "move", k, src, "--ignore-existing", "--files-from-raw", lst, "--ask-password=false", "--contimeout=30s", "--retries=1", "-v"]
+        r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode: SAID.append(f"{src}: files may be missing until the job runs once more; their earlier versions are in {k}")
+    finally:
+        os.unlink(lst)
 def keeps_times(j, loc):    # (a place that doesn't keep file times can't say which copy is newer)
     if j.get("tool") == "rsync": return True
     try: return json.loads(call(["rclone", "backend", "features", loc if local(loc) else loc.split(":", 1)[0] + ":"], sync_env(j), j.get("trigger") == "cron-root")).get("Precision", 0) < 3600 * 10 ** 9
@@ -43311,8 +43353,10 @@ def _private_env_file(values: dict) -> str:
                     continue
                 os.chmod(base, 0o700)
                 for old in (base / "backupmanager-env").glob("*.env"):
-                    if time.time() - old.stat().st_mtime > 86400:
-                        old.unlink()
+                    # (only tidying: another command removing the same old file at once is no reason to put this one on disk)
+                    with contextlib.suppress(OSError):
+                        if time.time() - old.stat().st_mtime > 86400:
+                            old.unlink()
             d = base / "backupmanager-env"
             d.mkdir(mode=0o700, exist_ok=True)
             if d.is_symlink() or d.stat().st_uid != os.getuid():
@@ -44667,6 +44711,30 @@ def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
                                    "mounts": mounts}))
     except OSError:
         debug_swallowed("restore note")
+    if replaces:
+        restored_for_syncs(places)
+
+
+def restored_for_syncs(places: list[str]) -> None:
+    """A restore puts files back where they were, with the dates they had then: a two-way sync's next run took that for an older
+    copy of the drive, and stopped to ask. A note beside each of your two-way syncs it writes into says it was this app's restore.
+    (Root's syncs: their folders are root's alone - this app never writes there as you; their warning names a restore first.)"""
+    try:
+        syncs = load_state().get("syncs") or []
+    except (OSError, ValueError, AttributeError):
+        return
+    for j in syncs:
+        if not isinstance(j, dict) or j.get("mode") != "bisync" or j.get("trigger") == "cron-root" or not j.get("id"):
+            continue
+        sides = [str(x) for x in (j.get("source"), j.get("dest")) if str(x or "").startswith("/")]
+        if not restore_overlap(places, sides):
+            continue
+        try:
+            d = sync_run_dirs(j)["status"]
+            d.mkdir(parents=True, exist_ok=True)
+            put_file(d / f"{j['id']}.restored", f"{int(time.time())}\n")
+        except OSError:
+            debug_swallowed("restored note for a sync")
 
 
 def restore_note_done(cmd: list[str], ok: bool, started: bool = True) -> None:
@@ -49489,6 +49557,24 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
     return rows
 
 
+def desktop_alerts_unseen(state: dict) -> str:
+    """Desktop notifications are the ONLY way alerts go out, and nothing here can show them: a computer with no desktop, or without
+    notify-send. Picking 🖥 counted as "alerts are set up", and nobody heard about a failure. "" when that isn't so."""
+    sec = notify_secrets()
+    nc = notify_cfg(state)
+    others = discord_channels(state) or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or \
+        sec.get("webhook_url") or sec.get("apprise_urls")
+    if not nc.get("desktop") or others:
+        return ""
+    if not shutil.which("notify-send"):
+        return ("alerts go to this computer's desktop only, and notify-send isn't installed: nothing shows - a failed job "
+                "tells nobody (install libnotify-bin on Debian/Ubuntu, libnotify elsewhere)")
+    sessions = [p for d in ("/usr/share/xsessions", "/usr/share/wayland-sessions") for p in Path(d).glob("*.desktop")]
+    if not sessions:
+        return "alerts go to this computer's desktop only, and it has no desktop: nothing shows - a failed job tells nobody"
+    return ""
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -49808,6 +49894,10 @@ def doctor_checks(state: dict) -> list[dict]:
                     "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
                     "fix": "🔔 Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
+    row = desktop_alerts_unseen(state)
+    if row:
+        out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "", "problem": row,
+                    "fix": "🔔 Notifications: add ntfy, email or Discord - they reach you anywhere"})
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
         out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",
@@ -55192,7 +55282,8 @@ class BackupManagerApp(App):
         if then:
             then(job, ok, msg + note + extra)
         # (a sync can stop and wait for an answer: with no alerts set up nobody would know. Asked once, like after a first backup)
-        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, {}) and \
+        # (where THIS job's alerts go: one sending to no channel and none of the other services counts as nowhere)
+        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, job) and \
                 not (self.state.get("notify") or {}).get("asked_sync"):
             self.state.setdefault("notify", {})["asked_sync"] = True
             save_state(self.state)

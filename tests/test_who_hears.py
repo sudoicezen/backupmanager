@@ -63,6 +63,10 @@ def test_a_first_sync_asks_who_should_hear_about_it(quiet, monkeypatch):
             app.state["notify"] = {"desktop": True}
             _saved(app, "third")
             assert not menus, "somebody hears about it already"
+            # (check2-8: but not about THIS job - it sends to none of the other services, and to no Discord channel)
+            app.state["notify"] = {"desktop": True}
+            _saved(app, "quiet", alert_extras=False)
+            assert menus and "quiet" in menus.pop()[0], "this job tells nobody: asked"
             # a server: no desktop to show anything on, or nothing to show it with
             for tool, screen in ((True, False), (False, True)):
                 monkeypatch.setattr(BM.shutil, "which", lambda n, *a, t=tool, **k: f"/usr/bin/{n}" if t or n != "notify-send" else None)

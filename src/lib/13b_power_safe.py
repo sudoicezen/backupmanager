@@ -507,8 +507,20 @@ BMCUT
     case "$(tail -c 12 "$CT/w" | tr '\0' '\n' | tail -n 1)" in bm-up) return 1 ;; bm-end) ;; *) return 2 ;; esac
     sed -i -z '/^bm-end$/d; s|^\./||' "$CT/w"
 }
+bm_list_opts() {   # → LIST_OPTS: the job's rclone settings (password prompt off, time-outs, speed limit…) for a run over a list of files:
+    # without its excludes (a list of files and excludes don't go together), its remote control, its own retries and how it logs (each
+    # run over a list says that itself: rclone refuses -v beside --log-level)
+    local O SKIPNEXT=0
+    LIST_OPTS=()
+    for O in "${OPTS[@]}"; do
+        (( SKIPNEXT )) && { SKIPNEXT=0; continue; }
+        case "$O" in --exclude|--filter|--include) SKIPNEXT=1 ;;
+            --rc|--rc-*|--exclude=*|--filter=*|--include=*|--retries=*|--log-level=*|--log-file=*|--stats=*|--stats-one-line|-v|-vv) ;;
+            *) LIST_OPTS+=("$O") ;; esac
+    done
+}
 bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good side. What's replaced is kept aside. → $CT/done: their names
-    local A="$1" B="$2" RC K=() O CO=() SKIPNEXT=0
+    local A="$1" B="$2" RC K=() CO=() LIST_OPTS
     if [[ "$SYNC_TOOL" == rsync ]]; then
         [[ -n "$CKEEP" ]] && K=(--backup --backup-dir="$CKEEP")
         bm_cut_rsync "$A" "$B" "$CT/fix" -I --out-format='%n' "${K[@]}"; RC=$?
@@ -518,13 +530,14 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     fi
     bm_cut_carried "$B" "$CT/fix" > "$CT/done" || return 1
     [[ -s "$CT/done" ]] || return 0
-    for O in "${OPTS[@]}"; do      # (a list of files and excludes don't go together)
-        (( SKIPNEXT )) && { SKIPNEXT=0; continue; }
-        case "$O" in --exclude) SKIPNEXT=1 ;; --rc|--rc-*|--exclude=*|--retries=*) ;; *) CO+=("$O") ;; esac
-    done
+    bm_list_opts; CO=("${LIST_OPTS[@]}")
     [[ -n "$CKEEP" ]] && K=(--backup-dir "$CKEEP")
     @@VR@@rclone copy "$A" "$B" "${CO[@]}" --retries=3 --files-from-raw "$CT/done" --ignore-times "${K[@]}" --log-file="$CT/e" && return 0
-    log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"; return 1
+    log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
+    # (rclone moves the damaged one aside BEFORE the good one has arrived: cut short, a file was in neither place, and missing counts as
+    # deleted. The damaged one goes back - this repair is still owed and is tried again - and a good one that did arrive stays)
+    [[ -n "$CKEEP" ]] && @@VR@@rclone move "$CKEEP" "$B" "${CO[@]}" --ignore-existing --files-from-raw "$CT/done" --retries=1 >/dev/null 2>&1
+    return 1
 }
 bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each
     if [[ "$SYNC_TOOL" == rsync ]]; then bm_cut_rsync "$2" "$1" "$3" -n -I --out-format='%n' && { LC_ALL=C grep -v '/$' "$CT/o" > "$CT/n2"; true; }

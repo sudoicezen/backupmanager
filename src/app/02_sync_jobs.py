@@ -797,7 +797,8 @@
         if then:
             then(job, ok, msg + note + extra)
         # (a sync can stop and wait for an answer: with no alerts set up nobody would know. Asked once, like after a first backup)
-        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, {}) and \
+        # (where THIS job's alerts go: one sending to no channel and none of the other services counts as nowhere)
+        if ok and new and (job.get("alert") or "") != "off" and not os_alerts_go_to(self.state, job) and \
                 not (self.state.get("notify") or {}).get("asked_sync"):
             self.state.setdefault("notify", {})["asked_sync"] = True
             save_state(self.state)

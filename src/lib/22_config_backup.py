@@ -1267,8 +1267,27 @@ def reverse(j, src, dst, dry, newer, names=None):    # the sync the other way ro
     if r.returncode:
         bad = ([x.get("msg", "") for x in L if x.get("level") in ("error", "critical", "fatal")] or [""])[-1]
         if "backup-dir" in bad: bad = "this rclone can't keep what it replaces: a newer one is needed (https://rclone.org/downloads/)"
+        if newer and not dry: put_back(j, src, L, root)
         raise No(bad[:300] or f"rclone: exit code {r.returncode}")
     return [x.get("object", "?") for x in L if x.get("skipped") == "copy" or str(x.get("msg", "")).startswith(("Copied (new)", "Skipped copy", "Not copying as --dry-run"))], [], []
+def put_back(j, src, L, root):    # after a copy back that failed: rclone moves the old version aside BEFORE the new one has arrived, so a file
+    # it couldn't finish was in neither place, and the mirror, turned on again, deleted it on the other side too. Those old versions go back; a file
+    # whose new version did arrive stays as it is (the same as the sync's own bm_put_back)
+    moved = {}
+    for x in L:
+        o, m = x.get("object"), str(x.get("msg", ""))
+        if o and m.startswith(("Moved (server-side)", "Copied (server-side")): moved[o] = 1
+        elif o and m.startswith("Moved into backup dir"): moved.pop(o, None)
+    if not moved: return
+    k = src + ("" if src.endswith(":") else "/") + KEPT
+    fd, lst = tempfile.mkstemp(dir=W)
+    with os.fdopen(fd, "w") as f: f.write("".join(n + "\n" for n in sorted(moved)))
+    try:
+        a = ["rclone", "move", k, src, "--ignore-existing", "--files-from-raw", lst, "--ask-password=false", "--contimeout=30s", "--retries=1", "-v"]
+        r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if r.returncode: SAID.append(f"{src}: files may be missing until the job runs once more; their earlier versions are in {k}")
+    finally:
+        os.unlink(lst)
 def keeps_times(j, loc):    # (a place that doesn't keep file times can't say which copy is newer)
     if j.get("tool") == "rsync": return True
     try: return json.loads(call(["rclone", "backend", "features", loc if local(loc) else loc.split(":", 1)[0] + ":"], sync_env(j), j.get("trigger") == "cron-root")).get("Precision", 0) < 3600 * 10 ** 9

@@ -1279,6 +1279,24 @@ def doctor_rclone_rows(state: dict) -> list[dict]:
     return rows
 
 
+def desktop_alerts_unseen(state: dict) -> str:
+    """Desktop notifications are the ONLY way alerts go out, and nothing here can show them: a computer with no desktop, or without
+    notify-send. Picking 🖥 counted as "alerts are set up", and nobody heard about a failure. "" when that isn't so."""
+    sec = notify_secrets()
+    nc = notify_cfg(state)
+    others = discord_channels(state) or nc.get("ntfy_url") or nc.get("gotify_url") or nc.get("email_to") or \
+        sec.get("webhook_url") or sec.get("apprise_urls")
+    if not nc.get("desktop") or others:
+        return ""
+    if not shutil.which("notify-send"):
+        return ("alerts go to this computer's desktop only, and notify-send isn't installed: nothing shows - a failed job "
+                "tells nobody (install libnotify-bin on Debian/Ubuntu, libnotify elsewhere)")
+    sessions = [p for d in ("/usr/share/xsessions", "/usr/share/wayland-sessions") for p in Path(d).glob("*.desktop")]
+    if not sessions:
+        return "alerts go to this computer's desktop only, and it has no desktop: nothing shows - a failed job tells nobody"
+    return ""
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -1598,6 +1616,10 @@ def doctor_checks(state: dict) -> list[dict]:
                     "problem": f"{len(recent)} alert(s) couldn't be sent this week — the newest: {recent[-1][1][:160]}",
                     "fix": "🔔 Notifications: check that service's settings, then 🧪 send a test"})
     nc = notify_cfg(state)
+    row = desktop_alerts_unseen(state)
+    if row:
+        out.append({"sev": "⚠️", "job": "Alerts", "kind": "all", "ref": {}, "action": "", "problem": row,
+                    "fix": "🔔 Notifications: add ntfy, email or Discord - they reach you anywhere"})
     if nc.get("email_to") and nc.get("smtp_user") and nc.get("smtp_security") not in ("ssl", "starttls") and \
             nc.get("smtp_host") and not smtp_host_is_local(nc["smtp_host"]):
         out.append({"sev": "❌", "job": "Email alerts", "kind": "all", "ref": {}, "action": "",

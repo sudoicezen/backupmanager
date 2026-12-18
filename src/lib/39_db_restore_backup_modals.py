@@ -292,8 +292,10 @@ def _private_env_file(values: dict) -> str:
                     continue
                 os.chmod(base, 0o700)
                 for old in (base / "backupmanager-env").glob("*.env"):
-                    if time.time() - old.stat().st_mtime > 86400:
-                        old.unlink()
+                    # (only tidying: another command removing the same old file at once is no reason to put this one on disk)
+                    with contextlib.suppress(OSError):
+                        if time.time() - old.stat().st_mtime > 86400:
+                            old.unlink()
             d = base / "backupmanager-env"
             d.mkdir(mode=0o700, exist_ok=True)
             if d.is_symlink() or d.stat().st_uid != os.getuid():
@@ -1648,6 +1650,30 @@ def restore_note(cmd: list[str], places: list[str], replaces: bool) -> None:
                                    "mounts": mounts}))
     except OSError:
         debug_swallowed("restore note")
+    if replaces:
+        restored_for_syncs(places)
+
+
+def restored_for_syncs(places: list[str]) -> None:
+    """A restore puts files back where they were, with the dates they had then: a two-way sync's next run took that for an older
+    copy of the drive, and stopped to ask. A note beside each of your two-way syncs it writes into says it was this app's restore.
+    (Root's syncs: their folders are root's alone - this app never writes there as you; their warning names a restore first.)"""
+    try:
+        syncs = load_state().get("syncs") or []
+    except (OSError, ValueError, AttributeError):
+        return
+    for j in syncs:
+        if not isinstance(j, dict) or j.get("mode") != "bisync" or j.get("trigger") == "cron-root" or not j.get("id"):
+            continue
+        sides = [str(x) for x in (j.get("source"), j.get("dest")) if str(x or "").startswith("/")]
+        if not restore_overlap(places, sides):
+            continue
+        try:
+            d = sync_run_dirs(j)["status"]
+            d.mkdir(parents=True, exist_ok=True)
+            put_file(d / f"{j['id']}.restored", f"{int(time.time())}\n")
+        except OSError:
+            debug_swallowed("restored note for a sync")
 
 
 def restore_note_done(cmd: list[str], ok: bool, started: bool = True) -> None:

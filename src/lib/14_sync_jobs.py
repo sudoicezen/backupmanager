@@ -370,14 +370,15 @@ bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: fal
 bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclone moves the old version aside before the new one has arrived: a file
     # that can't be read, a source that dropped out or a full disk left that side with neither. Those old versions go back (a file that's
     # there stays as it is, and what the run deleted stays deleted). NOTE: which ones, and how they look, for bm_known_older
-    local K="$1" S="$2" L N F
+    local K="$1" S="$2" L N F LIST_OPTS
     [[ -n "$K" && "$EXIT_CODE" != 0 && "$EXIT_CODE" != 7 ]] || return 0
+    bm_list_opts      # (the job's own settings: no password prompt, its time-outs and speed limit)
     L=$(mktemp) || return 0
     awk '{ sub(/\r$/, "") } !/ INFO +: / { next } { sub(/^.* INFO +: /, "") }
          sub(/: Moved into backup dir$/, "") { delete A[$0]; next }
          sub(/: (Moved|Copied) \(server-side( copy)?\)$/, "") { A[$0] = 1 } END { for (F in A) print F }' "$RUN_LOG" > "$L" 2>/dev/null
     if [[ -s "$L" ]] && ( check_marker "$S" ) >/dev/null 2>&1; then
-        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
+        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
         # (none kept there: the other side's, or they all arrived)
         if grep -q ' ERROR ' <<<"$N" && ! grep -q 'directory not found' <<<"$N"; then
             log_msg "WARNING: files may be missing in $S until a run goes through - their earlier versions are in $K"
@@ -389,6 +390,11 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
         done <<<"$N"
         N=$(grep -c . <<<"$N")
         (( N )) && log_msg "$N file(s) in $S couldn't be replaced by their new version: the earlier one was put back"
+        # (a run that fails every time: no empty kept folder left by each one, and one line per file in the note, the newest)
+        [[ "$K" == /* ]] && find "$K" -depth -type d -empty -delete 2>/dev/null
+        if [[ -n "${3:-}" && -s "$3" ]]; then
+            awk '{ k = $0; sub(/^[^ ]* [^ ]* /, "", k); L[k] = $0 } END { for (k in L) print L[k] }' "$3" > "$3.tmp" 2>/dev/null && mv -f -- "$3.tmp" "$3"
+        fi
     fi
     rm -f -- "$L"
     return 0
@@ -1329,33 +1335,36 @@ sync_worker() {
                 END { for (f in at) { g++; if (g <= 10) print "  not there any more: " f > "/dev/stderr" } print o + 0, e + 0, g + 0, n + 0 }' "$2" "$1"
         }
         bm_many_changed() {
-            local I=0 S L NOW LAST O E G T; LAST=$(bm_lists)
+            local I=0 S L NOW LAST O E G T WB SH NONE; LAST=$(bm_lists)
             (( MC_PCT > 0 )) || return 1
             for S in "$SOURCE" "$DEST"; do
                 I=$((I + 1)); L="$BISYNC_MARKER.files.$I"
                 [[ "$S" == /* ]] || continue
-                if [[ -n "$LAST" && -s "$LAST.path$I.lst" ]]; then
-                    NOW=$(mktemp) || continue
-                    if (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
-                        read -r O E G T < <(bm_went_back "$NOW" "$LAST.path$I.lst" 2>"$NOW.names")
-                        if (( O >= 3 && O > E )); then
-                            MC_OLD=$O MC_N=$((O + E + G)) MC_T=$T MC_SIDE="$S" MC_I=$I MC_NAMES=$(cat "$NOW.names" 2>/dev/null)
-                            MC_SINCE=$(date -r "$LAST.path$I.lst" '+%Y-%m-%d %H:%M' 2>/dev/null); rm -f "$NOW" "$NOW.names"; return 0
-                        fi
-                    fi
-                    rm -f "$NOW" "$NOW.names"
-                fi
-                [[ -s "$L" ]] || continue
+                # (one listing of the side serves both checks: a big folder was read twice every run)
+                WB=0; SH=0
+                [[ -n "$LAST" && -s "$LAST.path$I.lst" ]] && WB=1
                 # (what's left out changed since the list was made: files now left out would look deleted — not
                 # compared; the list is made again after this run)
-                bm_list_known "$L" || continue
+                [[ -s "$L" ]] && bm_list_known "$L" && SH=1
+                (( WB || SH )) || continue
                 NOW=$(mktemp) || continue
                 if ! (umask 077; bm_into "$NOW" out bm_side_list "$S"); then
-                    log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
+                    (( SH )) && log_msg "(couldn't list $S completely just now - the many-changes check is skipped this run)"
                     rm -f "$NOW"; continue
                 fi
+                if (( WB )); then
+                    read -r O E G T < <(bm_went_back "$NOW" "$LAST.path$I.lst" 2>"$NOW.names")
+                    if (( O >= 3 && O > E )) && [[ "${STATUS_FILE%.last}.restored" -nt "$LAST.path$I.lst" ]]; then
+                        # (backupmanager put files back here since the last run: they have the dates they had then - no older drive)
+                        log_msg "(files were put back by a restore since the last run: the $O older ones in $S aren't taken for an older copy)"
+                    elif (( O >= 3 && O > E )); then
+                        MC_OLD=$O MC_N=$((O + E + G)) MC_T=$T MC_SIDE="$S" MC_I=$I MC_NAMES=$(cat "$NOW.names" 2>/dev/null)
+                        MC_SINCE=$(date -r "$LAST.path$I.lst" '+%Y-%m-%d %H:%M' 2>/dev/null); rm -f "$NOW" "$NOW.names"; return 0
+                    fi
+                fi
+                if (( ! SH )); then rm -f "$NOW" "$NOW.names"; continue; fi
                 read -r MC_N MC_T < <(bm_side_share "$NOW" "$L" 2>"$NOW.names")
-                local NONE=1; [[ -s "$NOW" ]] && NONE=0
+                NONE=1; [[ -s "$NOW" ]] && NONE=0
                 MC_NAMES=$(cat "$NOW.names" 2>/dev/null); rm -f "$NOW" "$NOW.names"
                 # (no file left at all: that's "everything deleted on one side" — its own hold, with bring-back, follows.
                 # Every file CHANGED is held here: rclone's own stop only sees those changed since the last run)
@@ -1373,6 +1382,7 @@ sync_worker() {
             #   changed: either way at most half the limit a day becomes normal, and it never stays old for good;
             # held (bm_many_changed) when more than the limit changed since it was made, whatever its age.
             local I=0 S L C T NEW
+            rm -f -- "${STATUS_FILE%.last}.restored"      # (a restore's note is for the run after it only)
             if (( MC_PCT <= 0 )); then      # (switched off: switched on later, it starts with what's there then)
                 rm -f -- "$BISYNC_MARKER".files.[12] "$BISYNC_MARKER".files.[12].sig; return 0
             fi
@@ -1748,7 +1758,7 @@ sync_worker() {
                 fi
             elif (( ALLOWED == 0 )) && bm_many_changed; then
                 if (( MC_OLD )); then
-                    hold "manychanged $MC_N $MC_T $MC_I $MC_OLD" "$MC_SIDE looks like an older copy: $MC_OLD files there are older than when this sync last ran ($MC_SINCE), and $((MC_N - MC_OLD)) more changed or aren't there any more. Is it a clone or a backup of the drive, or were files put back from before? Nothing was changed. Not what you want? Bring the files back from the other side in backupmanager, or plug in the right drive. If the older files are right, approve it once there (what's overwritten is kept aside)."
+                    hold "manychanged $MC_N $MC_T $MC_I $MC_OLD" "$MC_SIDE looks like an older copy: $MC_OLD files there are older than when this sync last ran ($MC_SINCE), and $((MC_N - MC_OLD)) more changed or aren't there any more. Were files put back from before (a restore), or is it a clone or a backup of the drive? Nothing was changed. Not what you want? Bring the files back from the other side in backupmanager, or plug in the right drive. If the older files are right, approve it once there (what's overwritten is kept aside)."
                 else hold "manychanged $MC_N $MC_T $MC_I" "$MC_N of $MC_T files on $MC_SIDE were changed or deleted since $MC_SINCE - more than ${MC_PCT}%. A two-way sync stops instead of copying that to the other side (it can mean ransomware encrypting files). Nothing was changed. Open a few of them (listed below); if the change is right, approve it once in backupmanager (what's overwritten is kept aside) - if not, bring the files back from the other side there."; fi
                 [[ -n "$MC_NAMES" ]] && { log_msg "$MC_NAMES"; printf '%s\n' "$MC_NAMES" >> "$RUN_LOG"; }
             else

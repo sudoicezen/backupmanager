@@ -6,7 +6,7 @@
   "check-kopia": "83eb5006ef52a8c5",
   "check-restic": "2c22d96e41b70bd6",
   "check-tar": "fad9259f9718e216",
-  "disk-health": "7403a9b59f6e41d5",
+  "disk-health": "acc501fd3b6cd22a",
   "outbox-units": "8b9538dbc52eed89",
   "pre-steps": "fd814639e344f155",
   "replication-btrfs": "089f39c0153ba58c",

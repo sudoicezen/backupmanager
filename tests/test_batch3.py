@@ -659,3 +659,31 @@ def test_splitting_says_when_the_first_destination_is_switched_on_again(bm):
     assert "/srv/one) is switched on again" in note, note
     assert "switched on again" not in bm.split_notes(job, [{"repo": "/srv/three", "disabled": True}])   # (two stays on)
     assert "switched on again" not in bm.split_notes({**job, "disabled": False}, [{"repo": "/srv/two"}])
+
+
+def test_disk_health_reads_ext4s_own_error_count(bm, tmp_path):
+    """Road map no. 12: ext4 keeps a count of its errors (with the first and last error's time) until it's checked unmounted.
+    A bad cable or a dying disk shows there before files are lost, and SMART may say nothing. Real bash, a stand-in /sys."""
+    sysd, st, fake = tmp_path / "sys", tmp_path / "state", tmp_path / "bin"
+    for d in (sysd / "sdz1", sysd / "dm-0", st, fake):
+        d.mkdir(parents=True)
+    (sysd / "sdz1" / "errors_count").write_text("3\n")
+    (sysd / "sdz1" / "first_error_time").write_text("1766000000\n")
+    (sysd / "sdz1" / "last_error_time").write_text("1766100000\n")
+    (sysd / "dm-0" / "errors_count").write_text("0\n")
+    (fake / "lsblk").write_text('#!/bin/sh\ncase "$*" in *UUID*) echo "uuid-${3##*/}";; esac\n')
+    (fake / "findmnt").write_text('#!/bin/sh\ncase "$*" in *sdz1*) echo "/mnt/photos\\\\x20disk";; esac\n')
+    (fake / "smartctl").write_text("#!/bin/sh\nexit 2\n")
+    for f in fake.iterdir():
+        f.chmod(0o755)
+    text = bm.disk_health_script({}).replace("STATE=/var/lib/backupmanager", f"STATE={st}").replace("/sys/fs/ext4/", f"{sysd}/")
+    script = tmp_path / "dh.sh"
+    script.write_text(text)
+    env = {**os.environ, "PATH": f"{fake}:{os.environ['PATH']}"}
+    out = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True, timeout=60, env=env).stdout
+    assert "ext4 /dev/sdz1 (/mnt/photos disk) has recorded 3 error(s)" in out and "e2fsck -f /dev/sdz1" in out, out
+    assert "dm-0" not in out, out
+    # checked and reset: it's said no more
+    (sysd / "sdz1" / "errors_count").write_text("0\n")
+    out = subprocess.run(["bash", str(script), "--dry-run"], capture_output=True, text=True, timeout=60, env=env).stdout
+    assert "ext4" not in out, out

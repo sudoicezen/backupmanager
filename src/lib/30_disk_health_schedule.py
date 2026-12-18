@@ -211,7 +211,7 @@ disk_keys() {   # "DEVICE KEY SERIAL" (- = none) for each disk SMART can be aske
 def disk_health_script(state: dict) -> str:
     return f"""#!/usr/bin/env bash
 export LC_ALL=C   # (numbers as 1,234: other languages write 1.234, and a worn disk wasn't reported)
-# backupmanager: daily disk health check (SMART, ZFS, Btrfs) — alerts when something changes
+# backupmanager: daily disk health check (SMART, ZFS, Btrfs, ext4) — alerts when something changes
 {outbox_bash("disk-health", "", "Disk health")}
 STATE=/var/lib/backupmanager; mkdir -p "$STATE"
 MSG=(); SIGS=(); NEW=0; NOTCHK=()
@@ -365,6 +365,25 @@ if command -v btrfs >/dev/null; then
     done < <(findmnt -rn -t btrfs -o TARGET,UUID | awk '{{k = ($2 == "" ? $1 : $2)}} !seen[k]++ {{print $1, k}}')
     # (one per filesystem: by its UUID — or by its path, when findmnt has no UUID for it)
 fi
+# (ext4 counts its own errors in its superblock, kept until it's checked with the disk unmounted: read from the kernel, no disk woken.
+# An I/O error, a damaged folder or a bad cable shows here long before files are lost — and SMART may know nothing of it)
+for X in /sys/fs/ext4/*/errors_count; do
+    [ -e "$X" ] || continue
+    XD="${{X%/errors_count}}"; XN="${{XD##*/}}"
+    N=$(cat "$X" 2>/dev/null); [[ "$N" =~ ^[0-9]+$ ]] || {{ NOTCHK+=("ext4 /dev/$XN: its error count can't be read"); continue; }}
+    XU=$(lsblk -no UUID "/dev/$XN" 2>/dev/null | head -n 1); FK="ext4-$(tr -cd 'A-Za-z0-9_.-' <<< "${{XU:-$XN}}")"
+    XM=$(printf '%b' "$(findmnt -rn -o TARGET --source "/dev/$XN" 2>/dev/null | head -n 1)")
+    INFO[$FK]="ext4 filesystem on /dev/$XN|$XM|${{XU:-$XN}}|$(date +%F)"
+    PASSED[$FK]=1
+    if (( N > 0 )); then
+        F1=$(cat "$XD/first_error_time" 2>/dev/null); L1=$(cat "$XD/last_error_time" 2>/dev/null)
+        W="⚠️ ext4 @DISK@ has recorded $N error(s)"
+        [[ "$F1" =~ ^[1-9][0-9]*$ ]] && W+=", the first on $(date -d "@$F1" '+%F %R')"
+        [[ "$L1" =~ ^[1-9][0-9]*$ && "$L1" != "$F1" ]] && W+=", the last on $(date -d "@$L1" '+%F %R')"
+        W+=" — a failing disk or cable? Back it up first, then check it with the disk unmounted: e2fsck -f /dev/$XN (for the system disk, from a live USB). That check also resets the count"
+        found "$FK" "/dev/$XN${{XM:+ ($XM)}}" "$W"
+    fi
+done
 mapfile -t HELD < <(open_elsewhere)      # ("KEY warning": open, and not checked today)
 SIG=$(printf '%s\\n' "${{SIGS[@]}}" "${{HELD[@]}}" | grep . | sort | md5sum | cut -c1-12)
 BEFORE=$(cat "$STATE/disk-health.sig" 2>/dev/null)

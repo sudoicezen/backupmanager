@@ -263,3 +263,115 @@ def test_a_plan_merged_into_another_isnt_brought_back_by_undo_and_goes_with_all_
     for n in ("a", "b"):
         for x in (".pass", ".env"):
             assert f"{BM.BR_SECRET_DIR / n}{x}" in rm and f"{BM.BR_SECRET_DIR / n}{x}" in kept, (n, x, rm)
+
+
+def test_wiping_a_place_names_the_config_backups_stored_there():
+    """r2-import-drills-11: wiping a sync's remote said which syncs, mounts and backups lose their data, but not the
+    scheduled config backups stored inside it."""
+    job = {"id": "s", "source": "/home/alex/docs", "dest": "gd:sync", "mode": "copy"}
+    st = {"syncs": [job], "cfgbak_jobs": [
+        {"name": "in-it", "dests": [{"source": "gd:", "folder": "/sync/cfg"}]},
+        {"name": "elsewhere", "dests": [{"source": "gd:", "folder": "/other"}]},
+        {"name": "local", "dests": [{"source": BM.LOCAL_SOURCE, "folder": "/mnt/usb/cfg"}]},
+        {"name": "odd", "dests": [{"bad": 1}, "text"]}, {"name": "none"}]}
+    assert BM.other_users_of_location(st, "gd:sync", job) == ["config backup 'in-it'"]
+    assert BM.other_users_of_location(st, "/mnt/usb", job) == ["config backup 'local'"]
+
+
+def test_a_sync_saved_where_systemd_files_cant_be_written_is_a_refusal_not_a_crash(tmp_path, monkeypatch):
+    """r2-app-a-3: a real-time sync saved while ~/.config/systemd/user can't be written (a full disk, or root owns it after a sudo)
+    ended the save's background step with an error: no result, the job shown as saved."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    job = {"id": "rtro", "label": "rtro", "source": str(a), "dest": str(b), "dests": [str(b)], "mode": "oneway", "trigger": "realtime"}
+    st = {"syncs": [job]}
+    real_put = BM.put_file
+    def full(path, *a_, **k):
+        if "systemd" in str(path):
+            raise OSError(28, "No space left on device", str(path))
+        return real_put(path, *a_, **k)
+    monkeypatch.setattr(BM, "put_file", full)
+    ok, msg = BM.apply_sync_job(st, job)
+    assert not ok and "No space left on device" in msg
+
+
+async def test_what_you_type_on_settings_survives_a_refresh_until_you_save(bm):
+    """r2-app-a-7: typing new values on the Settings page while a backup or a saved sync ended: refresh_all put the saved values back."""
+    from test_screens import close_popups
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(220, 70)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._switch_to_view("view-settings")
+        await pilot.pause(0.2)
+        app.refresh_all()
+        f = app.query_one("#cfg-settle", bm.Input)
+        assert f.value == "30"
+        f.value = "45"
+        app.refresh_all()           # (something in the background ended)
+        assert f.value == "45"
+        app.state["max_wait_seconds"] = 120     # (a field you didn't touch follows the settings)
+        app.refresh_all()
+        assert app.query_one("#cfg-maxwait", bm.Input).value == "120"
+        app._handle_settings_button("btn-save-settings")
+        await pilot.pause(0.3)
+        assert app.state["settle_seconds"] == 45
+        app.state["settle_seconds"] = 50        # (saved: it follows the settings again)
+        app.refresh_all()
+        assert f.value == "50"
+
+
+@pytest.mark.parametrize("tool", ["borg", "kopia"])
+def test_odd_names_that_are_there_are_not_missing(tmp_path, tool):
+    """r2-kit-7: Borg gives each byte of a name that isn't UTF-8 as "?" (an old résumé.doc from a Latin-1 computer, checked with
+    Borg 1.2.8), and Kopia's listing has one line per name: both counted as missing what was there."""
+    import json as _json
+    import shutil
+    import socket
+    from test_round8_restore_kit import _helper, _needs
+    from test_round9_kit import _backup
+    _needs(tool)
+    docs = tmp_path / "home/Docs"
+    src = docs if tool == "kopia" else tmp_path / "old/Docs"
+    src.mkdir(parents=True)
+    latin = os.fsencode(str(src)) + b"/r\xe9sum\xe9.doc"
+    with open(latin, "w") as f:
+        f.write("cv")
+    (src / "line\nbreak.txt").write_text("z")
+    (src / "plain.txt").write_text("p")
+    job = _backup(tmp_path, tool, tmp_path / "repo", src)
+    if tool != "kopia":
+        shutil.copytree(os.fsencode(str(src)), os.fsencode(str(docs)))
+    D = _helper(tmp_path, {"backup_jobs": [job]}, host=socket.gethostname() if tool == "borg" else "pc")
+    if tool != "kopia":
+        man = tmp_path / "w/x/manifest.json"
+        man.write_text(_json.dumps({**_json.loads(man.read_text()), "home": str(tmp_path / "old"), "files": [
+            {"cat": "app", "path": "~/.config/backupmanager/state.json", "member": "files/0"}]}))
+    key = f"{tool}:j"
+    assert D("check", key) == ["ok", f"whole: {docs}"]
+    os.unlink(os.fsencode(str(docs)) + b"/r\xe9sum\xe9.doc")       # (really gone: still said)
+    assert D("check", key)[0] != "ok"
+
+
+def test_advanced_opened_before_the_folders_are_filled_in_doesnt_fix_keep_extra():
+    """r2-modals-3: ⚙️ Advanced opened on a new rsync job before both folders were filled in: 'Use These' kept "keep hard links and
+    ACLs" as worked out from empty folders, so a job between two Linux disks no longer kept them."""
+    from test_review_2026_12_15 import _in_app
+
+    async def check(app, pilot):
+        for tick, kept in ((None, None), (True, True)):
+            m = BM.SyncJobModal(remotes=[])
+            app.push_screen(m, lambda v: None)
+            await pilot.pause(0.4)
+            m.tool = "rsync"
+            m.query_one("#s-advanced", BM.Button).press()
+            await pilot.pause(0.5)
+            f = app.screen
+            v = f.collect()
+            assert v["adv_keep_extra"] is False         # (worked out from no folders)
+            f.dismiss(v if tick is None else {**v, "adv_keep_extra": tick})
+            await pilot.pause(0.3)
+            assert m.adv.get("keep_extra") == kept, m.adv
+            app.pop_screen()
+            await pilot.pause(0.2)
+    _in_app(check)

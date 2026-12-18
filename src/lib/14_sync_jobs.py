@@ -4393,7 +4393,19 @@ def sync_put_back(state: dict, job: dict, prev: dict) -> str:
 
 
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
-    """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    """(Re)write the job's script and install its trigger; cleans up whatever the old setup used. A file that can't be written (a
+    full disk, a systemd folder that belongs to root) is a refusal with its reason, never an error that ends the save half-way
+    (r2-app-a-3): SYNC_TORN_DOWN says whether the old setup was already taken down."""
+    try:
+        return _apply_sync_job_now(state, job, old)
+    except OSError as e:
+        why = f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+        if job.get("id", "") in SYNC_TORN_DOWN:
+            why += " — its old setup was already taken down, so it doesn't run now: save it again once that's fixed"
+        return False, why
+
+
+def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool, str]:
     if job.get("trigger") == "cron-root":
         bad = root_job_problem(job) or (None if SAFE_ID_RE.fullmatch(str(job.get("id") or "")) else
                                         "its id can only have letters, digits and . _ -") or next(

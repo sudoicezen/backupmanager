@@ -2197,6 +2197,7 @@
                 self.state.update(was)
                 self.set_status(f"❌ Nothing was saved: the settings file can't be written ({e.strerror or e}).")
                 return True
+            self.__dict__.pop("_cfg_shown", None)      # (saved: the fields show the settings again from the next refresh)
 
             errs: list[str] = []
             for rj in self.state.get("restic_jobs", []):

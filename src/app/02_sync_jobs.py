@@ -1125,14 +1125,18 @@
 
         self._update_sync_summary_label()
 
-        self.query_one("#cfg-settle", Input).value = str(self.state.get("settle_seconds", 30))
-        self.query_one("#cfg-maxwait", Input).value = str(self.state.get("max_wait_seconds", 300))
-        self.query_one("#cfg-bisync-poll", Input).value = str(self.state.get("bisync_poll_seconds", 900))
-        self.query_one("#cfg-jobs", Input).value = str(self.state.get("max_concurrent_jobs", 4))
-        self.query_one("#cfg-autofix-mounts", Checkbox).value = bool(
-            self.state.get("auto_fix_stale_mounts", True)
-        )
-        self.query_one("#cfg-scripts-dir", Input).value = str(sync_scripts_dir(self.state))
+        # (r2-app-a-7: a backup or a saved sync ending calls this while you type here: a field you changed keeps what you typed until
+        # you save — only one that still shows what was filled in last time takes the saved value)
+        shown = self.__dict__.setdefault("_cfg_shown", {})
+        for fid, kind, val in (("cfg-settle", Input, str(self.state.get("settle_seconds", 30))),
+                               ("cfg-maxwait", Input, str(self.state.get("max_wait_seconds", 300))),
+                               ("cfg-bisync-poll", Input, str(self.state.get("bisync_poll_seconds", 900))),
+                               ("cfg-jobs", Input, str(self.state.get("max_concurrent_jobs", 4))),
+                               ("cfg-autofix-mounts", Checkbox, bool(self.state.get("auto_fix_stale_mounts", True))),
+                               ("cfg-scripts-dir", Input, str(sync_scripts_dir(self.state)))):
+            w = self.query_one(f"#{fid}", kind)
+            if fid not in shown or w.value == shown[fid]:
+                w.value = shown[fid] = val
 
         select = self.query_one("#log-unit-select", Select)
         options = self._build_log_unit_options()

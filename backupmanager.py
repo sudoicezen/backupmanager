@@ -15392,7 +15392,19 @@ def sync_put_back(state: dict, job: dict, prev: dict) -> str:
 
 
 def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[bool, str]:
-    """(Re)write the job's script and install its trigger; cleans up whatever the old setup used."""
+    """(Re)write the job's script and install its trigger; cleans up whatever the old setup used. A file that can't be written (a
+    full disk, a systemd folder that belongs to root) is a refusal with its reason, never an error that ends the save half-way
+    (r2-app-a-3): SYNC_TORN_DOWN says whether the old setup was already taken down."""
+    try:
+        return _apply_sync_job_now(state, job, old)
+    except OSError as e:
+        why = f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+        if job.get("id", "") in SYNC_TORN_DOWN:
+            why += " — its old setup was already taken down, so it doesn't run now: save it again once that's fixed"
+        return False, why
+
+
+def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool, str]:
     if job.get("trigger") == "cron-root":
         bad = root_job_problem(job) or (None if SAFE_ID_RE.fullmatch(str(job.get("id") or "")) else
                                         "its id can only have letters, digits and . _ -") or next(
@@ -26602,7 +26614,10 @@ class Kopia:
             if L: return newest_first([(x["id"], moment(x.get("startTime"))) for x in L])
         return []
     def files(s, sid, frm):
-        out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
+        out = []
+        for x in call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n"):    # ("ID/folder/file")
+            if x.startswith(sid + "/") or not out: out.append(x)
+            else: out[-1] += "\n" + x       # (a name with a line break in it: the rest of it, not a line of its own)
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
     def bring(s, sid, frm, to, miss, over):
         if over: call([*s.k, "snapshot", "restore", sid, to], s.pre); return
@@ -26815,7 +26830,7 @@ def check_backup(kind, j, only):
             odd = [p for p, d in inside if not d and "�" in p]       # (a name the tool can't give as it is)
             inside = [(p, d) for p, d in inside if "�" not in p]
             at, old = (os.path.dirname(to), os.path.dirname(frm)) if one else (to, frm)
-            gone = lost(at, [p for p, _ in inside], R[n].root)
+            gone = lost(at, [p for p, _ in inside], R[n].root, wild=isinstance(R[n], Borg))
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
             cut, mine = half(at, files), sorted(half(at, files, "n"))
             # (a folder that's gone as a whole is asked for once, not file by file)
@@ -26836,9 +26851,12 @@ def check_backup(kind, j, only):
     for n, why in bad:
         if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
     return res
-def lost(base, names, root):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
-    code = "import os,sys; b=os.fsencode(sys.argv[1]); sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not os.path.lexists(os.path.join(b,x))))"
-    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
+def lost(base, names, root, wild=False):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
+    # (wild: Borg gives each byte of a name that isn't UTF-8 as "?" - a résumé.doc from a Latin-1 computer is "r?sum?.doc": there when a name of that shape is)
+    code = ("import os,sys,glob; b=os.fsencode(sys.argv[1]); w=sys.argv[2]=='1'; "
+            "there=lambda x: os.path.lexists(os.path.join(b,x)) or (w and b'?' in x and bool(glob.glob(os.path.join(glob.escape(b),glob.escape(x).replace(b'[?]',b'?'))))); "
+            "sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not there(x)))")
+    return {os.fsdecode(x) for x in py(code, base, "1" if wild else "0", root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
 def half(base, names, kinds="ot"):
     H, b = {p for p, k in halves().items() if k in kinds}, os.path.realpath(base)
     return {x for x in names if os.path.join(b, x) in H} if H else set()
@@ -40813,6 +40831,14 @@ def other_users_of_location(state: dict, loc: str, job: dict) -> list[str]:
                 out.append(f"backup '{b.get('name')}'")
     for p in state.get("backrest_jobs", []):
         out += [f"Backrest plan '{d.get('plan_id') or d.get('name')}'" for d in br_dests(p) if places_overlap(loc, d.get("uri", ""))]
+    for c in state.get("cfgbak_jobs", []):      # (the settings and passwords a rebuild needs: wiped with it, without a word)
+        for d in c.get("dests") or []:
+            try:
+                there = places_overlap(loc, cfgbak_dest_label(d))
+            except (KeyError, TypeError, AttributeError):
+                there = False
+            if there:
+                out.append(f"config backup '{c.get('name')}'")
     return list(dict.fromkeys(out))
 
 
@@ -45316,7 +45342,12 @@ class SyncJobModal(EscModal):   # → dict | None
 
             def chosen(v: dict | None) -> None:
                 if v is not None:
-                    self.adv.update(adv_from(v))
+                    vals = adv_from(v)
+                    # (r2-modals-3: worked out from the folders as they were when ⚙️ was opened — maybe still empty: only kept when you
+                    # changed it; else saving works it out from the folders you then fill in)
+                    if "keep_extra" not in self.adv and "keep_extra" in now and vals.get("keep_extra") == bool(now["keep_extra"]):
+                        vals.pop("keep_extra", None)
+                    self.adv.update(vals)
                     self.query_one("#s-adv-status", Label).update(adv_summary({**now, **self.adv}, "sync", self._app_state()))
             self.app.push_screen(FormModal("⚙️ Advanced — how careful this sync is", adv_fields(now, "sync", self._app_state()), "Use These", "primary",
                                            adv_problem), chosen)
@@ -55657,14 +55688,18 @@ class BackupManagerApp(App):
 
         self._update_sync_summary_label()
 
-        self.query_one("#cfg-settle", Input).value = str(self.state.get("settle_seconds", 30))
-        self.query_one("#cfg-maxwait", Input).value = str(self.state.get("max_wait_seconds", 300))
-        self.query_one("#cfg-bisync-poll", Input).value = str(self.state.get("bisync_poll_seconds", 900))
-        self.query_one("#cfg-jobs", Input).value = str(self.state.get("max_concurrent_jobs", 4))
-        self.query_one("#cfg-autofix-mounts", Checkbox).value = bool(
-            self.state.get("auto_fix_stale_mounts", True)
-        )
-        self.query_one("#cfg-scripts-dir", Input).value = str(sync_scripts_dir(self.state))
+        # (r2-app-a-7: a backup or a saved sync ending calls this while you type here: a field you changed keeps what you typed until
+        # you save — only one that still shows what was filled in last time takes the saved value)
+        shown = self.__dict__.setdefault("_cfg_shown", {})
+        for fid, kind, val in (("cfg-settle", Input, str(self.state.get("settle_seconds", 30))),
+                               ("cfg-maxwait", Input, str(self.state.get("max_wait_seconds", 300))),
+                               ("cfg-bisync-poll", Input, str(self.state.get("bisync_poll_seconds", 900))),
+                               ("cfg-jobs", Input, str(self.state.get("max_concurrent_jobs", 4))),
+                               ("cfg-autofix-mounts", Checkbox, bool(self.state.get("auto_fix_stale_mounts", True))),
+                               ("cfg-scripts-dir", Input, str(sync_scripts_dir(self.state)))):
+            w = self.query_one(f"#{fid}", kind)
+            if fid not in shown or w.value == shown[fid]:
+                w.value = shown[fid] = val
 
         select = self.query_one("#log-unit-select", Select)
         options = self._build_log_unit_options()
@@ -77709,6 +77744,7 @@ class BackupManagerApp(App):
                 self.state.update(was)
                 self.set_status(f"❌ Nothing was saved: the settings file can't be written ({e.strerror or e}).")
                 return True
+            self.__dict__.pop("_cfg_shown", None)      # (saved: the fields show the settings again from the next refresh)
 
             errs: list[str] = []
             for rj in self.state.get("restic_jobs", []):

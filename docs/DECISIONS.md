@@ -8,6 +8,9 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [What you type on Settings stays until you save (decided 2026-12-18)](#what-you-type-on-settings-stays-until-you-save-decided-2026-12-18)
+- [For Borg, "?" in a name is one character it couldn't give (decided 2026-12-18)](#for-borg--in-a-name-is-one-character-it-couldnt-give-decided-2026-12-18)
+- [Advanced keeps only what you changed (decided 2026-12-18)](#advanced-keeps-only-what-you-changed-decided-2026-12-18)
 - [Folders that are there keep their permissions after a restore (decided 2026-12-18)](#folders-that-are-there-keep-their-permissions-after-a-restore-decided-2026-12-18)
 - [--self-test only looks (decided 2026-12-18)](#--self-test-only-looks-decided-2026-12-18)
 - [Undo refuses what Removed Jobs refuses (decided 2026-12-18)](#undo-refuses-what-removed-jobs-refuses-decided-2026-12-18)
@@ -115,6 +118,26 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## What you type on Settings stays until you save (decided 2026-12-18)
+
+A backup or a saved sync ending refreshes every page, and that put the saved values back into the Settings fields while
+you typed. Now a field is filled in only while it still shows what was filled in last time; one you changed keeps your
+text until you save (then they all follow the settings again). Chosen over "never refresh that page": a value changed
+elsewhere (a config backup restored) still shows.
+
+## For Borg, "?" in a name is one character it couldn't give (decided 2026-12-18)
+
+Borg 1.2 lists a name that isn't UTF-8 (an old résumé.doc from a Latin-1 computer) with "?" for each such byte (checked
+with Borg 1.2.8), so the restore kit called those files missing. For Borg only, a name with "?" counts as there when a
+file of that shape is there; one that's really gone is still said. Not for the other tools: there "?" is a real "?".
+Kopia's listing is read with a line break inside a name as part of that name (untested here: no Kopia).
+
+## Advanced keeps only what you changed (decided 2026-12-18)
+
+⚙️ Advanced on a new rsync job shows "keep hard links and ACLs" as worked out from the folders typed so far — maybe none.
+"Use These" kept that guess, so a job between two Linux disks no longer kept them. Now it's kept only when you changed
+it; otherwise saving works it out from the folders you filled in.
 
 ## Folders that are there keep their permissions after a restore (decided 2026-12-18)
 

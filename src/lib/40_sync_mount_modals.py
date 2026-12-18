@@ -381,7 +381,12 @@ class SyncJobModal(EscModal):   # → dict | None
 
             def chosen(v: dict | None) -> None:
                 if v is not None:
-                    self.adv.update(adv_from(v))
+                    vals = adv_from(v)
+                    # (r2-modals-3: worked out from the folders as they were when ⚙️ was opened — maybe still empty: only kept when you
+                    # changed it; else saving works it out from the folders you then fill in)
+                    if "keep_extra" not in self.adv and "keep_extra" in now and vals.get("keep_extra") == bool(now["keep_extra"]):
+                        vals.pop("keep_extra", None)
+                    self.adv.update(vals)
                     self.query_one("#s-adv-status", Label).update(adv_summary({**now, **self.adv}, "sync", self._app_state()))
             self.app.push_screen(FormModal("⚙️ Advanced — how careful this sync is", adv_fields(now, "sync", self._app_state()), "Use These", "primary",
                                            adv_problem), chosen)

@@ -1217,6 +1217,14 @@ def other_users_of_location(state: dict, loc: str, job: dict) -> list[str]:
                 out.append(f"backup '{b.get('name')}'")
     for p in state.get("backrest_jobs", []):
         out += [f"Backrest plan '{d.get('plan_id') or d.get('name')}'" for d in br_dests(p) if places_overlap(loc, d.get("uri", ""))]
+    for c in state.get("cfgbak_jobs", []):      # (the settings and passwords a rebuild needs: wiped with it, without a word)
+        for d in c.get("dests") or []:
+            try:
+                there = places_overlap(loc, cfgbak_dest_label(d))
+            except (KeyError, TypeError, AttributeError):
+                there = False
+            if there:
+                out.append(f"config backup '{c.get('name')}'")
     return list(dict.fromkeys(out))
 
 

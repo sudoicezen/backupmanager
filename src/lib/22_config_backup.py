@@ -953,7 +953,10 @@ class Kopia:
             if L: return newest_first([(x["id"], moment(x.get("startTime"))) for x in L])
         return []
     def files(s, sid, frm):
-        out = call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n")    # ("ID/folder/file")
+        out = []
+        for x in call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n"):    # ("ID/folder/file")
+            if x.startswith(sid + "/") or not out: out.append(x)
+            else: out[-1] += "\n" + x       # (a name with a line break in it: the rest of it, not a line of its own)
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]
     def bring(s, sid, frm, to, miss, over):
         if over: call([*s.k, "snapshot", "restore", sid, to], s.pre); return
@@ -1166,7 +1169,7 @@ def check_backup(kind, j, only):
             odd = [p for p, d in inside if not d and "�" in p]       # (a name the tool can't give as it is)
             inside = [(p, d) for p, d in inside if "�" not in p]
             at, old = (os.path.dirname(to), os.path.dirname(frm)) if one else (to, frm)
-            gone = lost(at, [p for p, _ in inside], R[n].root)
+            gone = lost(at, [p for p, _ in inside], R[n].root, wild=isinstance(R[n], Borg))
             files = [p for p, d in inside if not d]; miss = [p for p in files if p in gone]
             cut, mine = half(at, files), sorted(half(at, files, "n"))
             # (a folder that's gone as a whole is asked for once, not file by file)
@@ -1187,9 +1190,12 @@ def check_backup(kind, j, only):
     for n, why in bad:
         if not any(r["state"] == "error" for r in res): res.append({"to": dests(kind, j)[n - 1], "state": "unseen", "why": why})
     return res
-def lost(base, names, root):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
-    code = "import os,sys; b=os.fsencode(sys.argv[1]); sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not os.path.lexists(os.path.join(b,x))))"
-    return {os.fsdecode(x) for x in py(code, base, root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
+def lost(base, names, root, wild=False):     # which of these aren't there (as root when only root may look), or only half: begun by a restore that never finished
+    # (wild: Borg gives each byte of a name that isn't UTF-8 as "?" - a résumé.doc from a Latin-1 computer is "r?sum?.doc": there when a name of that shape is)
+    code = ("import os,sys,glob; b=os.fsencode(sys.argv[1]); w=sys.argv[2]=='1'; "
+            "there=lambda x: os.path.lexists(os.path.join(b,x)) or (w and b'?' in x and bool(glob.glob(os.path.join(glob.escape(b),glob.escape(x).replace(b'[?]',b'?'))))); "
+            "sys.stdout.buffer.write(b'\\0'.join(x for x in sys.stdin.buffer.read().split(b'\\0') if x and not there(x)))")
+    return {os.fsdecode(x) for x in py(code, base, "1" if wild else "0", root=root, data=b"\0".join(os.fsencode(x) for x in names)).split(b"\0") if x} | half(base, names)
 def half(base, names, kinds="ot"):
     H, b = {p for p, k in halves().items() if k in kinds}, os.path.realpath(base)
     return {x for x in names if os.path.join(b, x) in H} if H else set()

@@ -131,7 +131,9 @@ elsewhere (a config backup restored) still shows.
 Borg 1.2 lists a name that isn't UTF-8 (an old résumé.doc from a Latin-1 computer) with "?" for each such byte (checked
 with Borg 1.2.8), so the restore kit called those files missing. For Borg only, a name with "?" counts as there when a
 file of that shape is there; one that's really gone is still said. Not for the other tools: there "?" is a real "?".
-Kopia's listing is read with a line break inside a name as part of that name (untested here: no Kopia).
+Kopia's listing is read with a line break inside a name as part of that name (Kopia 0.23.1 prints the rest of such a
+name as a line of its own; checked), and the line break that ends the listing is not part of the last name. Kopia gives
+a byte that isn't UTF-8 as "�": that name is said as "can't be compared: look yourself", never as missing.
 
 ## Advanced keeps only what you changed (decided 2026-12-18)
 

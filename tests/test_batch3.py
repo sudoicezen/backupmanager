@@ -348,8 +348,11 @@ def test_odd_names_that_are_there_are_not_missing(tmp_path, tool):
         man.write_text(_json.dumps({**_json.loads(man.read_text()), "home": str(tmp_path / "old"), "files": [
             {"cat": "app", "path": "~/.config/backupmanager/state.json", "member": "files/0"}]}))
     key = f"{tool}:j"
-    assert D("check", key) == ["ok", f"whole: {docs}"]
-    os.unlink(os.fsencode(str(docs)) + b"/r\xe9sum\xe9.doc")       # (really gone: still said)
+    # (Kopia gives those bytes as "\ufffd": not comparable, so said as such — never "missing". Borg's "?" is matched)
+    odd = ["  (1 file(s) there have names that can't be compared: look yourself)"] if tool == "kopia" else []
+    assert D("check", key) == ["ok", f"whole: {docs}", *odd]
+    gone = os.fsencode(str(docs)) + (b"/line\nbreak.txt" if tool == "kopia" else b"/r\xe9sum\xe9.doc")
+    os.unlink(gone)       # (really gone: still said)
     assert D("check", key)[0] != "ok"
 
 

@@ -26615,7 +26615,8 @@ class Kopia:
         return []
     def files(s, sid, frm):
         out = []
-        for x in call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").split("\n"):    # ("ID/folder/file")
+        # (the listing ends with a line break: not part of the last name — it made every snapshot's last file "missing")
+        for x in call([*s.k, "ls", "-r", sid], s.pre).decode(errors="surrogateescape").removesuffix("\n").split("\n"):    # ("ID/folder/file")
             if x.startswith(sid + "/") or not out: out.append(x)
             else: out[-1] += "\n" + x       # (a name with a line break in it: the rest of it, not a line of its own)
         return [(frm.rstrip("/") + x[len(sid):].rstrip("/"), x.endswith("/"), 0) for x in out if x.startswith(sid + "/")]

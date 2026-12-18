@@ -453,3 +453,20 @@ def test_the_last_log_is_the_plans_own(monkeypatch, tmp_path):
         (tmp_path / f"backupmanager-backrest-{n}.log").write_text("x")
     last = BM.BackupManagerApp._br_last_log(types.SimpleNamespace(), {"name": "media"})
     assert last.name == "backupmanager-backrest-media-2026-01-01_02-00-00.log"
+
+
+async def test_a_plan_that_failed_to_import_is_never_said_to_turn_off(bm, monkeypatch):
+    """import-drills-8: one plan failed, the container kept: 'turn these plans off in Backrest' named them all."""
+    def body(w, app):
+        app.state["backrest_jobs"] = []
+        w.fail = {"photos"}
+        out = w.confirm_import([view_of("docs", "/srv/docs"), view_of("photos", "/srv/photos", repo_id="p")])
+        assert "❌ photos" in out and "✅ docs" in out, out
+        off = next(x for x in out.splitlines() if "off in Backrest" in x)
+        assert "docs" in off and "photos" not in off, out
+        assert any("Leave this plan on in Backrest: photos" in x for x in out.splitlines()), out
+        # nothing moved: nothing to turn off, nothing newly listed
+        w.fail = {"music"}
+        out = w.confirm_import([view_of("music", "/srv/music", repo_id="m")])
+        assert "off in Backrest (" not in out and "now listed" not in out and "Leave this plan on" in out, out
+    await with_app(bm, monkeypatch, body)

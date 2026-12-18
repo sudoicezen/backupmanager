@@ -102,8 +102,12 @@ def backrest_schedule(plan: dict) -> tuple[str, str]:
             cal, note = "monthly", f"every {n} days in Backrest — monthly here (more often: keeps more, never less)"
     elif _int_or(sch.get("maxFrequencyHours")) > 0:
         n = _int_or(sch.get("maxFrequencyHours"))
-        if n <= 23:
+        if n <= 23 and 24 % n == 0:
             cal, note = f"*-*-* 00/{n}:00:00", f"every {n} hour(s)"
+        elif n <= 23:      # ("00/18" is 00:00 and 18:00: twice a day, 6 hours apart — the nearest even step more often)
+            d = max(x for x in (1, 2, 3, 4, 6, 8, 12) if x <= n)
+            cal, note = (f"*-*-* 00/{d}:00:00", f"every {n} hours in Backrest — every {d} hours here (more often: "
+                         f"keeps more, never less; a 'keep the last …' rule then reaches back less far)")
         elif n % 24 == 0 and n // 24 < 28:
             d = n // 24
             cal, note = ("daily" if d == 1 else oncal_days_out(f"*-*-01/{d} 02:00:00")), f"every {n} hours (every {d} day(s))"

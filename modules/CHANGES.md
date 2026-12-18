@@ -68,6 +68,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **14** (not released yet) — after an import where a plan failed, only the plans that moved are named to turn off in Backrest, and the failed ones are said to stay on; "every 18 hours" (or any step that doesn't fit a day) runs every 12 hours (the nearest even step, more often) and says so — it ran at 00:00 and 18:00.
 - **13** (not released yet) — a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over.
 - **12** (not released yet) — a converted job's password is on the disk before the plan is switched off.
 - **11** (not released yet) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.

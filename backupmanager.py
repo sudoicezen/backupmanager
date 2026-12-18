@@ -49151,6 +49151,13 @@ def split_notes(job: dict, repos: list[dict]) -> str:
     off = [r["repo"] for r in repos if r.get("disabled")]
     if off:
         out.append(f"Switched off now, and it stays off (its timer isn't turned on): {', '.join(off)}.")
+    going = {r["repo"] for r in repos}
+    stay = [r for r in restic_repos(job) if r["repo"] not in going]
+    if job.get("disabled") and stay and all(r.get("disabled") for r in stay):
+        # (split_restic_dest does it: a job whose every destination is off would still run its timer for nothing)
+        out.append(f"⚠️ Every destination left on '{job['name']}' is switched off, so its first one ({stay[0]['repo']}) is "
+                   "switched on again and backed up to from its next run. Switch it off on the job afterwards if you don't "
+                   "want that.")
     return "\n\n".join(out)
 
 
@@ -49305,6 +49312,11 @@ def sync_merge_notes(a: dict, b: dict) -> list[str]:
     for k, what in (("alert", "Its alerts go where"), ("snap_view", "It reads from a snapshot or not as")):
         if a.get(k) != b.get(k):
             out.append(f"{what} '{sync_name(a)}' says.")
+    if bool(a.get("keep_extra")) != bool(b.get("keep_extra")):
+        keeps = a if a.get("keep_extra") else b
+        out.append(f"⚠️ '{sync_name(keeps)}' keeps permissions lists (ACLs), extended attributes and hard links; the "
+                   "merged sync won't (the other's destination may not be able to hold them). Turn it back on in the "
+                   "merged sync's Advanced settings if every destination can.")
     return out
 
 
@@ -50430,17 +50442,33 @@ def sec_apply(state: dict, item: dict) -> tuple[bool, str]:
         except OSError as e:
             return False, f"{p}: {e.strerror or e}"
     if act == "check":
+        before = job.get("check")
         job["check"] = {**(job.get("check") or {}), "enabled": True,
                         "schedule": (job.get("check") or {}).get("schedule") or CHECK_DEFAULT_SCHEDULE,
                         "percent": (job.get("check") or {}).get("percent", 5)}
         save_state(state)
         ok, msg, _p = install_check(kind, job, state)
+        if not ok:         # (never shown as on while nothing runs: the setting goes back to what it was)
+            if before is None:
+                job.pop("check", None)
+            else:
+                job["check"] = before
+            save_state(state)
+            msg += " — so it stays as it was (off)."
         return ok, f"{job['name']}: {msg}"
     if act == "drill":
+        before = job.get("drill")
         job["drill"] = {**(job.get("drill") or {}), "enabled": True,
                         "schedule": (job.get("drill") or {}).get("schedule") or "*-*-15 04:10:00"}
         save_state(state)
         ok, msg = install_drill_timer(kind, job)
+        if not ok:         # (never shown as on while nothing runs: the setting goes back to what it was)
+            if before is None:
+                job.pop("drill", None)
+            else:
+                job["drill"] = before
+            save_state(state)
+            msg += " — so it stays as it was (off)."
         return ok, f"{job['name']}: {msg}"
     if act == "stale":
         state.setdefault("notify", {})["stale_alerts"] = True

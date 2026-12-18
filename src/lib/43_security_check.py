@@ -259,17 +259,33 @@ def sec_apply(state: dict, item: dict) -> tuple[bool, str]:
         except OSError as e:
             return False, f"{p}: {e.strerror or e}"
     if act == "check":
+        before = job.get("check")
         job["check"] = {**(job.get("check") or {}), "enabled": True,
                         "schedule": (job.get("check") or {}).get("schedule") or CHECK_DEFAULT_SCHEDULE,
                         "percent": (job.get("check") or {}).get("percent", 5)}
         save_state(state)
         ok, msg, _p = install_check(kind, job, state)
+        if not ok:         # (never shown as on while nothing runs: the setting goes back to what it was)
+            if before is None:
+                job.pop("check", None)
+            else:
+                job["check"] = before
+            save_state(state)
+            msg += " — so it stays as it was (off)."
         return ok, f"{job['name']}: {msg}"
     if act == "drill":
+        before = job.get("drill")
         job["drill"] = {**(job.get("drill") or {}), "enabled": True,
                         "schedule": (job.get("drill") or {}).get("schedule") or "*-*-15 04:10:00"}
         save_state(state)
         ok, msg = install_drill_timer(kind, job)
+        if not ok:         # (never shown as on while nothing runs: the setting goes back to what it was)
+            if before is None:
+                job.pop("drill", None)
+            else:
+                job["drill"] = before
+            save_state(state)
+            msg += " — so it stays as it was (off)."
         return ok, f"{job['name']}: {msg}"
     if act == "stale":
         state.setdefault("notify", {})["stale_alerts"] = True

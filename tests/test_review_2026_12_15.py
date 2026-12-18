@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from conftest import load_bm, needs_root_owned_system
+from conftest import load_bm, needs_root_owned_system, write_state
 
 BM = load_bm()
 ROOT = BM.Path(__file__).resolve().parents[1]
@@ -1655,6 +1655,11 @@ def _in_app(check, size=(100, 30)):
     import asyncio
 
     async def go():
+        # (a blank setup is a first start: its 🚀 Guided Setup window opens after a background look around — on a busy
+        # machine after the popups below were closed, on top of what the check opens. A test without the bm fixture
+        # gets the same ready-made setup as one with it)
+        if "plugins_enabled" not in BM.load_state():
+            write_state(BM)
         app = BM.BackupManagerApp()
         async with app.run_test(size=size) as pilot:
             await pilot.pause(0.5)

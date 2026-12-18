@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 13,
-   "sha256": "cf979a1795e4b8c083e8afec18d71b2b4ce8a9099eccb0e7020c0409254a896d",
+   "version": 14,
+   "sha256": "98ef2982f15b341a3babc16fc7f8a0ea0c7ac8bc91b04d3d2ef7fff939e32b9f",
    "core_min": "2026.12.16.1",
-   "notes": "a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over"
+   "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so"
   },
   "container_common.py": {
    "id": "container_common",

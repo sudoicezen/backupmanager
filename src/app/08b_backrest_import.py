@@ -363,6 +363,7 @@
 
         def install(todo: list, notes: list[str]) -> None:
             left = [r[0]["plan_id"] for r in results if r[1].get("error")]   # (chosen, but not running here)
+            moved = []
             for view, job, old in todo:
                 conf_note = ""
                 prev = json.loads(json.dumps(job))
@@ -397,8 +398,7 @@
                     if job["check"].get("enabled"):
                         cok, cmsg, _sc = install_check("backrest", job, self.state)
                         msg += f" Repository checks: {cmsg}"
-                if not ok:
-                    left.append(view["plan_id"])
+                (moved if ok else left).append(view["plan_id"])
                 notes.append(("✅ " if ok else "❌ ") + f"{view['plan_id']}: {msg}")
             save_state(self.state)
             if opts.get("stop") and container and left:
@@ -414,8 +414,17 @@
                     notes.append(f"⚠️ Not moved here (you didn't choose them, or they couldn't be read): "
                                  f"{', '.join(opts['unticked'])} — with the container stopped nothing backs them up.")
             else:
-                notes.append("Remember to turn these plans off in Backrest (or stop its container).")
-            notes.append("The plans are now listed on Restic: Backups & Schedules (marked ⟵ Backrest).")
+                # (only the plans that moved: one that failed here must keep running in Backrest, or nothing backs it up)
+                if moved:
+                    notes.append(f"Remember to turn {'this plan' if len(moved) == 1 else 'these plans'} off in Backrest "
+                                 f"(or stop its container): {', '.join(moved)}.")
+                if left:
+                    notes.append(f"⚠️ Leave {'this plan' if len(left) == 1 else 'these plans'} on in Backrest: "
+                                 f"{', '.join(left)} — not set up here, so only Backrest backs "
+                                 f"{'it' if len(left) == 1 else 'them'} up.")
+            if moved:
+                notes.append(f"{'It is' if len(moved) == 1 else 'They are'} now listed on Restic: Backups & Schedules "
+                             "(marked ⟵ Backrest).")
             self.refresh_backrest_page()
             self._show_text("Backrest → restic", "\n".join(notes))
 

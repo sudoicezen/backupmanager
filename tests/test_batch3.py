@@ -1,4 +1,5 @@
 """Batch 3 (2026-12-17 on): the small findings about data, secrets, alerts and wrong information, each proven here."""
+import json
 import os
 import re
 import subprocess
@@ -609,3 +610,52 @@ def test_renaming_a_remote_follows_each_merged_plans_own_config(monkeypatch, tmp
     BM.rename_remote_everywhere(st, "nas", "box", True)
     j = st["backrest_jobs"][0]
     assert j["uri"] == "rclone:nas:main" and j["merged_plans"][0]["uri"] == "rclone:box:other", j
+
+
+def test_an_hour_step_that_doesnt_fit_a_day_runs_evenly_and_more_often(bm):
+    """import-drills-10: 'every 18 hours' became 00:00 and 18:00 — twice a day, 6 hours apart — and was called every 18 hours."""
+    import shutil, subprocess
+    for n in range(1, 24):
+        cal, note = bm.backrest_schedule({"schedule": {"maxFrequencyHours": n}})
+        step = int(cal.split("/")[1].split(":")[0])
+        assert 24 % step == 0 and step <= n and (step == n or f"every {step} hours here" in note), (n, cal, note)
+        if step != n:
+            assert "keep the last" in note, note
+    if shutil.which("systemd-analyze"):
+        out = subprocess.run(["systemd-analyze", "calendar", "--iterations=4",
+                              bm.backrest_schedule({"schedule": {"maxFrequencyHours": 18}})[0]],
+                             capture_output=True, text=True).stdout
+        hours = [ln.split()[-2][:2] for ln in out.splitlines() if "Iter" in ln or "Next" in ln]
+        assert hours[:4] == ["00", "12", "00", "12"] or hours[:4] == ["12", "00", "12", "00"], out
+
+
+def test_a_drill_or_check_that_couldnt_be_installed_isnt_left_switched_on(bm, monkeypatch):
+    """import-drills-12: 'Fix the simple ones' saved drill/check as on before installing; a refused install left it on."""
+    monkeypatch.setattr(bm, "install_drill_timer", lambda kind, job: (False, "root's files were refused"))
+    monkeypatch.setattr(bm, "install_check", lambda kind, job, state: (False, "sudo is gone", None))
+    job = {"name": "docs", "drill": {"schedule": "*-*-01 03:00:00"}}
+    st = {"restic_jobs": [job]}
+    ok, msg = bm.sec_apply(st, {"action": "drill", "kind": "restic", "ref": job})
+    assert not ok and job["drill"] == {"schedule": "*-*-01 03:00:00"} and "stays as it was" in msg, (job, msg)
+    ok, msg = bm.sec_apply(st, {"action": "check", "kind": "restic", "ref": job})
+    assert not ok and "check" not in job and "stays as it was" in msg, (job, msg)
+    saved = json.loads((bm.STATE_FILE).read_text())
+    assert not saved["restic_jobs"][0].get("check") and not saved["restic_jobs"][0]["drill"].get("enabled"), saved
+
+
+def test_merging_says_when_acls_and_hard_links_stop_being_kept(bm):
+    """tools-doctor-8: merge_syncs drops keep_extra when only one sync had it; the notes said nothing."""
+    a = {"id": "a", "label": "Photos", "tool": "rsync", "keep_extra": True}
+    b = {"id": "b", "label": "Photos 2", "tool": "rsync"}
+    notes = bm.sync_merge_notes(a, b) + bm.sync_merge_notes(b, a)
+    assert sum("'Photos' keeps permissions lists" in n and "won't" in n for n in notes) == 2, notes
+    assert not any("keeps permissions lists" in n for n in bm.sync_merge_notes(a, {**b, "keep_extra": True}))
+
+
+def test_splitting_says_when_the_first_destination_is_switched_on_again(bm):
+    """tools-doctor-10: the first destination off, the second on, the second split off: the first came back on, unsaid."""
+    job = {"name": "docs", "repo": "/srv/one", "disabled": True, "extra_repos": [{"repo": "/srv/two"}, {"repo": "/srv/three", "disabled": True}]}
+    note = bm.split_notes(job, [{"repo": "/srv/two"}])
+    assert "/srv/one) is switched on again" in note, note
+    assert "switched on again" not in bm.split_notes(job, [{"repo": "/srv/three", "disabled": True}])   # (two stays on)
+    assert "switched on again" not in bm.split_notes({**job, "disabled": False}, [{"repo": "/srv/two"}])

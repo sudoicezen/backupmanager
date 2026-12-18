@@ -709,7 +709,11 @@
             if kind == "r":
                 script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
                 if not script.exists():
-                    generate_restic_backup_files(job, self.state)
+                    ok_g, msg_g = generate_restic_backup_files(job, self.state)
+                    if not ok_g:      # (r2-app-b-8: a full disk — said, and the next job in the queue still runs)
+                        results.append(f"❌ {job['name']} — not run: {msg_g}")
+                        self._result(f"{prefix}💾 Restic backup — {job['name']}", False, f"Not run: {msg_g}")
+                        continue
                 title, key = f"{prefix}💾 Restic backup — {job['name']}", f"restic:{job['name']}"
                 rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                               RESTIC_LOGS_DIR, job["name"], restic=True,

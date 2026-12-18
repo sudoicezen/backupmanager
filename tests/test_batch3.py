@@ -378,3 +378,122 @@ def test_advanced_opened_before_the_folders_are_filled_in_doesnt_fix_keep_extra(
             app.pop_screen()
             await pilot.pause(0.2)
     _in_app(check)
+
+
+def test_clonezilla_never_says_uploaded_when_sudo_cant_look(tmp_path):
+    """r2-app-b-1: after hours of uploading an image, sudo's password had run out; nobody was there, so the count of files not yet
+    uploaded came out 0 and "Everything is uploaded" was said — the next step unmounts the remote."""
+    (tmp_path / "bin").mkdir()
+    s = tmp_path / "bin" / "sudo"
+    s.write_text("#!/bin/bash\nexit 1\n")       # (a password is wanted, and nobody types it)
+    s.chmod(0o755)
+    meta = tmp_path / "cache/vfsMeta/r"
+    meta.mkdir(parents=True)
+    (meta / "image.gz").write_text('{"Dirty": true}')
+    sc = f"CACHE={tmp_path}/cache; RNAME=r; CONF={tmp_path}/conf; RC_DIR={tmp_path}/rcd\n" + BM.CLONEZILLA_UPLOAD_BASH + "\nexit 0\n"
+    r = subprocess.run(["bash", "-c", sc], capture_output=True, text=True, timeout=60,
+                       env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+    assert "Everything is uploaded" not in r.stdout and r.returncode == 75, (r.returncode, r.stdout)
+    assert "can't be told whether the image is uploaded" in r.stdout
+
+
+async def test_the_copies_folder_is_a_full_path(bm):
+    """r2-app-b-3: Keep Settings took 'backups/copies' (no leading /): the copies went under whatever folder the app was started in."""
+    from test_screens import close_popups
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app._fh_settings_form()
+        await pilot.pause(0.2)
+        f = app.screen
+        assert isinstance(f, bm.FormModal)
+        v = f.collect()
+        assert f.validate({**v, "dir": "backups/copies"}) and not f.validate({**v, "dir": "~/copies"})
+        assert not f.validate({**v, "dir": "/srv/copies"})
+    # (one saved like that by an older version: the usual folder)
+    assert bm.fh_dir({"file_history": {"dir": "backups/copies"}}) == bm.FH_DIR_DEFAULT
+    assert str(bm.fh_dir({"file_history": {"dir": "/srv/copies"}})) == "/srv/copies"
+
+
+async def test_a_job_removed_while_its_save_was_checking_stays_removed(bm, monkeypatch):
+    """r2-app-b-7: Remove chosen while a save was still checking the repository. The save ended while the question was open and put a
+    new copy in its place, so Remove (which looked for the old one) left the job listed without its files; and a save that ended
+    after the Remove brought it back."""
+    from test_screens import close_popups
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        old = {"engine": "borg", "name": "a", "repo": "/r", "sources": ["/s"], "source": "/s"}
+        other = {"engine": "kopia", "name": "a", "repo": "/k", "sources": ["/s"], "source": "/s"}
+        app.state["backup_jobs"] = [old, other]
+        asked = []
+        monkeypatch.setattr(app, "_confirm", lambda *a, **k: asked.append(a[3]))
+        monkeypatch.setattr(app, "_table_row", lambda *a, **k: old)
+        monkeypatch.setattr(bm, "remove_backup_job_files", lambda *a, **k: None)
+        app._handle_engine_button("btn-borg-del")
+        app.state["backup_jobs"][0] = {**old, "repo": "/r2"}       # (the save ended meanwhile)
+        asked[0]()
+        assert app.state["backup_jobs"] == [other]
+        said = []
+        monkeypatch.setattr(app, "_result", lambda *a, **k: said.append(a))
+        app._commit_backup_entry("borg", {"name": "a", "source": ["/s"], "repo": "/r2"}, old)    # (or it ends after)
+        assert app.state["backup_jobs"] == [other] and said and "removed while" in said[0][2]
+
+
+@pytest.mark.parametrize("which", ["restic", "engine"])
+def test_job_files_that_cant_be_written_are_a_refusal_not_a_crash(tmp_path, monkeypatch, which):
+    """r2-app-b-8: 'Back up now' for a restic job whose script was missing, or its timer switched on, on a full disk: the error ended
+    the queue's worker (the jobs after it never ran) — and the same for Borg, Kopia and tar."""
+    monkeypatch.setattr(BM, "SCRIPTS_DIR", tmp_path / "ro")
+    (tmp_path / "ro").mkdir()
+    (tmp_path / "ro").chmod(0o500)
+    try:
+        if which == "restic":
+            job = {"name": "r", "repo": str(tmp_path / "repo"), "sources": ["/s"], "source": "/s", "password_file": str(tmp_path / "p")}
+            ok, msg = BM.generate_restic_backup_files(job, {"restic_jobs": [job]})
+        else:
+            job = {"engine": "borg", "name": "b", "repo": str(tmp_path / "repo"), "sources": ["/s"], "source": "/s",
+                   "password_file": str(tmp_path / "p"), "keep_daily": 7}
+            ok, msg = BM.generate_engine_backup_files(job, {"backup_jobs": [job]})
+    finally:
+        (tmp_path / "ro").chmod(0o700)
+    assert not ok and "couldn't be written" in msg, msg
+
+
+def test_a_copy_that_cant_be_kept_is_said_and_never_lands_under_an_empty_mount_point(tmp_path, monkeypatch):
+    """r2-config-3: the copies folder on a USB drive that isn't connected: the folder was made on this disk under the empty mount
+    point, or the copy failed without a word — and backupmanager went on to change ~/.bashrc, fstab… with nothing to undo it."""
+    f = tmp_path / "bashrc"
+    f.write_text("mine\n")
+    away = tmp_path / "media/usb/copies"
+    monkeypatch.setattr(BM, "FH_SETTINGS", {"dir": str(away)})
+    BM.FH_FAILED.clear()
+    assert BM.fh_keep(f, "before adding to PATH", "mine\nnew\n") == ""
+    assert not (tmp_path / "media").exists()
+    assert BM.FH_FAILED and "isn't there" in BM.FH_FAILED[0][1] and BM.FH_FAILED[0][0] == str(f)
+    BM.FH_FAILED.clear()
+    away.mkdir(parents=True)        # (connected: kept)
+    assert BM.fh_keep(f, "before adding to PATH", "mine\nnew\n") and not BM.FH_FAILED
+
+
+async def test_save_a_copy_now_says_what_wasnt_saved(bm, tmp_path, monkeypatch):
+    """r2-app-b-11: 'Save a copy of it now' with the copies folder away said "Saved 0 new copies (the others were unchanged)"."""
+    from test_screens import close_popups
+    f = tmp_path / "f.conf"
+    f.write_text("x\n")
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        app.state["file_history"] = {"dir": str(tmp_path / "media/usb/copies")}
+        monkeypatch.setattr(bm, "FH_SETTINGS", app.state["file_history"])
+        said = []
+        monkeypatch.setattr(app, "_result", lambda *a, **k: said.append(a))
+        app._fh_save_now([{"path": str(f), "root": False}])
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if said:
+                break
+        assert said and said[0][1] is False and "Not saved" in said[0][2] and "isn't there" in said[0][2], said

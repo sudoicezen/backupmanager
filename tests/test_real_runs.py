@@ -4433,7 +4433,7 @@ def test_clonezilla_waits_for_the_upload(tmp_path):
         pytest.skip("needs rclone and fuse")
     (tmp_path / "bin").mkdir()
     s = tmp_path / "bin" / "sudo"
-    s.write_text('#!/bin/bash\nexec "$@"\n')
+    s.write_text('#!/bin/bash\n[ "$1" = -v ] && exit 0\n[ "$1" = -n ] && shift\nexec "$@"\n')
     s.chmod(0o755)
     for d in ("dst", "mnt", "rcd"):
         (tmp_path / d).mkdir()

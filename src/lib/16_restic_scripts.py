@@ -884,6 +884,15 @@ bm_skip_clear() {   # bm_skip_clear DIR KEY — a run that skipped nothing: this
 
 
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    """Every file the job needs, written. A file that can't be written (a full disk, a folder that isn't writable) is (False, why) — never an
+    error that ends whatever called it (a queue of runs, a timer switched on: r2-app-b-8)."""
+    try:
+        return _write_restic_backup_files(job, state)
+    except OSError as e:
+        return False, f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+
+
+def _write_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
         # would ever run, and a single destination has no switch in the editor — the main one is on again

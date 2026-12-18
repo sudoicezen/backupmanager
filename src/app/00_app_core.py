@@ -1781,6 +1781,7 @@ class BackupManagerApp(App):
                 )
 
         self.set_interval(2.0, self._tick_active_jobs)
+        self.set_interval(2.0, self._say_fh_failed)      # (a safety copy that couldn't be kept: said, never quiet)
         # 1) One startup scan: can this machine run the TUI and its generated scripts at all?
         # 2) Then the per-utility scan for the view we open on (repeated on every view switch).
         self._focus_view_table("view-home")

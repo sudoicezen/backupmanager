@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A safety copy that can't be kept is said; the change still goes ahead (decided 2026-12-18)](#a-safety-copy-that-cant-be-kept-is-said-the-change-still-goes-ahead-decided-2026-12-18)
 - [What you type on Settings stays until you save (decided 2026-12-18)](#what-you-type-on-settings-stays-until-you-save-decided-2026-12-18)
 - [For Borg, "?" in a name is one character it couldn't give (decided 2026-12-18)](#for-borg--in-a-name-is-one-character-it-couldnt-give-decided-2026-12-18)
 - [Advanced keeps only what you changed (decided 2026-12-18)](#advanced-keeps-only-what-you-changed-decided-2026-12-18)
@@ -118,6 +119,15 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A safety copy that can't be kept is said; the change still goes ahead (decided 2026-12-18)
+
+Before backupmanager changes a file of yours (~/.bashrc, rclone.conf, fstab…) it keeps a copy, and "keeping a copy must
+not stop the change" stays: a fix you asked for isn't refused because a USB drive is away. But a copy that couldn't be
+kept was silent — and with the copies folder on a drive that wasn't connected, the folder was made on this disk under
+the empty mount point and "copy saved" was said. Now a chosen copies folder that isn't there is never made (choosing it
+makes it), and every copy that couldn't be kept is said on screen and in the activity log: the change went ahead and
+can't be undone from Changed Files. "Save a copy now" lists what wasn't saved and why.
 
 ## What you type on Settings stays until you save (decided 2026-12-18)
 

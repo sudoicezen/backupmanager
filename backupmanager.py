@@ -18607,6 +18607,15 @@ bm_skip_clear() {   # bm_skip_clear DIR KEY — a run that skipped nothing: this
 
 
 def generate_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    """Every file the job needs, written. A file that can't be written (a full disk, a folder that isn't writable) is (False, why) — never an
+    error that ends whatever called it (a queue of runs, a timer switched on: r2-app-b-8)."""
+    try:
+        return _write_restic_backup_files(job, state)
+    except OSError as e:
+        return False, f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+
+
+def _write_restic_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     if all(r.get("disabled") for r in restic_repos(job)):
         # every destination switched off (left over from removing / splitting off the last one that was on): nothing
         # would ever run, and a single destination has no switch in the editor — the main one is on again
@@ -20209,17 +20218,22 @@ CLONEZILLA_CACHE = "/var/cache/backupmanager-clonezilla"
 # After Clonezilla wrote to a cloud remote: rclone uploads in the background, and unmounting ends it — the image never arrived,
 # and "✅" was said. Its cache marks every file not uploaded yet ("Dirty"): wait until none is left.
 CLONEZILLA_UPLOAD_BASH = r"""
-bm_left() { sudo grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }      # (this remote's only)
+# (this remote's only. "?": sudo can't look without its password any more — after hours of uploading it had expired, and a refused
+# sudo counted as "0 left": "Everything is uploaded" while it wasn't. Asked once, for someone who's there; never a guess)
+bm_left() { sudo -n true 2>/dev/null || { echo '?'; return; }; sudo -n grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }
+bm_count() { N=$(bm_left); if [ "$N" = '?' ] && sudo -v; then N=$(bm_left); fi; }
 STOP=''; OFF=''; trap 'STOP=1' INT
-N=$(bm_left)
-[ "$N" -gt 0 ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
-while [ "$N" -gt 0 ] && [ -z "$STOP" ]; do
+bm_count
+[ "$N" != 0 ] && [ "$N" != '?' ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
+while [ "$N" != 0 ] && [ "$N" != '?' ] && [ -z "$STOP" ]; do
     findmnt -rn /home/partimag >/dev/null || { echo "!!! The upload stopped: the remote isn't mounted any more."; OFF=1; break; }
-    printf '\r    %s file(s) left…   ' "$N"; sleep 5; N=$(bm_left)
+    printf '\r    %s file(s) left…   ' "$N"; sleep 5; bm_count
 done
 trap - INT
-if [ "$N" -gt 0 ]; then
-    echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."
+if [ "$N" != 0 ]; then
+    if [ "$N" = '?' ]; then echo; echo "!!! It can't be told whether the image is uploaded: sudo wasn't allowed to look (its password ran out meanwhile)."
+        echo "    Nothing was unmounted, so an upload goes on. Look yourself: sudo grep -rl '\"Dirty\": *true' $CACHE/vfsMeta | wc -l  (0: done)"
+    else echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."; fi
     if [ -n "$OFF" ]; then echo "    Start Clonezilla here again with the same remote: the upload goes on from there."
     else echo "    /home/partimag stays mounted, so the upload goes on. When it's done: sudo umount /home/partimag"; fi
     trap - EXIT     # (the running mount still needs its settings)
@@ -21487,6 +21501,15 @@ def kopia_folder_note(missing: list[str]) -> str:
 
 
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    """Every file the job needs, written. A file that can't be written (a full disk, a folder that isn't writable) is (False, why) — never an
+    error that ends whatever called it (a queue of runs, a timer switched on: r2-app-b-8)."""
+    try:
+        return _write_engine_backup_files(job, state)
+    except OSError as e:
+        return False, f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+
+
+def _write_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     engine = job["engine"]
     slug = job["name"]
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -41472,7 +41495,8 @@ def _try_files(what: str, fn, *args) -> tuple[bool, str]:
     """One job's extra files: a failure to write them is said, never the end of the whole rewrite."""
     try:
         r = fn(*args)
-        return r[0], r[1]
+        # (a writer that refuses says "its files couldn't be written…" without the job: the note names it)
+        return r[0], (r[1] if r[0] or not what or str(what) in str(r[1]) else f"{what}: {r[1]}")
     except Exception as e:  # noqa: BLE001
         return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
 
@@ -47573,7 +47597,9 @@ def fh_settings(state: dict | None = None) -> dict:
     copies = s.get("copies", "days")
     return {"orig": orig if orig in FH_ORIG_MODES else "forever", "orig_days": days("orig_days", 365),
             "copies": copies if copies in FH_COPY_MODES else "days", "copies_days": days("copies_days", 30),
-            "dir": s.get("dir") or str(FH_DIR_DEFAULT)}
+            # (r2-app-b-3: a folder without a leading / — saved by an older version — was under whatever folder the app was started in: the
+            # copies were spread over several places, and "put it back" looked in one of them. The usual folder instead)
+            "dir": s.get("dir") if isinstance(s.get("dir"), str) and os.path.isabs(os.path.expanduser(s["dir"])) else str(FH_DIR_DEFAULT)}
 
 
 def fh_dir(state: dict | None = None) -> Path:
@@ -47821,16 +47847,39 @@ def _fh_beside(path: str, root: bool) -> str:
     return dest if ok else ""
 
 
+FH_FAILED: list[tuple[str, str]] = []      # (path, why) of copies that couldn't be kept — said by the app, then emptied
+
+
+def fh_copies_problem(state: dict | None = None) -> str:
+    """Why copies can't be kept now ('' = they can). A copies folder you chose is made when you choose it: one that isn't there is on a drive
+    or share that's away — making it would put your copies on this disk, under an empty mount point (r2-config-3)."""
+    d = fh_dir(state)
+    if not d.exists():
+        return "" if d == FH_DIR_DEFAULT else f"the copies folder {d} isn't there — is its drive or share connected?"
+    if not os.access(d, os.W_OK | os.X_OK):
+        return f"the copies folder {d} can't be written"
+    return ""
+
+
 def fh_keep(path, why: str = "", new: bytes | str | None = None, only_look: bool = False) -> str:
     """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
     new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
     only_look: a copy you asked for, nothing is about to change — a file that isn't there is never noted as "made by
     backupmanager" (putting that "original" back emptied a crontab you made later, your own lines too).
-    Never raises: keeping a copy must not stop the change itself."""
+    Never raises: keeping a copy must not stop the change itself — but one that couldn't be kept is never quiet (r2-app-b-11, r2-config-3):
+    in FH_FAILED (the app says it) and the activity log."""
     try:
         return _fh_keep(str(path), why or "changed by backupmanager", new, only_look)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        reason = str(e) if isinstance(e, FhCantKeep) else (getattr(e, "strerror", None) or str(e) or type(e).__name__)
+        FH_FAILED.append((str(path), reason))
+        with contextlib.suppress(Exception):
+            log_activity("Changed files", f"⚠️ No copy kept of {fh_label(str(path))}", f"{why}: {reason}".strip(": "))
         return ""
+
+
+class FhCantKeep(Exception):
+    """The copies folder can't take a copy now (its reason is the message)."""
 
 
 def _fh_unreadable(path: str) -> bool:
@@ -47860,6 +47909,9 @@ def _fh_keep(path: str, why: str, new, only_look: bool = False) -> str:
         return ""                 # copies of copies: no
     if fh_secret_path(path):
         return ""                 # secrets: never copied into your home folder
+    bad = fh_copies_problem()
+    if bad:
+        raise FhCantKeep(bad)
     data = fh_read(path)
     with FH_LOCK:
         idx = fh_load()
@@ -53770,6 +53822,7 @@ class BackupManagerApp(App):
                 )
 
         self.set_interval(2.0, self._tick_active_jobs)
+        self.set_interval(2.0, self._say_fh_failed)      # (a safety copy that couldn't be kept: said, never quiet)
         # 1) One startup scan: can this machine run the TUI and its generated scripts at all?
         # 2) Then the per-utility scan for the view we open on (repeated on every view switch).
         self._focus_view_table("view-home")
@@ -72689,6 +72742,12 @@ class BackupManagerApp(App):
 
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
+        if existing and not any(j is existing or (j.get("engine") == engine and j.get("name") == existing.get("name"))
+                                for j in self.state.get("backup_jobs", [])):
+            # (r2-app-b-7: removed while its repository was being checked — up to 90 s on a slow remote: the save never brings it back)
+            self._result("Not saved", False, f"'{existing.get('name')}' was removed while its repository was being checked, so this edit "
+                         "wasn't saved. Its backups and password file are still there: make the job again to use them.")
+            return
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
         if not existing and len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
             self._result("Job name", False, "That name is too long — 100 characters at most.")
@@ -72853,7 +72912,9 @@ class BackupManagerApp(App):
         elif action == "del":
             def do_remove() -> None:
                 remove_backup_job_files(engine, job["name"], job)
-                self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job]
+                # (by engine and name: a save that ended while this question was open put a new copy of the job in its place)
+                self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job and not (
+                    j.get("engine") == engine and j.get("name") == job["name"])]
                 save_state(self.state)
                 self.refresh_all()
                 self.set_status(f"Removed {engine} job '{job['name']}' (repository data & password file kept).")
@@ -76257,7 +76318,11 @@ class BackupManagerApp(App):
             if kind == "r":
                 script = SCRIPTS_DIR / f"restic-backup-{job['name']}.sh"
                 if not script.exists():
-                    generate_restic_backup_files(job, self.state)
+                    ok_g, msg_g = generate_restic_backup_files(job, self.state)
+                    if not ok_g:      # (r2-app-b-8: a full disk — said, and the next job in the queue still runs)
+                        results.append(f"❌ {job['name']} — not run: {msg_g}")
+                        self._result(f"{prefix}💾 Restic backup — {job['name']}", False, f"Not run: {msg_g}")
+                        continue
                 title, key = f"{prefix}💾 Restic backup — {job['name']}", f"restic:{job['name']}"
                 rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                               RESTIC_LOGS_DIR, job["name"], restic=True,
@@ -78382,6 +78447,18 @@ class BackupManagerApp(App):
                      "\n".join(notes) + "\n\nA service that was running keeps its old settings until it's restarted. "
                      "The version that was there before is in 📜 Versions, if you want it back.")
 
+    def _say_fh_failed(self, quiet: bool = False) -> list[tuple[str, str]]:
+        """Copies fh_keep couldn't keep since the last look: said once (the change itself went ahead). Returns them."""
+        if not quiet and getattr(self, "_fh_saving", False):
+            return []       # ("Save a copy now" says its own)
+        got = list(FH_FAILED)
+        del FH_FAILED[:len(got)]
+        if got and not quiet:
+            names = ", ".join(dict.fromkeys(fh_label(p) for p, _w in got))
+            self.notify(f"No safety copy of {names} was kept: {got[-1][1]}. The change went ahead, so it can't be undone from 🗂 Changed "
+                        "Files.", title="⚠️ Copy not kept", severity="warning", timeout=20)
+        return got
+
     def _fh_save_now(self, rows: list[dict]) -> None:
         if not rows:
             self.set_status("Nothing to save.")
@@ -78389,18 +78466,34 @@ class BackupManagerApp(App):
         if fh_settings(self.state)["copies"] == "none":
             self._result("💾 Save a copy", False, "Copies are turned off (⚙ Keep Settings).")
             return
+        skipped = 0
         if any(r["root"] for r in rows) and not self._prime_sudo():
+            skipped = sum(1 for r in rows if r["root"])
             rows = [r for r in rows if not r["root"]]
 
         def work() -> None:
             n = 0
-            for r in rows:
-                before = len(fh_load()["versions"])
-                fh_keep(r["path"], "saved by you", only_look=True)
-                n += len(fh_load()["versions"]) > before
+            self.call_from_thread(self._say_fh_failed)     # (older ones aren't this save's: said as usual, first)
+            self._fh_saving = True
+            try:
+                for r in rows:
+                    before = len(fh_load()["versions"])
+                    fh_keep(r["path"], "saved by you", only_look=True)
+                    n += len(fh_load()["versions"]) > before
+                failed = self.call_from_thread(self._say_fh_failed, True)
+            finally:
+                self._fh_saving = False
             self.call_from_thread(self._fh_refresh)
-            self.call_from_thread(self.set_status, f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}"
-                                  + (" (the others were unchanged since their last copy)." if n < len(rows) else "."))
+            # (r2-app-b-11: "Saved 0 new copies (unchanged)" was said when none could be written, or root's were left out)
+            bad = [f"{fh_label(p)}: {w}" for p, w in failed]
+            same = len(rows) - n - len(bad)
+            text = f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}" + (f"; {same} unchanged since their last copy" if same > 0 else "")
+            if skipped:
+                text += f"; {skipped} of root's file(s) left out: sudo wasn't allowed"
+            if bad:
+                self.call_from_thread(self._result, "💾 Save a copy", False, text + ".\n\nNot saved:\n" + "\n".join(bad))
+            else:
+                self.call_from_thread(self.set_status, text + ".")
         self.run_worker(work, thread=True, group="fh-save")
 
     def _fh_delete_menu(self, r: dict) -> None:
@@ -78447,6 +78540,8 @@ class BackupManagerApp(App):
                 return "You chose not to keep something — tick 'I understand the risk' to go on."
             if not v["dir"].strip():
                 return "Choose a folder for the copies."
+            if not os.path.isabs(os.path.expanduser(v["dir"].strip())):
+                return "The copies folder must be a full path: starting with / (or ~/ for a folder in your home folder)."
             return None
 
         def save(v: dict | None) -> None:

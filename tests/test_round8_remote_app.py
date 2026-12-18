@@ -304,8 +304,8 @@ async def _queues(bm, monkeypatch, body):
                 await gates[slug].wait()
             return (130 if run["cancelled"] else 0), ""
         monkeypatch.setattr(app, "_run_backup_with_progress", runner)
-        monkeypatch.setattr(bm, "generate_restic_backup_files", lambda *a, **k: None)
-        monkeypatch.setattr(bm, "generate_engine_backup_files", lambda *a, **k: None)
+        monkeypatch.setattr(bm, "generate_restic_backup_files", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(bm, "generate_engine_backup_files", lambda *a, **k: (True, ""))
         monkeypatch.setattr(app, "_show_text", lambda t, x: texts.append(x))
         await body(app, pilot, gates)
         await pilot.pause(0.5)

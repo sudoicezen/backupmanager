@@ -279,6 +279,18 @@
                      "\n".join(notes) + "\n\nA service that was running keeps its old settings until it's restarted. "
                      "The version that was there before is in 📜 Versions, if you want it back.")
 
+    def _say_fh_failed(self, quiet: bool = False) -> list[tuple[str, str]]:
+        """Copies fh_keep couldn't keep since the last look: said once (the change itself went ahead). Returns them."""
+        if not quiet and getattr(self, "_fh_saving", False):
+            return []       # ("Save a copy now" says its own)
+        got = list(FH_FAILED)
+        del FH_FAILED[:len(got)]
+        if got and not quiet:
+            names = ", ".join(dict.fromkeys(fh_label(p) for p, _w in got))
+            self.notify(f"No safety copy of {names} was kept: {got[-1][1]}. The change went ahead, so it can't be undone from 🗂 Changed "
+                        "Files.", title="⚠️ Copy not kept", severity="warning", timeout=20)
+        return got
+
     def _fh_save_now(self, rows: list[dict]) -> None:
         if not rows:
             self.set_status("Nothing to save.")
@@ -286,18 +298,34 @@
         if fh_settings(self.state)["copies"] == "none":
             self._result("💾 Save a copy", False, "Copies are turned off (⚙ Keep Settings).")
             return
+        skipped = 0
         if any(r["root"] for r in rows) and not self._prime_sudo():
+            skipped = sum(1 for r in rows if r["root"])
             rows = [r for r in rows if not r["root"]]
 
         def work() -> None:
             n = 0
-            for r in rows:
-                before = len(fh_load()["versions"])
-                fh_keep(r["path"], "saved by you", only_look=True)
-                n += len(fh_load()["versions"]) > before
+            self.call_from_thread(self._say_fh_failed)     # (older ones aren't this save's: said as usual, first)
+            self._fh_saving = True
+            try:
+                for r in rows:
+                    before = len(fh_load()["versions"])
+                    fh_keep(r["path"], "saved by you", only_look=True)
+                    n += len(fh_load()["versions"]) > before
+                failed = self.call_from_thread(self._say_fh_failed, True)
+            finally:
+                self._fh_saving = False
             self.call_from_thread(self._fh_refresh)
-            self.call_from_thread(self.set_status, f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}"
-                                  + (" (the others were unchanged since their last copy)." if n < len(rows) else "."))
+            # (r2-app-b-11: "Saved 0 new copies (unchanged)" was said when none could be written, or root's were left out)
+            bad = [f"{fh_label(p)}: {w}" for p, w in failed]
+            same = len(rows) - n - len(bad)
+            text = f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}" + (f"; {same} unchanged since their last copy" if same > 0 else "")
+            if skipped:
+                text += f"; {skipped} of root's file(s) left out: sudo wasn't allowed"
+            if bad:
+                self.call_from_thread(self._result, "💾 Save a copy", False, text + ".\n\nNot saved:\n" + "\n".join(bad))
+            else:
+                self.call_from_thread(self.set_status, text + ".")
         self.run_worker(work, thread=True, group="fh-save")
 
     def _fh_delete_menu(self, r: dict) -> None:
@@ -344,6 +372,8 @@
                 return "You chose not to keep something — tick 'I understand the risk' to go on."
             if not v["dir"].strip():
                 return "Choose a folder for the copies."
+            if not os.path.isabs(os.path.expanduser(v["dir"].strip())):
+                return "The copies folder must be a full path: starting with / (or ~/ for a folder in your home folder)."
             return None
 
         def save(v: dict | None) -> None:

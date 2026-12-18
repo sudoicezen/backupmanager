@@ -61,7 +61,9 @@ def fh_settings(state: dict | None = None) -> dict:
     copies = s.get("copies", "days")
     return {"orig": orig if orig in FH_ORIG_MODES else "forever", "orig_days": days("orig_days", 365),
             "copies": copies if copies in FH_COPY_MODES else "days", "copies_days": days("copies_days", 30),
-            "dir": s.get("dir") or str(FH_DIR_DEFAULT)}
+            # (r2-app-b-3: a folder without a leading / — saved by an older version — was under whatever folder the app was started in: the
+            # copies were spread over several places, and "put it back" looked in one of them. The usual folder instead)
+            "dir": s.get("dir") if isinstance(s.get("dir"), str) and os.path.isabs(os.path.expanduser(s["dir"])) else str(FH_DIR_DEFAULT)}
 
 
 def fh_dir(state: dict | None = None) -> Path:
@@ -309,16 +311,39 @@ def _fh_beside(path: str, root: bool) -> str:
     return dest if ok else ""
 
 
+FH_FAILED: list[tuple[str, str]] = []      # (path, why) of copies that couldn't be kept — said by the app, then emptied
+
+
+def fh_copies_problem(state: dict | None = None) -> str:
+    """Why copies can't be kept now ('' = they can). A copies folder you chose is made when you choose it: one that isn't there is on a drive
+    or share that's away — making it would put your copies on this disk, under an empty mount point (r2-config-3)."""
+    d = fh_dir(state)
+    if not d.exists():
+        return "" if d == FH_DIR_DEFAULT else f"the copies folder {d} isn't there — is its drive or share connected?"
+    if not os.access(d, os.W_OK | os.X_OK):
+        return f"the copies folder {d} can't be written"
+    return ""
+
+
 def fh_keep(path, why: str = "", new: bytes | str | None = None, only_look: bool = False) -> str:
     """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
     new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
     only_look: a copy you asked for, nothing is about to change — a file that isn't there is never noted as "made by
     backupmanager" (putting that "original" back emptied a crontab you made later, your own lines too).
-    Never raises: keeping a copy must not stop the change itself."""
+    Never raises: keeping a copy must not stop the change itself — but one that couldn't be kept is never quiet (r2-app-b-11, r2-config-3):
+    in FH_FAILED (the app says it) and the activity log."""
     try:
         return _fh_keep(str(path), why or "changed by backupmanager", new, only_look)
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        reason = str(e) if isinstance(e, FhCantKeep) else (getattr(e, "strerror", None) or str(e) or type(e).__name__)
+        FH_FAILED.append((str(path), reason))
+        with contextlib.suppress(Exception):
+            log_activity("Changed files", f"⚠️ No copy kept of {fh_label(str(path))}", f"{why}: {reason}".strip(": "))
         return ""
+
+
+class FhCantKeep(Exception):
+    """The copies folder can't take a copy now (its reason is the message)."""
 
 
 def _fh_unreadable(path: str) -> bool:
@@ -348,6 +373,9 @@ def _fh_keep(path: str, why: str, new, only_look: bool = False) -> str:
         return ""                 # copies of copies: no
     if fh_secret_path(path):
         return ""                 # secrets: never copied into your home folder
+    bad = fh_copies_problem()
+    if bad:
+        raise FhCantKeep(bad)
     data = fh_read(path)
     with FH_LOCK:
         idx = fh_load()

@@ -183,6 +183,12 @@
 
     def _commit_backup_entry(self, engine: str, v: dict, existing: dict | None) -> None:
         eng = BACKUP_ENGINES[engine]
+        if existing and not any(j is existing or (j.get("engine") == engine and j.get("name") == existing.get("name"))
+                                for j in self.state.get("backup_jobs", [])):
+            # (r2-app-b-7: removed while its repository was being checked — up to 90 s on a slow remote: the save never brings it back)
+            self._result("Not saved", False, f"'{existing.get('name')}' was removed while its repository was being checked, so this edit "
+                         "wasn't saved. Its backups and password file are still there: make the job again to use them.")
+            return
         name = sanitize_slug(v.get("name") or (existing or {}).get("name", ""))
         if not existing and len(name) > 100:   # (its script, unit and log names add ~40: too long crashed the save)
             self._result("Job name", False, "That name is too long — 100 characters at most.")
@@ -347,7 +353,9 @@
         elif action == "del":
             def do_remove() -> None:
                 remove_backup_job_files(engine, job["name"], job)
-                self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job]
+                # (by engine and name: a save that ended while this question was open put a new copy of the job in its place)
+                self.state["backup_jobs"] = [j for j in self.state.get("backup_jobs", []) if j is not job and not (
+                    j.get("engine") == engine and j.get("name") == job["name"])]
                 save_state(self.state)
                 self.refresh_all()
                 self.set_status(f"Removed {engine} job '{job['name']}' (repository data & password file kept).")

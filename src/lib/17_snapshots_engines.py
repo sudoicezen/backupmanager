@@ -273,17 +273,22 @@ CLONEZILLA_CACHE = "/var/cache/backupmanager-clonezilla"
 # After Clonezilla wrote to a cloud remote: rclone uploads in the background, and unmounting ends it — the image never arrived,
 # and "✅" was said. Its cache marks every file not uploaded yet ("Dirty"): wait until none is left.
 CLONEZILLA_UPLOAD_BASH = r"""
-bm_left() { sudo grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }      # (this remote's only)
+# (this remote's only. "?": sudo can't look without its password any more — after hours of uploading it had expired, and a refused
+# sudo counted as "0 left": "Everything is uploaded" while it wasn't. Asked once, for someone who's there; never a guess)
+bm_left() { sudo -n true 2>/dev/null || { echo '?'; return; }; sudo -n grep -rlsE '"Dirty": *true' "$CACHE/vfsMeta/${RNAME:-}" 2>/dev/null | wc -l; }
+bm_count() { N=$(bm_left); if [ "$N" = '?' ] && sudo -v; then N=$(bm_left); fi; }
 STOP=''; OFF=''; trap 'STOP=1' INT
-N=$(bm_left)
-[ "$N" -gt 0 ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
-while [ "$N" -gt 0 ] && [ -z "$STOP" ]; do
+bm_count
+[ "$N" != 0 ] && [ "$N" != '?' ] && echo && echo ">>> Uploading the image: this can take hours. (Ctrl+C: stop waiting, and leave it uploading.)"
+while [ "$N" != 0 ] && [ "$N" != '?' ] && [ -z "$STOP" ]; do
     findmnt -rn /home/partimag >/dev/null || { echo "!!! The upload stopped: the remote isn't mounted any more."; OFF=1; break; }
-    printf '\r    %s file(s) left…   ' "$N"; sleep 5; N=$(bm_left)
+    printf '\r    %s file(s) left…   ' "$N"; sleep 5; bm_count
 done
 trap - INT
-if [ "$N" -gt 0 ]; then
-    echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."
+if [ "$N" != 0 ]; then
+    if [ "$N" = '?' ]; then echo; echo "!!! It can't be told whether the image is uploaded: sudo wasn't allowed to look (its password ran out meanwhile)."
+        echo "    Nothing was unmounted, so an upload goes on. Look yourself: sudo grep -rl '\"Dirty\": *true' $CACHE/vfsMeta | wc -l  (0: done)"
+    else echo; echo "!!! $N file(s) are NOT uploaded yet. They are safe in $CACHE."; fi
     if [ -n "$OFF" ]; then echo "    Start Clonezilla here again with the same remote: the upload goes on from there."
     else echo "    /home/partimag stays mounted, so the upload goes on. When it's done: sudo umount /home/partimag"; fi
     trap - EXIT     # (the running mount still needs its settings)
@@ -1551,6 +1556,15 @@ def kopia_folder_note(missing: list[str]) -> str:
 
 
 def generate_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
+    """Every file the job needs, written. A file that can't be written (a full disk, a folder that isn't writable) is (False, why) — never an
+    error that ends whatever called it (a queue of runs, a timer switched on: r2-app-b-8)."""
+    try:
+        return _write_engine_backup_files(job, state)
+    except OSError as e:
+        return False, f"its files couldn't be written: {e.strerror or e}" + (f" ({e.filename})" if getattr(e, "filename", None) else "")
+
+
+def _write_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     engine = job["engine"]
     slug = job["name"]
     SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)

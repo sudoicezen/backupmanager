@@ -581,7 +581,8 @@ def _try_files(what: str, fn, *args) -> tuple[bool, str]:
     """One job's extra files: a failure to write them is said, never the end of the whole rewrite."""
     try:
         r = fn(*args)
-        return r[0], r[1]
+        # (a writer that refuses says "its files couldn't be written…" without the job: the note names it)
+        return r[0], (r[1] if r[0] or not what or str(what) in str(r[1]) else f"{what}: {r[1]}")
     except Exception as e:  # noqa: BLE001
         return False, f"{what}: not rewritten ({getattr(e, 'strerror', None) or e})"
 

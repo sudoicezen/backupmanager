@@ -5036,7 +5036,8 @@ def test_review9_step3(monkeypatch, tmp_path):
     assert not any("/.config/backupmanager/**" == x for x in ex)          # your settings are synced as usual
     assert BM.own_run_excludes({**job, "mode": "oneway"}) == []            # (only two-way jobs loop)
     sh = BM.render_sync_script({"syncs": [], "mounts": []}, job)
-    assert 'OWN_EXCL=(--exclude "/' in sh and '"${OWN_EXCL[@]}"' in sh
+    assert 'OWN_EXCL+=(--exclude "$BM_X")' in sh and '"${OWN_EXCL[@]}"' in sh     # (the list: its own helper file)
+    assert BM.sync_helper_files({"syncs": [], "mounts": []}, job)["own-excludes"].splitlines() == ex
     assert 'printf \'%s\' "$FILTER_SIG" > "$BISYNC_MARKER"' in sh   # a changed filter set → a safe new baseline
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
     assert "no such file" in BM.MARKER_CHECK_BASH and '|no such|' not in BM.MARKER_CHECK_BASH
@@ -5054,7 +5055,8 @@ def test_review9_step3(monkeypatch, tmp_path):
     script = tmp_path / "s.sh"
     real_which = BM.shutil.which
     monkeypatch.setattr(BM.shutil, "which", lambda n, *a, **k: str(fake / "rclone") if n == "rclone" else real_which(n, *a, **k))
-    script.write_text(BM.render_sync_script({"syncs": [], "mounts": []}, j2))
+    from conftest import write_sync_script
+    write_sync_script(BM, script, {"syncs": [], "mounts": []}, j2)
     monkeypatch.setattr(BM.shutil, "which", real_which)
     p = subprocess.Popen(["bash", str(script)], env={**BM.os.environ, "PATH": f"{fake}:/usr/bin:/bin"},
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -5533,10 +5535,11 @@ def test_sync_skip_list_never_copies_never_deletes(tmp_path):
     st = {"syncs": [job], "mounts": []}
     assert BM.apply_sync_job(st, job)[0]
     sh = BM.sync_script_path(st, job).read_text()
-    line = next(ln for ln in sh.splitlines() if ln.startswith("SKIP_EXCL=("))
-    line = line.rsplit(")   #", 1)[0] + ")"                          # (without its comment)
-    pats = subprocess.run(["bash", "-c", line + '; printf "%s\\n" "${SKIP_EXCL[@]}"'], capture_output=True,
-                          text=True).stdout.split("\n")
+    # (the list is in its helper file; the script puts --exclude before each line)
+    line = next(ln for ln in sh.splitlines() if ln.startswith("bm_lists BM_L skip;"))
+    pats = subprocess.run(["bash", "-c", BM.BM_READ_LIST_BASH + f'BM_LISTS={BM.shlex.quote(str(BM.sync_script_path(st, job))[:-3])}\n'
+                           'bm_lists() { bm_read_list "$1" "$BM_LISTS.$2"; }\n' + line + '; printf "%s\\n" "${SKIP_EXCL[@]}"'],
+                          capture_output=True, text=True).stdout.split("\n")
     assert pats[:2] == ["--exclude", "node_modules"] and "/Videos/raw/**" in pats and "*.iso" in pats
     assert '"${SKIP_EXCL[@]}"' in sh and "bm_net_mounts" in sh and '"${NETX[@]}"' in sh
     assert subprocess.run(["bash", "-n"], input=sh, text=True).returncode == 0
@@ -6225,7 +6228,7 @@ def test_sync_pause_and_resume(tmp_path, monkeypatch):
     edited = dict(job, dest=str(tmp_path / "newD"), mode="copy")
     assert BM.apply_sync_job(st, edited, dict(job))[0]
     sh = BM.Path(edited["script_path"]).read_text()
-    assert "newD" in sh and 'SYNC_MODE="copy"' in sh
+    assert 'SYNC_MODE="copy"' in sh and BM.helper_path(edited["script_path"], "dests").read_text() == str(tmp_path / "newD") + "\n"
     other = {"id": "o2", "source": str(a), "dest": str(tmp_path / "c"), "mode": "oneway", "trigger": "manual"}
     assert not BM.sync_merge_candidates({"syncs": [job, other]})      # (review: a paused job is never merged)
     job.pop("paused")
@@ -9951,7 +9954,8 @@ def test_plan_and_agreed_sync_refuse_a_folder_swapped_for_a_link(tmp_path):
     job = {"id": "s1", "label": "s1", "source": host, "dest": "/backup/x", "mode": "oneway", "trigger": "cron-root",
            "root_reads_user": True}
     st = BM.render_sync_script({"syncs": [job]}, job)
-    assert f'"{host}") W="{os.path.realpath(host)}"' in st and "now leads somewhere else than when the job was saved" in st
+    assert f"{host}\n{os.path.realpath(host)}\n" in BM.sync_helper_files({"syncs": [job]}, job)["places"]   # (its .places file)
+    assert "now leads somewhere else than when the job was saved" in st
 
 
 def test_agreed_root_sync_never_records_a_moved_folder_silently(tmp_path, monkeypatch):
@@ -9963,8 +9967,10 @@ def test_agreed_root_sync_never_records_a_moved_folder_silently(tmp_path, monkey
     data.mkdir()
     job = {"id": "s1", "label": "s1", "source": str(data), "dest": "/backup/x", "mode": "oneway",
            "trigger": "cron-root", "root_reads_user": True}
-    old = BM.render_sync_script({"syncs": [job]}, job)              # (what's installed: recorded data's place)
-    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, old) if cmd[:3] == ["sudo", "-n", "cat"] else (1, ""))
+    monkeypatch.setattr(BM, "ROOT_LIB_DIR", tmp_path / "lib")
+    (tmp_path / "lib").mkdir()
+    places = BM.helper_path(BM.sync_script_path({"syncs": [job]}, job), "places")   # (what's installed: recorded data's place)
+    places.write_text(BM.sync_helper_files({"syncs": [job]}, job)["places"])
     assert BM.sync_place_changes({"syncs": [job]}, job) == []        # (unchanged: fine)
     data.rename(tmp_path / "data.moved")
     (tmp_path / "elsewhere").mkdir()

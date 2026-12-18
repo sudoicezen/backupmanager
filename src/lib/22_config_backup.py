@@ -258,6 +258,8 @@ ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest
               "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-sync-", "backupmanager-replicate-",
               "backupmanager-outbox-")
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
+# (a sync's lists beside its script: backupmanager's SYNC_HELPER_KINDS)
+SYNC_LISTS = (".source", ".dests", ".own-excludes", ".skip", ".watch-exclude", ".places")
 import re
 STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
 SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
@@ -312,7 +314,7 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
         return (d == HOME + "/scripts" and n.endswith(".sh")) or \
-            (n.startswith("rclone-sync-") and n.endswith(".sh") and under(p, HOME))
+            (n.startswith("rclone-sync-") and n.endswith((".sh",) + SYNC_LISTS) and under(p, HOME))
     if cat == "ssh":
         return d == HOME + "/.ssh"
     if cat == "sshkeys":   # (a host's key may live elsewhere in your home — never a hidden settings / rc file)
@@ -327,7 +329,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         if d == "/etc/systemd/system":
             return n.startswith(ROOT_UNITS) and n.endswith((".service", ".timer", ".path"))
         return d in ("/usr/local/lib/backupmanager", "/usr/local/lib/rclone-tui") and (
-            n.endswith(".sh") or (n.startswith("backupmanager-drill-") and n.endswith(".py")))
+            n.endswith(".sh") or (n.startswith("backupmanager-drill-") and n.endswith(".py")) or
+            (n.startswith("rclone-sync-") and n.endswith(SYNC_LISTS)))
     return cat == "reference"
 def npath(f): return os.path.normpath(real(f["path"])) if real(f["path"]).startswith("/") else real(f["path"])
 if cmd == "info":
@@ -2848,8 +2851,9 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
         if j.get("script_path"):
             sp = Path(j["script_path"])
-            add("system" if sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) else "scripts", sp,
-                root=sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR))
+            for p in [sp, *sync_helper_paths(sp)]:     # (and its lists: the script reads its folders from them)
+                add("system" if sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) else "scripts", p,
+                    root=sp.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR))
 
     for name in ("config", "known_hosts", "authorized_keys"):
         add("ssh", SSH_DIR / name)
@@ -3881,7 +3885,7 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
             return True
         # per-job sync scripts may sit in a custom folder inside your home
-        return dest.name.startswith("rclone-sync-") and dest.suffix == ".sh" and \
+        return dest.name.startswith("rclone-sync-") and dest.name.endswith((".sh", *SYNC_HELPER_SUFFIXES)) and \
             str(dest).startswith(str(HOME).rstrip("/") + "/")
     if cat == "ssh":
         return dest.parent == SSH_DIR
@@ -3897,7 +3901,8 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
         if dest.parent == Path("/etc/systemd/system"):   # (only backupmanager's own units — never sshd.service…)
             return dest.suffix in (".service", ".timer", ".path") and dest.name.startswith(CFGBAK_ROOT_UNITS)
         return dest.parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR) and (
-            dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py"))
+            dest.suffix == ".sh" or (dest.name.startswith("backupmanager-drill-") and dest.suffix == ".py") or
+            (dest.name.startswith("rclone-sync-") and dest.name.endswith(SYNC_HELPER_SUFFIXES)))
     if cat == "reference":
         return True  # never written to its original path (goes to CFGBAK_REFERENCE_DIR)
     return False

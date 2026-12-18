@@ -6,6 +6,7 @@ import re
 import shutil
 import signal
 import socket
+import shlex
 import subprocess
 import time
 from pathlib import Path
@@ -287,7 +288,9 @@ def test_roots_script_checks_the_folder_behind_a_remote(tmp_path, monkeypatch, a
     sh = BM.render_sync_script({"syncs": []}, job)
     fn = re.search(r"^bm_root_read_ok\(\) \{.*?^\}", sh, re.S | re.M).group(0)
     is_remote = re.search(r"^is_remote\(\).*$", sh, re.M).group(0)
-    ask = lambda p: subprocess.run(["unshare", "-r", "bash", "-c", f'{is_remote}\n{fn}\nbm_root_read_ok "$1"', "x", p]).returncode == 0  # noqa: E731
+    # (where each folder led when saved: the job's .places file, read into SAVED_PLACES by the script)
+    places = "SAVED_PLACES=(" + " ".join(map(shlex.quote, BM.sync_helper_files({"syncs": []}, job)["places"].splitlines())) + ")"
+    ask = lambda p: subprocess.run(["unshare", "-r", "bash", "-c", f'{is_remote}\n{places}\n{fn}\nbm_root_read_ok "$1"', "x", p]).returncode == 0  # noqa: E731
     tmp_path.chmod(0o777)      # (in the private root everything of yours is root's: others may write there, then)
     assert ask("al:mine") == agreed and ask("far:x")
     mine.rmdir()

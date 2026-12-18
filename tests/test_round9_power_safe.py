@@ -288,11 +288,12 @@ def test_rsync_to_a_server_that_went_off(tmp_path, monkeypatch):
     s = Sync(tmp_path, monkeypatch, "oneway", "rsync", files=5)
     s.env |= {"SSHLOG": str(tmp_path / "ssh.log")}
     t = s.script.read_text()
-    t = t.replace('export PATH="', f'export PATH="{b}:').replace(f'DESTS=("{s.b}")', f'DESTS=("nas:{s.b}")')
+    t = t.replace('export PATH="', f'export PATH="{b}:')
+    BM.helper_path(s.script, "dests").write_text(f"nas:{s.b}\n")      # (Path 2: its list beside the script)
     # (its .sync marker over SSH isn't what's looked at here)
     t = t.replace("COUNT_FILE=\"\"\nrun_job() {", "check_marker() { MARKER_INFO=; return 0; }\nCOUNT_FILE=\"\"\nrun_job() {", 1)
     s.script.write_text(t)
-    assert "nas:" in t and t.count(f'export PATH="{b}:') == 2 and s.run() == 0, s.out + s.log()
+    assert t.count(f'export PATH="{b}:') == 2 and s.run() == 0, s.out + s.log()
     assert "sync" not in s.log().split("Note:")[-1] or "can't be asked" not in s.log(), s.log()
     n = Path(BM.sync_run_dirs(s.job)["status"]) / f"{s.job['id']}.writing.{hashlib.md5(f'{s.a}|nas:{s.b}'.encode()).hexdigest()[:12]}"
     assert not n.exists()

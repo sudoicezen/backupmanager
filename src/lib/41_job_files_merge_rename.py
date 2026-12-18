@@ -103,6 +103,11 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         script = sync_script_path(state, job)
         trig = job.get("trigger", "manual")
         f(script, "the sync script", root=trig == "cron-root")
+        for k, what in (("source", "its Path 1"), ("dests", "its Path 2 (one or more)"),
+                        ("own-excludes", "its own run folders inside a synced folder (never synced)"),
+                        ("skip", "its \"Skip these\" list"), ("watch-exclude", "what the real-time watcher ignores"),
+                        ("places", "where its folders led when it was saved")):
+            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root")
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")
@@ -344,7 +349,8 @@ def emptied_files(state: dict) -> list[dict]:
         except OSError:
             continue
         for n in names:
-            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path)", n)
+            # (a sync's helper files that can't be empty: its places and the watcher's list — the others may be)
+            m = re.fullmatch(r"(.+?)(\.pre\.sh|\.limits\.sh|\.sh|\.py|\.service|\.timer|\.path|\.source|\.dests|\.watch-exclude)", n)
             if not m:
                 continue
             kind, job = stems.get(m[1]) or (("own", {"name": "Monthly disk scrub"}) if m[1].startswith(f"{DISK_HEALTH_UNIT}-scrub-") else ("", {}))

@@ -90,6 +90,20 @@ def render() -> dict[str, str]:
     return {k: norm(v) for k, v in out.items()}, bm.SETTINGS_FORMAT
 
 
+def add_job(out: dict, name: str, script: str, helpers: dict | None = None) -> None:
+    """A job's script under `name`, and each of its helper files (one value per line, beside the script) under
+    `name.<kind>` — for jobs rendered here without being written (files written into SCRIPTS_DIR are found by _collect)."""
+    out[name] = script
+    for kind, text in (helpers or {}).items():
+        out[f"{name}.{kind}"] = text
+
+
+def _is_helper(p: Path) -> bool:
+    """A job's helper file: written beside its script, same name with another ending (bm.helper_path)."""
+    return p.suffix not in (".sh", ".service", ".timer", ".py", ".path") and "." in p.name and \
+        p.with_name(p.name.rsplit(".", 1)[0] + ".sh").is_file()
+
+
 def _collect(bm, out, state, restic, engines, plan, syncs, reps, snaps, vm) -> None:
     bm.generate_restic_backup_files(restic, state)
     for j in engines:
@@ -98,10 +112,10 @@ def _collect(bm, out, state, restic, engines, plan, syncs, reps, snaps, vm) -> N
         out[f"check-{kind}"] = bm.check_script(kind, j, state)
     for d in (bm.SCRIPTS_DIR, bm.SYSTEMD_USER_DIR):
         for p in sorted(Path(d).rglob("*")) if Path(d).is_dir() else []:
-            if p.is_file() and p.suffix in (".sh", ".service", ".timer", ".py", ".path"):
+            if p.is_file() and (p.suffix in (".sh", ".service", ".timer", ".py", ".path") or _is_helper(p)):
                 out[f"{d.name}/{p.relative_to(d)}"] = p.read_text(errors="replace")
     for j in syncs:
-        out[f"sync-{j['trigger']}"] = bm.render_sync_script(state, j)
+        add_job(out, f"sync-{j['trigger']}", bm.render_sync_script(state, j), bm.sync_helper_files(state, j))
     out["backrest"] = bm.br_script(plan)
     out["backrest-drill"] = bm.br_drill_script(plan)
     for j in reps:

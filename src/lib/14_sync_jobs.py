@@ -91,14 +91,32 @@ fi
 @@OWNER_FN@@
 
 JOB_ID="@@JOB_ID@@"
-SOURCE="@@SOURCE@@"
-DESTS=(@@DESTS@@)
+# This job's folders and lists are plain files beside this script (same name, another ending), one per line, read
+# exactly as written — never as code:
+#   .source          Path 1
+#   .dests           Path 2 (one or more)
+#   .own-excludes    this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
+#   .skip            the job's "Skip these" list (left alone on both sides: never copied, never deleted)
+#   .watch-exclude   real-time: what the watcher ignores (one line)
+#   .places          where each folder of this computer led when the job was saved (two lines each: folder, real place)
+# A missing one stops the run (with the job's failure alert): save the job again in backupmanager.
+BM_LISTS="@@LISTS@@"
+@@READ_LIST_FN@@
+BM_LISTS_ERR=""
+bm_lists() { bm_read_list "$1" "$BM_LISTS.$2" 2>/dev/null || BM_LISTS_ERR+="${BM_LISTS_ERR:+, }$BM_LISTS.$2"; }
+bm_lists BM_L source; SOURCE="${BM_L[0]:-}"
+bm_lists DESTS dests
+bm_lists BM_L own-excludes; OWN_EXCL=(); for BM_X in "${BM_L[@]}"; do OWN_EXCL+=(--exclude "$BM_X"); done
+bm_lists BM_L skip; SKIP_EXCL=(); for BM_X in "${BM_L[@]}"; do SKIP_EXCL+=(--exclude "$BM_X"); done
+bm_lists BM_L watch-exclude; WATCH_EXCLUDE="${BM_L[0]:-}"
+bm_lists SAVED_PLACES places
+if [[ -z "$BM_LISTS_ERR" ]] && [[ -z "$SOURCE" || ${#DESTS[@]} -eq 0 || -z "${DESTS[0]}" || -z "$WATCH_EXCLUDE" ]]; then
+    BM_LISTS_ERR="$BM_LISTS.source / .dests / .watch-exclude (empty)"
+fi
 SYNC_MODE="@@MODE@@"
 SYNC_TOOL="@@TOOL@@"   # rclone or rsync
 WATCH_SIDES="@@WATCH@@"   # real-time: path1, path2 or both
 BISYNC_EXTRA=(@@BISYNC_EXTRA@@)   # e.g. checksum comparison for remotes without modification times
-OWN_EXCL=(@@OWN_EXCL@@)   # this job's own logs / status / state inside a synced folder: never synced (they'd set it off again)
-SKIP_EXCL=(@@SKIP_EXCL@@)   # the job's "Skip these" list (left alone on both sides: never copied, never deleted)
 @@NET_MOUNTS_FN@@
 @@LOG_TIDY_FN@@
 # where a two-way baseline keeps the copy of a file it settled the other way (a dated folder next to that side —
@@ -1078,7 +1096,7 @@ acquire_slot() {
 # A root run reads only folders root alone controls — unless you agreed, when saving, to let it read one of yours:
 # a user could swap a folder on the way for a link to /etc or /root, and root would copy those files out.
 bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own, none a link, none writable by others
-    local P D W
+    local P D W BM_I
     [[ $EUID -ne 0 ]] && return 0
     if is_remote "$1"; then      # (one that stands for a folder of this computer - alias, crypt…: that folder is what root reads)
         local -a LED=()
@@ -1091,10 +1109,10 @@ bm_root_read_ok() {   # bm_root_read_ok PATH: every folder on the way root's own
     if [[ "@@ROOT_READ_USER@@" == 1 ]]; then
         # (you agreed root may read this folder of yours — still only the place it was when the job was saved: a
         # folder swapped for a link to /root or /etc by something running as you is refused)
-        case "$1" in
-@@SAVED_PLACES@@
-            *) W="" ;;
-        esac
+        W=""
+        for (( BM_I = 0; BM_I + 1 < ${#SAVED_PLACES[@]}; BM_I += 2 )); do
+            [[ "$1" == "${SAVED_PLACES[BM_I]}" ]] && { W="${SAVED_PLACES[BM_I + 1]}"; break; }
+        done
         [[ -z "$W" || "$(realpath -e -- "$1" 2>/dev/null)" == "$W" ]]
         return
     fi
@@ -2126,6 +2144,19 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT TERM
 
+if [[ -n "$BM_LISTS_ERR" ]]; then     # (a list of this job is missing or empty: nothing runs on a guess)
+    BM_RL=$(mktemp)
+    BM_X="ERROR: not run - this job's list $BM_LISTS_ERR is missing, empty or can't be read. Open the job in backupmanager and save it again."
+    echo "$BM_X" > "$BM_RL"
+    [[ -t 1 ]] || echo "$BM_X" >&2
+    log_msg "$BM_X"
+    set_status error 0 "a list of this job is missing - save the job again in backupmanager"
+    send_discord_error "$SOURCE" "${DESTS[*]}" "$SYNC_MODE" 1 "$BM_RL"
+    rm -f "$BM_RL"
+    [[ "${1:-}" == --watch ]] && sleep 300      # (its service starts it again: once in 5 minutes, not every 10 seconds)
+    exit 1
+fi
+
 ALLOW_DELETES=0 ALLOW_MAX=0 ALLOW_NONE=0 ALLOW_CHG=0 ALLOW_DEST="" BRING_SIDE="" BRING_STAMP=""
 if [[ "${1:-}" == --bring-back ]]; then      # --bring-back 1|2 STAMP DEST: make that side the same as the other, then sync
     [[ "${2:-}" =~ ^[12]$ && "${3:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ ]] || { echo "usage: $0 --bring-back 1|2 DATE DEST" >&2; exit 2; }
@@ -2248,7 +2279,7 @@ for W in "${WATCH_LOCAL[@]}"; do WATCH_IDS+=("$(watch_id "$W")"); done
 # reading it ends and the script exits non-zero - systemd (Restart=always) then starts a fresh watcher.
 INW_ERR=$(mktemp)
 WATCH_START=$SECONDS
-exec 3< <(exec inotifywait -m -r -e modify,create,delete,move --exclude "@@WATCH_EXCLUDE@@" --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
+exec 3< <(exec inotifywait -m -r -e modify,create,delete,move --exclude "$WATCH_EXCLUDE" --format '%w%f' "${WATCH_LOCAL[@]}" 2>"$INW_ERR")
 INW_PID=$!
 (
     while sleep 60; do
@@ -3686,8 +3717,51 @@ def sync_keep_days(job: dict) -> int:
         return default
 
 
-def render_sync_script(state: dict, job: dict) -> str:
+# A sync's helper files (beside its script: rclone-sync-<id>.source …), in the order they're written. Its script reads
+# them; its folders, destinations and lists are never quoted into it (decided 2026-12-18).
+SYNC_HELPER_KINDS = ("source", "dests", "own-excludes", "skip", "watch-exclude", "places")
+SYNC_HELPER_SUFFIXES = tuple("." + k for k in SYNC_HELPER_KINDS)   # (the restore kit has its own copy: SYNC_LISTS)
+
+
+def sync_helper_paths(script: Path | str) -> list[Path]:
+    """The helper files of the sync script at that path."""
+    return [helper_path(script, k) for k in SYNC_HELPER_KINDS]
+
+
+def sync_saved_places(job: dict) -> list[str]:
+    """Each folder of this computer the job uses and where it really led when saved, in turn (the .places file): a root
+    sync you agreed may read your folders refuses one that leads somewhere else now (bm_root_read_ok)."""
+    places = root_sync_places(job) if job.get("trigger") == "cron-root" else \
+        [p for p in [job.get("source", ""), *sync_dests(job)] if str(p).startswith("/")]
+    return [v for x in places for v in (x, root_realpath(x))]
+
+
+def sync_names_problem(job: dict) -> str:
+    """'' or why the job can't be saved: a folder, destination or "Skip these" line with a line break can't be one line
+    of its helper files."""
+    return line_break_problem([job.get("source", ""), *sync_dests(job), *(str(x) for x in job.get("skip") or [])])
+
+
+def sync_helper_files(state: dict, job: dict) -> dict[str, str]:
+    """{kind: text} of a sync's helper files, as its script reads them (one value per line). The exclude lists hold the
+    patterns only: the script puts "--exclude" before each, so its arrays are the same as when they were quoted in
+    (the two-way baseline's FILTER_SIG hashes them, "--exclude" words and all)."""
+    return {
+        "source": helper_text([job.get("source", "")]),
+        "dests": helper_text(sync_dests(job)),
+        "own-excludes": helper_text(own_run_excludes(job)),
+        "skip": helper_text(skip_patterns(job)),
+        "watch-exclude": helper_text([watch_exclude_regex(job)]),
+        "places": helper_text(sync_saved_places(job)),
+    }
+
+
+def render_sync_script(state: dict, job: dict, script: Path | str | None = None) -> str:
+    """The sync's script (its helper files: sync_helper_files). script: where it will be — its helper files are read
+    from beside it (default: where the job's script goes)."""
     root = job.get("trigger") == "cron-root"
+    lists = str(script or sync_script_path(state, job))
+    lists = lists[:-3] if lists.endswith(".sh") else lists
     rclone_bin = root_rclone_bin() if root else shutil.which("rclone")
     tool_dirs = [str(Path(b).parent) for b in (rclone_bin, shutil.which("inotifywait"), shutil.which("flock")) if b]
     if job.get("trigger") == "cron-root":
@@ -3700,8 +3774,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         job.get("mode", "oneway") in ("oneway", "copy")
     vals = {
         "JOB_ID": job["id"],
-        "SOURCE": job["source"],
-        "DESTS": " ".join(f'"{_bash_dq(d)}"' for d in sync_dests(job)),
+        "LISTS": lists,
+        "READ_LIST_FN": BM_READ_LIST_BASH.strip(),
         "MODE": job.get("mode", "oneway"),
         "TOOL": "rsync" if job.get("tool") == "rsync" else "rclone",
         "WATCH": sync_watch_sides(job),
@@ -3745,10 +3819,6 @@ def render_sync_script(state: dict, job: dict) -> str:
         "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct"), _int_or(state.get("sync_change_hold_pct"), 30))))),
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
-        "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
-                                   for x in (root_sync_places(job) if root else
-                                             [p for p in [job.get("source", "")] + sync_dests(job) if str(p).startswith("/")]))
-                        or "            '') W='' ;;",
         "LED_TO": root_led_bash(job),
         "ROOT_STATUS": str(ROOT_SYNC_STATE_DIR / "status"),
         "OWNER": f"{os.getuid()}:{os.getgid()}",
@@ -3763,9 +3833,6 @@ def render_sync_script(state: dict, job: dict) -> str:
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),
-        "WATCH_EXCLUDE": watch_exclude_regex(job),
-        "OWN_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in own_run_excludes(job)),
-        "SKIP_EXCL": " ".join(f'--exclude "{_bash_dq(x)}"' for x in skip_patterns(job)),
         "LOG_TIDY_FN": LOG_TIDY_BASH,
         "ROOT_LOGS_FN": root_logs_bash(),
         "NET_MOUNTS_FN": NET_MOUNTS_BASH.strip() + "\n" + WHY_BASH.strip() + "\n" + SKIP_REPORT_BASH.strip() +
@@ -3783,9 +3850,9 @@ def render_sync_script(state: dict, job: dict) -> str:
         "@@BMTAG@@", bm_tag_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                  job.get("label") or job["id"]))
     for key, val in vals.items():
-        # Values land inside "double quotes" (DESTS items are quoted by us; numbers need none).
-        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "DESTS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "OWN_EXCL", "SKIP_EXCL", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "ROOT_LOGS_FN", "RCLONE_BUILTIN_EXCL",
-                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "SAVED_PLACES", "LED_TO", "BWLIMIT_RCLONE",
+        # Values land inside "double quotes" (numbers need none). Folders and lists are in the helper files, never in here.
+        safe = val if key in ("GATE", "WARN_HOW", "RCLONE_PASS", "SETTLE", "MAXWAIT", "POLL", "JOBS", "BISYNC_EXTRA", "RESUME_BASH", "CHECKIN_FN", "OWNER_FN", "READ_LIST_FN", "NET_MOUNTS_FN", "RSYNC_BUILTIN_EXCL", "LOG_TIDY_FN", "ROOT_LOGS_FN", "RCLONE_BUILTIN_EXCL",
+                                  "WEBHOOK", "EXTRAS", "VR", "VIEW_END", "RUN_ONCE", "LED_TO", "BWLIMIT_RCLONE",
                                   "BWLIMIT_RSYNC") else _bash_dq(val)
         out = out.replace(f"@@{key}@@", safe)
     return out
@@ -4210,7 +4277,8 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     only once the timer is in place, see apply_sync_job)."""
     notes: list[str] = []
     if keep_trigger is not None:      # (an edit or a pause: files you changed by hand that go now are kept as a copy)
-        gone = [Path(job["script_path"])] if job.get("script_path") and Path(job["script_path"]) != keep_script else []
+        gone = [Path(job["script_path"]), *sync_helper_paths(job["script_path"])] \
+            if job.get("script_path") and Path(job["script_path"]) != keep_script else []
         if keep_trigger != job.get("trigger"):
             gone.append(SYSTEMD_USER_DIR / sync_unit_name(job))
         if keep_trigger != job.get("trigger") or not keep_timer:      # (a schedule no timer can have: back to cron)
@@ -4246,13 +4314,16 @@ def teardown_sync_job(job: dict, keep_trigger: str | None = None, keep_script: P
     old = job.get("script_path")
     if root_teardown_failed(notes):   # (root's line still runs it: its script stays, or it would fail unseen)
         return notes
-    if old and (keep_script is None or Path(old) != keep_script) and Path(old).exists():
+    # (and its lists beside it: a helper file left behind is a folder list nobody sees any more)
+    helpers = sync_helper_paths(old) if old else []
+    if old and (keep_script is None or Path(old) != keep_script) and (Path(old).exists() or any(map(os.path.lexists, helpers))):
         if Path(old).parent in (ROOT_LIB_DIR, _LEGACY_ROOT_LIB_DIR):
-            r = subprocess.run(["sudo", "-n", "rm", "-f", old], capture_output=True, text=True)
+            r = subprocess.run(["sudo", "-n", "rm", "-f", "--", old, *map(str, helpers)], capture_output=True, text=True)
             notes.append(f"removed old script {old}" if r.returncode == 0 else   # (no cron line runs it any more)
                          f"⚠️ couldn't remove root's old script {old}: {(r.stderr or r.stdout).strip()[:200]}")
         else:
-            Path(old).unlink(missing_ok=True)
+            for f in [Path(old), *helpers]:
+                f.unlink(missing_ok=True)
             notes.append(f"removed old script {old}")
     return notes
 
@@ -4434,9 +4505,7 @@ def sync_place_changes(state: dict, job: dict) -> list[str]:
     (a folder you moved — or one swapped for a link), or a first record that should be looked at. [] = fine."""
     if job.get("trigger") != "cron-root" or not job.get("root_reads_user"):
         return []
-    rc, old = _run_quiet(["sudo", "-n", "cat", str(sync_script_path(state, job))], timeout=15)
-    was = {_bash_unq(a): _bash_unq(b) for a, b in re.findall(r'^\s+"(.+?)"\) W="(.*?)" ;;$', old, re.M)} \
-        if rc == 0 else {}
+    was = sync_recorded_places(sync_script_path(state, job))
     out = []
     for x in root_sync_places(job):
         r = root_realpath(x)
@@ -4445,6 +4514,25 @@ def sync_place_changes(state: dict, job: dict) -> list[str]:
         elif x not in was and place_first_record_problem(x, r):
             out.append(place_first_record_problem(x, r))
     return out
+
+
+def sync_recorded_places(script: Path) -> dict[str, str]:
+    """{folder: where it led} as root's installed sync recorded it: its .places file (root-owned, read with sudo) — or, for
+    a script an older version wrote (no helper files yet: they come with the next save), the case lines in the script
+    itself. {} when it can't be read."""
+    places = helper_path(script, "places")
+    if path_exists(places, root=True):
+        try:
+            lines = _read_file_bytes(str(places), True).decode("utf-8", "surrogateescape").split("\n")[:-1]
+        except OSError:
+            return {}
+        was: dict[str, str] = {}
+        for a, b in zip(lines[0::2], lines[1::2]):      # (the first one counts, as in the script)
+            was.setdefault(a.removesuffix("\r"), b.removesuffix("\r"))
+        return was
+    rc, old = _run_quiet(["sudo", "-n", "cat", str(script)], timeout=15)
+    return {_bash_unq(a): _bash_unq(b) for a, b in re.findall(r'^\s+"(.+?)"\) W="(.*?)" ;;$', old, re.M)} \
+        if rc == 0 else {}
 
 
 def _bash_unq(s: str) -> str:
@@ -4482,6 +4570,8 @@ def apply_sync_job(state: dict, job: dict, old: dict | None = None) -> tuple[boo
 
 
 def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool, str]:
+    if bad := sync_names_problem(job):      # (before anything is taken down: the job runs on as it was)
+        return False, f"Not written: {bad}"
     if job.get("trigger") == "cron-root":
         bad = root_job_problem(job) or (None if SAFE_ID_RE.fullmatch(str(job.get("id") or "")) else
                                         "its id can only have letters, digits and . _ -") or next(
@@ -4528,7 +4618,7 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
             return False, "Root's schedule for it couldn't be taken down, so it isn't paused:\n" + "\n".join(notes)
         SYNC_TORN_DOWN.add(job["id"])
         try:
-            content = render_sync_script(state, job)
+            content, helpers = render_sync_script(state, job), sync_helper_files(state, job)
             if job.get("trigger") == "cron-root":
                 if job.get("tool") != "rsync":
                     ok_c, err_c = install_root_rclone_config()
@@ -4538,11 +4628,9 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
                 ok_o, err_o = install_outbox()
                 if not ok_o:
                     notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o})")
-                ok_w, err_w = _sudo_install_bytes(content.encode(), script, 0o755)
-                if not ok_w:
-                    raise OSError(err_w)
-            else:
-                _write_user_script(script, content)
+            ok_w, err_w = write_job_files(script, content, helpers, root=job.get("trigger") == "cron-root")
+            if not ok_w:
+                raise OSError(err_w)
             job["script_path"] = str(script)
         except Exception as e:  # noqa: BLE001
             # (it IS paused — but its old script is still there: said as a failure, so a rewrite isn't counted as done)
@@ -4559,7 +4647,7 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
     script = sync_script_path(state, job)
     # everything that can say no is checked BEFORE the old setup is taken down: a refused save leaves the job
     # running as it was (not unscheduled while the page still shows it scheduled)
-    content = render_sync_script(state, job)
+    content, helpers = render_sync_script(state, job), sync_helper_files(state, job)
     had_script = job.get("script_path") and os.path.exists(job["script_path"])
     notes: list[str] = []
     if trigger == "realtime":
@@ -4608,14 +4696,13 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
         if not ok_o:   # (saved anyway — the job itself works — but its alerts couldn't reach you: said)
             notes.append(f"⚠️ its alerts can't reach you yet (📮 outbox: {err_o}) — save it again, or run 🩺 Setup "
                          "Doctor")
-        ok, err = _sudo_install_bytes(content.encode(), script, 0o755)
+        ok, err = write_job_files(script, content, helpers, root=True)     # (its lists first, then the script)
         if not ok:
             return False, f"Couldn't install {script} as root: {err}"
     else:
-        try:
-            _write_user_script(script, content)
-        except OSError as e:
-            return False, f"Couldn't write {script}: {e.strerror or e}"
+        ok, err = write_job_files(script, content, helpers)
+        if not ok:
+            return False, f"Couldn't write {err}"
     live = trigger
     # (saved again without `old`: its script is there and no timer of it — then it's on cron now)
     had_cron = sync_on_cron(old) if old else bool(had_script) and not sync_timer_paths(job)[1].exists()

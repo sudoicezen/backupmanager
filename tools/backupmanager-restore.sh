@@ -184,6 +184,8 @@ ROOT_UNITS = ("backupmanager-snap-", "rclone-tui-snap-", "backupmanager-backrest
               "backupmanager-drill-", "backupmanager-disk-health", "rclone-sync-", "backupmanager-sync-", "backupmanager-replicate-",
               "backupmanager-outbox-")
 def under(p, base): return p == base or p.startswith(base.rstrip("/") + "/")
+# (a sync's lists beside its script: backupmanager's SYNC_HELPER_KINDS)
+SYNC_LISTS = (".source", ".dests", ".own-excludes", ".skip", ".watch-exclude", ".places")
 import re
 STORED = re.compile(r"\d{8}-\d{6}-[0-9a-f]{10}(-\d+)?")   # (a saved version's name in 🗂 file history)
 SSHKEY = re.compile(rb"\s*(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|PuTTY-User-Key-File-\d|Bag Attributes|"
@@ -238,7 +240,7 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
         return (d == HOME + "/scripts" and n.endswith(".sh")) or \
-            (n.startswith("rclone-sync-") and n.endswith(".sh") and under(p, HOME))
+            (n.startswith("rclone-sync-") and n.endswith((".sh",) + SYNC_LISTS) and under(p, HOME))
     if cat == "ssh":
         return d == HOME + "/.ssh"
     if cat == "sshkeys":   # (a host's key may live elsewhere in your home — never a hidden settings / rc file)
@@ -253,7 +255,8 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
         if d == "/etc/systemd/system":
             return n.startswith(ROOT_UNITS) and n.endswith((".service", ".timer", ".path"))
         return d in ("/usr/local/lib/backupmanager", "/usr/local/lib/rclone-tui") and (
-            n.endswith(".sh") or (n.startswith("backupmanager-drill-") and n.endswith(".py")))
+            n.endswith(".sh") or (n.startswith("backupmanager-drill-") and n.endswith(".py")) or
+            (n.startswith("rclone-sync-") and n.endswith(SYNC_LISTS)))
     return cat == "reference"
 def npath(f): return os.path.normpath(real(f["path"])) if real(f["path"]).startswith("/") else real(f["path"])
 if cmd == "info":

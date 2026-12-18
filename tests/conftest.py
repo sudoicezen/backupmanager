@@ -71,6 +71,17 @@ def load_bm():
     return mod
 
 
+def write_sync_script(bm, path, state: dict, job: dict) -> str:
+    """A sync's script written at `path` with its helper files beside it (as apply_sync_job writes them), for a test that
+    runs a script it rendered itself. Returns the script's text."""
+    path = Path(path)
+    text = bm.render_sync_script(state, job, path)
+    for kind, data in bm.sync_helper_files(state, job).items():
+        bm.helper_path(path, kind).write_text(data, encoding="utf-8", errors="surrogateescape")
+    path.write_text(text)
+    return text
+
+
 def write_state(bm) -> None:
     st = json.loads(json.dumps(bm.DEFAULT_STATE))
     st.update({"update_check": False, "tool_update_check": False, "plugins_enabled": sorted(bm.PLUGINS),

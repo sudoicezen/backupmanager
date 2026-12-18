@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import load_bm, needs_root_owned_system
+from conftest import load_bm, needs_root_owned_system, write_sync_script
 
 BM = load_bm()
 
@@ -264,6 +264,61 @@ def test_sync_job_script_mirrors_with_real_rclone(home):
     (src / "a.txt").unlink()                                       # a deletion is mirrored too
     _run(Path(job["script_path"]))
     assert not (dest / "a.txt").exists() and (dest / "sub dir" / "b.bin").exists()
+
+
+# (helper files, 2026-12-18: a sync's folders and lists are files beside its script, read by bash — these names broke
+# scripts that had them quoted in: a bracket ended a list, a $ was expanded, a quote ended the string)
+AWKWARD_PARTS = ["Photos (2024)", "it's \"quoted\"", "$HOME and $(date)", "back\\slash", " leading and trailing ",
+                 "#not a comment", "-starts-with-a-dash", "star*?[x]", "tab\there", "ünï cødé", "a;b&c|d`e`"]
+AWKWARD_SKIPPED = ["Photos (2024)", "it's \"quoted\"", "$HOME and $(date)", "back\\slash", "ünï cødé", "a;b&c|d`e`"]
+# (not "tab\there": rclone itself doesn't leave a name with a tab out — 1.76, the same arguments as before helper files)
+
+
+@pytest.mark.parametrize("tool,mode", [("rclone", "oneway"), ("rsync", "oneway"), ("rclone", "bisync")])
+def test_sync_with_awkward_folder_names_copies_exactly(monkeypatch, tool, mode):
+    needs(tool, "rclone")
+    if mode == "bisync":
+        needs_two_way()
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    # (a short place: rclone's two-way lock file is named after both whole paths, and a name can't be longer than 255)
+    base = Path(os.environ["HOME"]) / f"aw{tool[1]}{mode[0]}"
+    shutil.rmtree(base, ignore_errors=True)
+    top = "it's (1) $H `x` b\\s #c ;&| ü\t*?[x]"
+    src, dest = base / ("-s " + top), base / ("d " + top) / "Photos (2024)"
+    for d in (src, dest):
+        d.mkdir(parents=True)
+        assert BM.ensure_sync_marker(str(d))[0]
+    for n in AWKWARD_PARTS:
+        (src / n).mkdir()
+        (src / n / (n + ".txt")).write_text(n + "\n")
+        (src / (n + ".file")).write_text(n)
+    job = {"id": f"odd-{tool}-{mode}", "label": "odd", "source": str(src), "dest": str(dest), "mode": mode,
+           "trigger": "manual", "tool": tool, "skip": AWKWARD_SKIPPED}
+    st = {"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}
+    ok, msg = BM.apply_sync_job(st, job)
+    assert ok, msg
+    script = Path(job["script_path"])
+    assert BM.helper_path(script, "source").read_text() == str(src) + "\n"
+    assert BM.helper_path(script, "dests").read_text() == str(dest) + "\n"
+    _run(script)
+    kept = [n for n in AWKWARD_PARTS if n not in AWKWARD_SKIPPED]
+    want = sorted([Path(n) for n in kept] + [Path(n) / (n + ".txt") for n in kept] +
+                  [Path(n + ".file") for n in AWKWARD_PARTS])     # (another name: not skipped)
+    got = sorted(p.relative_to(dest) for p in dest.rglob("*") if p.name not in (".sync", BM.CRUMB_NAME) and
+                 ".backupmanager-kept" not in p.parts)
+    assert got == want, (got, want)
+    for n in kept:
+        assert (dest / n / (n + ".txt")).read_text() == n + "\n"
+    for n in AWKWARD_PARTS:
+        assert (dest / (n + ".file")).read_text() == n
+    if mode == "bisync":      # (and back: what's new on Path 2 arrives in Path 1; skipped names stay where they are)
+        (dest / "back from 2 $(x) [y].txt").write_text("two\n")
+        (dest / "Photos (2024)").mkdir()
+        (dest / "Photos (2024)" / "only on 2.txt").write_text("skip\n")
+        _run(script)
+        assert (src / "back from 2 $(x) [y].txt").read_text() == "two\n"
+        assert not (src / "Photos (2024)" / "only on 2.txt").exists()
+        assert (src / "Photos (2024)" / "Photos (2024).txt").exists()      # (skipped: left alone on both sides)
 
 
 def test_immich_preset_backs_up_for_real(tmp_path, monkeypatch):
@@ -5319,7 +5374,7 @@ def _mirror(tmp_path, n=40, **k):
     def run(*a, env=None, **change):
         job.update(change)
         time.sleep(1.1)      # (kept copies are named by the second: two runs in one would share a folder)
-        sc.write_text(BM.render_sync_script({"syncs": [job], "mounts": []}, job).replace("\nsend_discord_error() {", "\nsend_discord_error_() {", 1).replace(
+        sc.write_text(write_sync_script(BM, sc, {"syncs": [job], "mounts": []}, job).replace("\nsend_discord_error() {", "\nsend_discord_error_() {", 1).replace(
             "\nbm_warn() {", f"\nsend_discord_error() {{ echo \"ERR $4\" >> {tmp_path}/said; }}\nbm_warn() {{ echo \"WARN $1 | $2\" >> {tmp_path}/said; return; ", 1))
         r = subprocess.run(["bash", str(sc), *a], capture_output=True, text=True, env={**os.environ, **(env or {})}, timeout=200)
         said = (tmp_path / "said").read_text() if (tmp_path / "said").exists() else ""
@@ -5408,7 +5463,7 @@ def test_kept_copies_make_room_oldest_first(tmp_path):
         (tmp_path / "free").write_text(free + "\n")
         job.update(k)
         s = tmp_path / "t.sh"
-        t = BM.render_sync_script({"syncs": [job], "mounts": []}, job)
+        t = write_sync_script(BM, s, {"syncs": [job], "mounts": []}, job)
         s.write_text(t.replace('umask 022\n', f'export PATH="{b}:$PATH"\numask 022\n', 1))
         r = subprocess.run(["bash", str(s)], capture_output=True, text=True, env={**os.environ, **env}, timeout=120)
         assert r.returncode == 0, r

@@ -428,7 +428,10 @@ job = {"id": "bmchksync", "label": "bmchksync", "source": f"{work}/ss",
        "dest": f"{work}/sdst,{work}/sdst2,{work}/sdst3", "mode": "oneway",
        "trigger": "cron-root", "snap_view": True, "tool": tool,
        "root_reads_user": True}   # (the throw-away folder is under /var/tmp, writable by all: agreed, as a user would)
-open(f"{work}/sync.sh", "w").write(bm.render_sync_script({"syncs": [job]}, job))
+sh = f"{work}/sync.sh"   # (and its lists beside it: the script reads its folders from them)
+open(sh, "w").write(bm.render_sync_script({"syncs": [job]}, job, sh))
+for kind, text in bm.sync_helper_files({"syncs": [job]}, job).items():
+    open(str(bm.helper_path(sh, kind)), "w", encoding="utf-8", errors="surrogateescape").write(text)
 PYEOF
         sed -i -e "s|/var/lib/backupmanager|$WORK/varlib|g" -e "s|/var/log/backupmanager|$WORK/log|g" \
                -e "s|/usr/local/lib/backupmanager|$WORK/usrlib|g" -e "s|/run/backupmanager|$WORK/run-bm|g" "$WORK/sync.sh"
@@ -604,7 +607,10 @@ for p in (f"{g}/realhome/data", f"{g}/sdst"):
     bm.write_marker(p, bm.new_marker_info(p))
 job = {"id": "bmguardsync", "label": "bmguardsync", "source": f"{g}/realhome/data", "dest": f"{g}/sdst",
        "mode": "oneway", "trigger": "cron-root", "root_reads_user": True}
-open(f"{g}/sync.sh", "w").write(bm.render_sync_script({"syncs": [job]}, job))
+sh = f"{g}/sync.sh"   # (and its lists beside it: the script reads its folders from them)
+open(sh, "w").write(bm.render_sync_script({"syncs": [job]}, job, sh))
+for kind, text in bm.sync_helper_files({"syncs": [job]}, job).items():
+    open(str(bm.helper_path(sh, kind)), "w", encoding="utf-8", errors="surrogateescape").write(text)
 PYEOF
         sed -i -e "s|/var/lib/backupmanager|$G/varlib|g" -e "s|/var/log/backupmanager|$G/log|g" \
                -e "s|/usr/local/lib/backupmanager|$G/usrlib|g" -e "s|/run/backupmanager|$G/run-bm|g" "$G/sync.sh"

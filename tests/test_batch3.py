@@ -497,3 +497,115 @@ async def test_save_a_copy_now_says_what_wasnt_saved(bm, tmp_path, monkeypatch):
             if said:
                 break
         assert said and said[0][1] is False and "Not saved" in said[0][2] and "isn't there" in said[0][2], said
+
+
+# ---------- r2-config-5: a file that's a link into your dotfiles folder stays a link when it's put back
+def _dotlink(name):
+    dots = BM.HOME / "dotfiles"
+    dots.mkdir(exist_ok=True)
+    real = dots / name
+    real.write_text("NEW\n")
+    link = BM.HOME / f".{name}"
+    link.unlink(missing_ok=True)
+    link.symlink_to(real)
+    return link, real
+
+
+def test_a_config_restore_keeps_a_dotfiles_link():
+    link, real = _dotlink("bashrc")
+    item = {"cat": "shell", "path": str(link), "dest": str(link), "status": "changed", "data": b"OLD\n", "mode": 0o644,
+            "root": False, "unit": None, "member": "m"}
+    rep = BM.apply_config_restore([item], {"shell"}, False, False)
+    assert not rep["failed"], rep
+    assert link.is_symlink() and real.read_text() == "OLD\n", (link.is_symlink(), real.read_text())
+    assert rep["through_links"] == [f"{link} → {real}"]
+
+
+def test_an_earlier_version_put_back_keeps_a_dotfiles_link():
+    link, real = _dotlink("gitconfig")
+    ok, msg = BM.fh_restore_user(str(link), b"OLD\n", 0o644)
+    assert ok and link.is_symlink() and real.read_text() == "OLD\n", (ok, msg)
+    assert str(real) in msg
+
+
+def test_a_link_out_of_your_home_is_still_replaced(tmp_path):
+    outside = tmp_path / "elsewhere"
+    outside.write_text("NEW\n")
+    link = BM.HOME / ".profile-out"
+    link.unlink(missing_ok=True)
+    link.symlink_to(outside)
+    assert BM.fh_restore_user(str(link), b"OLD\n", 0o644)[0]
+    assert not link.is_symlink() and link.read_text() == "OLD\n" and outside.read_text() == "NEW\n"
+
+
+# ---------- r2-config-7: a replication's folder on the other computer isn't moved to your new user name
+def test_a_replications_target_on_the_other_computer_keeps_its_home():
+    st = {"replications": [{"name": "r", "fs": "btrfs", "source": "/home/alex/data", "host": "nas", "target": "/home/alex/Copy"},
+                           {"name": "l", "fs": "btrfs", "source": "/home/alex/data", "host": "", "target": "/home/alex/Local"}],
+          "mounts": [{"name": "m", "target": "/home/alex/mnt"}]}
+    out = __import__("json").loads(BM.remap_home_json(__import__("json").dumps(st).encode(), "/home/alex", "/home/sam"))
+    r, l_ = out["replications"]
+    assert r["source"] == "/home/sam/data" and r["target"] == "/home/alex/Copy", r
+    assert l_["target"] == "/home/sam/Local" and out["mounts"][0]["target"] == "/home/sam/mnt", out
+
+
+# ---------- r2-sync-1-7: an old combined sync script with a ")" in a folder's name is read whole
+def test_an_old_sync_script_with_a_bracket_in_a_path_is_read_whole(tmp_path):
+    sh = tmp_path / "rclone-sync.sh"
+    sh.write_text('#!/bin/bash\nSYNC_MAPPINGS=(\n# Photos\n"/data/Photos (2024)|gdrive:Photos|oneway"\n'
+                  '"/data/Docs|gdrive:Docs|bisync"\n)\n\nLOG_DIR="/tmp/x"\n')
+    got = BM.parse_existing_sync_script(sh)
+    assert [(x["source"], x["dest"], x["mode"]) for x in got["syncs"]] == [
+        ("/data/Photos (2024)", "gdrive:Photos", "oneway"), ("/data/Docs", "gdrive:Docs", "bisync")], got["syncs"]
+
+
+# ---------- r2-sync-2-5: a destination held for your answer never hides the other one's failure (that one is tried again)
+def _combine(rc0, codes):
+    t = BM.SYNC_SCRIPT_TEMPLATE
+    loop = t[t.index('    for P in "${PIDS[@]}"; do'):]
+    loop = loop[:loop.index("    done\n") + len("    done\n")]
+    procs = "".join(f"( exit {c} ) & PIDS+=($!)\n" for c in codes)
+    out = subprocess.run(["bash", "-c", f"RC={rc0}; PIDS=()\n{procs}{loop}echo $RC"], capture_output=True, text=True)
+    return int(out.stdout.strip())
+
+
+@pytest.mark.parametrize("codes,rc0,want", [
+    ([7, 1], 0, 1), ([1, 7], 0, 1),      # a failure: tried again
+    ([7, 4], 0, 4), ([4, 7], 0, 4),      # busy: tried again
+    ([7, 12], 0, 12),                    # another computer syncing
+    ([7], 3, 3),                         # the other destination skipped (away)
+    ([7, 0], 0, 7), ([0, 7], 0, 7),      # only the held one left: it waits for you
+    ([1, 3], 0, 1),                      # (as before) a real error wins over a skip
+])
+def test_a_held_destination_never_hides_the_others_failure(codes, rc0, want):
+    assert _combine(rc0, codes) == want
+
+
+# ---------- r2-disks-4: a moved mount point is seen in a compose volume line ("/mnt/data:/data")
+def test_a_moved_folder_is_seen_in_a_compose_volume():
+    move = BM.path_mover({}, "/mnt/data", "/srv/data")
+    assert move.text("    volumes:\n      - /mnt/data:/data\n") == "    volumes:\n      - /srv/data:/data\n"
+    assert move.text("      - /mnt/data/photos:/photos:ro\n") == "      - /srv/data/photos:/photos:ro\n"
+    for same in ("      - /opt/x:/mnt/data\n", "      - /mnt/data2:/data\n", "nas:/mnt/data\n"):
+        assert move.text(same) == same, same
+
+
+# ---------- r2-disks-3: a remote renamed in a merged Backrest plan: each destination by its own rclone config
+def test_renaming_a_remote_follows_each_merged_plans_own_config(monkeypatch, tmp_path):
+    conf = tmp_path / "rclone.conf"
+    conf.write_text("[nas]\ntype = sftp\n")
+    monkeypatch.setattr(BM, "rclone_config_path", lambda: conf)
+    monkeypatch.setattr(BM, "install_br_job", lambda upd, _o: (True, "written"))
+    theirs = str(tmp_path / "backrest-rclone.conf")
+    st = {"backrest_jobs": [{"name": "main", "plan_id": "main", "uri": "rclone:nas:main", "merged_plans": [
+        {"name": "other", "plan_id": "other", "uri": "rclone:nas:other", "rclone_conf": theirs}]}]}
+    said = BM.rename_remote_everywhere(st, "nas", "box", True)
+    j = st["backrest_jobs"][0]
+    assert j["uri"] == "rclone:box:main" and j["merged_plans"][0]["uri"] == "rclone:nas:other", (j, said)
+    assert any("other" in x and "own rclone config" in x for x in said), said
+    # the other way round: the main plan on Backrest's own config, the merged one on this computer's
+    st = {"backrest_jobs": [{"name": "main", "plan_id": "main", "uri": "rclone:nas:main", "rclone_conf": theirs, "merged_plans": [
+        {"name": "other", "plan_id": "other", "uri": "rclone:nas:other"}]}]}
+    BM.rename_remote_everywhere(st, "nas", "box", True)
+    j = st["backrest_jobs"][0]
+    assert j["uri"] == "rclone:nas:main" and j["merged_plans"][0]["uri"] == "rclone:box:other", j

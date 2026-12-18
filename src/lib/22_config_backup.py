@@ -3943,12 +3943,16 @@ def remap_home_json(data: bytes, old_home: str, new_home: str) -> bytes:
     if not old_home or old_home.rstrip("/") == new_home:
         return data
 
-    def walk(v):
+    def walk(v, under=""):
         if isinstance(v, str):
             return remap_home(v.encode("utf-8", "surrogatepass"), old_home, new_home).decode("utf-8", "surrogatepass")
         if isinstance(v, list):
-            return [walk(x) for x in v]
-        return {walk(k): walk(x) for k, x in v.items()} if isinstance(v, dict) else v
+            return [walk(x, under) for x in v]
+        if not isinstance(v, dict):
+            return v
+        # (a replication to another computer: its target is a folder THERE — your user name here changing doesn't move it)
+        there = ("target",) if under == "replications" and v.get("host") else ()
+        return {walk(k): (x if k in there else walk(x, k)) for k, x in v.items()}
     try:
         return json.dumps(walk(json.loads(data)), indent=2).encode()
     except (ValueError, RecursionError):
@@ -4059,7 +4063,7 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                          progress=None) -> dict:
     """Write the chosen categories back. Returns counts and per-file notes for the report."""
     rep = {"written": [], "same": 0, "refused": [], "failed": [], "baks": 0, "enabled": [],
-           "enable_failed": [], "skipped_enable": [], "reference": []}
+           "enable_failed": [], "skipped_enable": [], "reference": [], "through_links": []}
     suffix, t0 = ".bak-" + time.strftime("%Y%m%d-%H%M%S"), time.time()
     user_units = system_units = False
     # (🗂 Changed Files' list last: a version it names whose copy isn't there yet would be dropped from it)
@@ -4107,7 +4111,10 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                     data = it["data"]
                     if it["cat"] == "history" and dest.name == "index.json" and dest.exists():
                         data = merge_fh_index(dest.read_bytes(), data, t0)   # (replaced, it forgot every version kept since)
-                    put_file(dest, data, it["mode"] or 0o600, link=False)
+                    there = own_link_target(dest)   # (a link into your dotfiles folder stays a link: the file it leads to is put back)
+                    put_file(there or dest, data, it["mode"] or 0o600, link=False)
+                    if there:
+                        rep["through_links"].append(f"{it['path']} → {there}")
                 user_units |= bool(it.get("unit"))
             rep["written"].append(it["path"])
         except OSError as e:

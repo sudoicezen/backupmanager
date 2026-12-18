@@ -5,6 +5,8 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **13** (not released yet) — 🕘 Earlier Versions lists only the versions of the files open in the editor (an override file's
+  version was loaded over compose.yaml); ♻ Restore of a stack that's down asks about an override file next to it first, as ▶ Up does.
 - **12** (not released yet) — Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones.
 - **11** (not released yet) — a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know.
 - **10** (not released yet) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder

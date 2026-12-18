@@ -7100,6 +7100,23 @@ def fsync_folder(*paths) -> None:
                 os.close(fd)
 
 
+def own_link_target(path) -> str | None:
+    """A file of yours that's a link (a dotfiles folder, say) and leads to a file of yours in your home: where it leads, so what's
+    put back goes there and the link stays. Anything else (a link elsewhere, to nothing, to a folder, or not a link): None — then
+    the link itself is replaced by a plain file, as before."""
+    try:
+        if not os.path.islink(path):
+            return None
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    home = os.path.realpath(HOME)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or not real.startswith(home + os.sep):
+        return None
+    return real
+
+
 def put_file(path, data: str | bytes, mode: int | None = 0o600, link: bool = True) -> None:
     """A file put in place whole, or not at all, with its rights from the start: a full disk, a kill or a power cut leaves the old one;
     a script that's running goes on in its old one (bash reads it as it goes). What's there already is only flushed. Raises OSError.
@@ -8677,13 +8694,20 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
             install_check(eng, upd, state)
         report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
     # Backrest plans (root): only those that use this computer's rclone config
+    # (each destination by its own config: a plan merged into another keeps the rclone config it had — a remote of the same
+    # name in Backrest's own rclone.conf is another remote, and stays as it is)
     for i, j in enumerate(state.get("backrest_jobs", [])):
-        upd, ch = changed("backrest", j)
-        if not ch:
-            continue
-        if not _uses_own_rclone_conf(j) and j.get("rclone_conf") not in also_confs:
-            report.append(f"ℹ️ Backrest plan {j['name']}: uses its own rclone config ({j.get('rclone_conf')}) — "
+        def mine(d: dict) -> bool:
+            return _uses_own_rclone_conf(d) or d.get("rclone_conf") in also_confs
+        main = {k: v for k, v in j.items() if k != "merged_plans"}
+        parts = [main] + list(j.get("merged_plans") or [])
+        news = [job_with_remote("backrest", d, old, new, names) if mine(d) else d for d in parts]
+        theirs = [d for d in parts if not mine(d) and job_with_remote("backrest", d, old, new, names) != d]
+        upd = {**news[0], **({"merged_plans": news[1:]} if "merged_plans" in j else {})}
+        for d in theirs:
+            report.append(f"ℹ️ Backrest plan {d.get('name')}: uses its own rclone config ({d.get('rclone_conf')}) — "
                           "left as it is")
+        if upd == j:
             continue
         if not root_ok:
             report.append(f"⚠️ Backrest plan {j['name']}: needs your sudo password — rename again from the app, "
@@ -8714,8 +8738,8 @@ def path_mover(state: dict, old: str, new: str):
     old, new = old.rstrip("/"), new.rstrip("/")
     if not old:
         return lambda o: o
-    # (not '/old2', not 'host:/old': that one is on another computer)
-    rx = re.compile(r"(?<![\w.:/-])" + re.escape(old) + r"(?=/|$|[\s\"',;\]\)])")
+    # (not '/old2', not 'host:/old': that one is on another computer; '/old:/data' — a compose volume, its folder here — is)
+    rx = re.compile(r"(?<![\w.:/-])" + re.escape(old) + r"(?=/|$|[\s\"',;:\]\)])")
     longer: set[str] = set()      # (folders beside it called the same and then a space: "/media/Backup 2")
 
     def gather(o) -> None:
@@ -8736,7 +8760,7 @@ def path_mover(state: dict, old: str, new: str):
 
     def loose(s: str) -> str:
         return rx.sub(lambda m: m.group(0) if any(s.startswith(x, m.start()) and s[m.start() + len(x):m.start() + len(x) + 1]
-                                                  in ("", "/", '"', "'", ",", ";", ")", "]", " ", "\n") for x in longer) else new, s)
+                                                  in ("", "/", '"', "'", ",", ";", ":", ")", "]", " ", "\n") for x in longer) else new, s)
 
     def whole(s: str) -> str:
         head = "local:" if s.startswith("local:") else ""
@@ -9859,7 +9883,9 @@ def parse_existing_sync_script(script_path: Path) -> dict | None:
         if m:
             parsed[key] = int(m.group(1))
 
-    arr_match = re.search(r"SYNC_MAPPINGS=\((.*?)\)", text, re.DOTALL)
+    # (the list ends at a line that's only ")" — as the old app wrote it; a folder like "Photos (2024)" has one inside a line)
+    arr_match = (re.search(r"SYNC_MAPPINGS=\((.*?)^[ \t]*\)[ \t]*$", text, re.DOTALL | re.MULTILINE)
+                 or re.search(r"SYNC_MAPPINGS=\((.*?)\)", text, re.DOTALL))
     if arr_match:
         block = arr_match.group(1)
         pending_label = ""
@@ -13084,9 +13110,11 @@ run_job() {
         # ("another computer was syncing" never hides an error or a skip of another destination)
         wait "$P"; PRC=$?
         (( PRC == 0 )) && continue
-        (( PRC == 12 && RC != 0 )) && continue
+        # (one held for your answer never hides another destination's error, skip or "busy": that one is tried again)
+        (( PRC == 7 && RC != 0 )) && continue
+        (( PRC == 12 && RC != 0 && RC != 7 )) && continue
         # (a real error wins over "skipped" and "busy" of another destination)
-        [[ "$RC" != 0 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
+        [[ "$RC" != 0 && "$RC" != 7 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
         RC=$PRC
     done
     N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)
@@ -29627,12 +29655,16 @@ def remap_home_json(data: bytes, old_home: str, new_home: str) -> bytes:
     if not old_home or old_home.rstrip("/") == new_home:
         return data
 
-    def walk(v):
+    def walk(v, under=""):
         if isinstance(v, str):
             return remap_home(v.encode("utf-8", "surrogatepass"), old_home, new_home).decode("utf-8", "surrogatepass")
         if isinstance(v, list):
-            return [walk(x) for x in v]
-        return {walk(k): walk(x) for k, x in v.items()} if isinstance(v, dict) else v
+            return [walk(x, under) for x in v]
+        if not isinstance(v, dict):
+            return v
+        # (a replication to another computer: its target is a folder THERE — your user name here changing doesn't move it)
+        there = ("target",) if under == "replications" and v.get("host") else ()
+        return {walk(k): (x if k in there else walk(x, k)) for k, x in v.items()}
     try:
         return json.dumps(walk(json.loads(data)), indent=2).encode()
     except (ValueError, RecursionError):
@@ -29743,7 +29775,7 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                          progress=None) -> dict:
     """Write the chosen categories back. Returns counts and per-file notes for the report."""
     rep = {"written": [], "same": 0, "refused": [], "failed": [], "baks": 0, "enabled": [],
-           "enable_failed": [], "skipped_enable": [], "reference": []}
+           "enable_failed": [], "skipped_enable": [], "reference": [], "through_links": []}
     suffix, t0 = ".bak-" + time.strftime("%Y%m%d-%H%M%S"), time.time()
     user_units = system_units = False
     # (🗂 Changed Files' list last: a version it names whose copy isn't there yet would be dropped from it)
@@ -29791,7 +29823,10 @@ def apply_config_restore(plan: list[dict], cats: set[str], keep_bak: bool, reena
                     data = it["data"]
                     if it["cat"] == "history" and dest.name == "index.json" and dest.exists():
                         data = merge_fh_index(dest.read_bytes(), data, t0)   # (replaced, it forgot every version kept since)
-                    put_file(dest, data, it["mode"] or 0o600, link=False)
+                    there = own_link_target(dest)   # (a link into your dotfiles folder stays a link: the file it leads to is put back)
+                    put_file(there or dest, data, it["mode"] or 0o600, link=False)
+                    if there:
+                        rep["through_links"].append(f"{it['path']} → {there}")
                 user_units |= bool(it.get("unit"))
             rep["written"].append(it["path"])
         except OSError as e:
@@ -48219,10 +48254,11 @@ def fh_restore_user(path: str, data: bytes | None, mode: int) -> tuple[bool, str
             if unit:
                 run_systemctl_user("daemon-reload")
             return True, f"Removed {fh_label(path)}" + (" (stopped and disabled first)." if unit else ".")
-        put_file(p, data, mode & 0o7777 or 0o600, link=False)
+        there = own_link_target(p)    # (a link into your dotfiles folder stays a link: the file it leads to is put back)
+        put_file(there or p, data, mode & 0o7777 or 0o600, link=False)
         if unit:
             run_systemctl_user("daemon-reload")
-        return True, f"Put back {fh_label(path)}."
+        return True, f"Put back {fh_label(path)}" + (f" (in {there}, where its link leads)." if there else ".")
     except OSError as e:
         return False, f"Couldn't write {fh_label(path)}: {e.strerror or e}"
 
@@ -51759,7 +51795,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "f64cc4a09c83067b5c9196471daeb31aa3e2a5f4465c742b3408e9a8e00b61c7",
+               "sha256": "13bd77b564ebcc9d75c3df0713317ddbc251df354e20cf3c4c9feeb2086c8eb6",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -57699,6 +57735,8 @@ class BackupManagerApp(App):
         for title, key in (("❌ Failed", "failed"), ("⛔ Refused (path not allowed)", "refused")):
             if rep[key]:
                 lines += ["", f"{title}:"] + [f"   {x}" for x in rep[key]]
+        if rep.get("through_links"):
+            lines += ["", "🔗 Links kept: put back in the file each one leads to:"] + [f"   {x}" for x in rep["through_links"]]
         if rep["reference"]:
             lines += ["", "📄 Saved for reference only (compare by hand, never applied automatically):"] + [
                 f"   {x}" for x in rep["reference"]]

@@ -1450,9 +1450,12 @@ class ComposeEditor(bm.ModalScreen):
 
     def _history(self) -> None:
         d = history_dir(self.page.eng.name, self.stack["name"])
-        files = sorted(d.glob("*"), reverse=True) if d.exists() else []
+        # (only the versions of the two files open here: a stack's other file — compose.override.yaml — loaded into this editor
+        # would be saved over compose.yaml)
+        mine = (os.path.basename(self.cpath), os.path.basename(self.epath))
+        files = sorted((f for f in d.glob("*") if f.name.rsplit(".", 1)[0] in mine), reverse=True) if d.exists() else []
         if not files:
-            self.app._result("🕘 Earlier versions", True, "No earlier versions yet — one is kept every time you save.")
+            self.app._result("🕘 Earlier versions", True, "No earlier versions of these files yet — one is kept every time you save.")
             return
         opts = [(f"{f.name.rsplit('.', 1)[0]} — saved before {f.name.rsplit('.', 1)[-1].replace('_', ' ')}", str(f))
                 for f in files[:40]]
@@ -1462,7 +1465,7 @@ class ComposeEditor(bm.ModalScreen):
                 return
             f = v["f"]
             text = open(f, encoding="utf-8", errors="replace").read()
-            is_env = os.path.basename(f).startswith(".env") or os.path.basename(f).startswith(os.path.basename(self.epath))
+            is_env = os.path.basename(f).rsplit(".", 1)[0] == os.path.basename(self.epath)
             ta = self.query_one("#ce-env" if is_env else "#ce-compose", bm.TextArea)
             ta.load_text(text) if hasattr(ta, "load_text") else setattr(ta, "text", text)
             self._lint()
@@ -2706,8 +2709,10 @@ echo ">>> ✅ Restored {name} — start its containers again."
                         s, f"▶ {nm} up", "up", "-d"))),
                     ("📝 Edit compose & .env (side by side)", lambda: self.edit_stack(s)),
                     ("💾 Back up the compose files / folder…", lambda: self.backup_stack(s)),
-                    ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self.app._stack_restore(
-                        s, list(self.eng.base), self._compose(s, lost_ok=True) or []))),
+                    # (its files asked about first, as ▶ Up does: restored with compose.yaml alone, an override's volumes were left out)
+                    ("♻ Restore the whole stack from a backup…", lambda: self._managed(s, "Restore", lambda: self._files_first(
+                        s, lambda: self.app._stack_restore(s, list(self.eng.base), self._compose(s, lost_ok=True) or []),
+                        "Restore"))),
                     ("✖ Forget (remove from this list — files aren't touched)", lambda: self._forget(s)),
                     ("🗑 Delete this stack…", lambda: self._managed(s, "Delete", lambda: self.delete_stack(s)))]
         return mv + [("▶ Up (start / create everything)", lambda: self._managed(s, "Start", lambda: self._stack_cmd(
@@ -4001,7 +4006,12 @@ rm -f "$out"
         """Start a stack from what's written in its folder. One that's down and was remembered with less than
         `docker compose up` reads there (an override file, the project name or file list in its .env) would start without
         its volumes and ports, or on new, empty ones: asked first. One that runs has its files from its containers."""
-        go = lambda: self._stack_cmd(s, title, *args)  # noqa: E731
+        self._files_first(s, lambda: self._stack_cmd(s, title, *args))
+
+    def _files_first(self, s: dict, go, verb: str = "Start") -> None:
+        """Before ▶ Up or ♻ Restore of a stack that's down: what `docker compose` in its folder would read and this list
+        doesn't know (an override file, the project name or file list in its .env) is asked about first. go() then reads
+        s["files"] as it is after the answer."""
         files = [x for x in (s.get("files") or "").split(",") if x]
         d = s.get("dir") or ""
         if not s.get("down") or not d or len(files) != 1 or os.path.basename(files[0]) not in COMPOSE_NAMES or \
@@ -4031,13 +4041,13 @@ rm -f "$out"
                 go()
                 return
             b = os.path.basename(over)
-            self.app._menu_fns(f"▶ {s['name']}: there's a {b} next to its compose file", [
-                (f"▶ Start it with {b} too — what `docker compose up` in that folder does", with_it),
-                (f"▶ Start it without {b} — its volumes, ports and services are left out", go),
-                ("✖ Don't start it now", lambda: None)])
+            self.app._menu_fns(f"{s['name']}: there's a {b} next to its compose file", [
+                (f"▶ {verb} it with {b} too — what `docker compose` in that folder does", with_it),
+                (f"▶ {verb} it without {b} — its volumes, ports and services are left out", go),
+                (f"✖ Don't {verb.lower()} it now", lambda: None)])
         if says:
-            self.app._confirm(f"▶ Start {s['name']} like this?", "Started by hand in its folder, this stack would be another "
-                              "one:\n\n" + "\n\n".join(f"• {x}" for x in says), "Start It Anyway", files_ask, "warning")
+            self.app._confirm(f"▶ {verb} {s['name']} like this?", "Started by hand in its folder, this stack would be another "
+                              "one:\n\n" + "\n\n".join(f"• {x}" for x in says), f"{verb} It Anyway", files_ask, "warning")
         else:
             files_ask()
 

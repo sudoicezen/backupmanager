@@ -773,3 +773,16 @@ def test_an_old_podman_and_a_removed_image(tmp_path, monkeypatch):
     p._to_compose_form = lambda c, info, img: got.append(img)
     p.to_compose({"name": "nc", "image": "nextcloud"})
     assert got == [{}] and not p.app.said
+
+
+# ---------- r2-containers-9: a job whose Immich database dump was taken out doesn't count as protecting Immich
+def test_only_a_database_dump_protects_immich():
+    m = _immich()
+    im = {"db": "immich_postgres"}
+    version = {"type": "command", "label": "which Immich version made this backup", "command": "docker inspect immich_server > v"}
+    dump = {"type": "postgres", "container": "immich_postgres", "label": "Immich's database (a full dump of its database server)"}
+    old_cmd = {"type": "command", "label": "Immich database", "command": "docker exec -t immich_postgres pg_dumpall -U postgres > d.sql"}
+    st = {"restic_jobs": [{"name": "only-version", "pre_steps": [version]},
+                          {"name": "with-dump", "pre_steps": [dump, version]},
+                          {"name": "old-command-dump", "pre_steps": [old_cmd]}]}
+    assert [j["name"] for j in m._protecting_jobs(st, im)] == ["with-dump", "old-command-dump"]

@@ -2,9 +2,9 @@
   "_about": "Each add-on's version (bump it when its file changes — tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
   "modules": {
     "container_common": {
-      "version": 12,
+      "version": 13,
       "core_min": "2026.12.10.254",
-      "notes": "Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones"
+      "notes": "Earlier Versions lists only the files open in the editor; Restore of a stack that's down asks about an override file first, as Up does"
     },
     "docker": {
       "version": 1,

@@ -554,6 +554,8 @@
         for title, key in (("❌ Failed", "failed"), ("⛔ Refused (path not allowed)", "refused")):
             if rep[key]:
                 lines += ["", f"{title}:"] + [f"   {x}" for x in rep[key]]
+        if rep.get("through_links"):
+            lines += ["", "🔗 Links kept: put back in the file each one leads to:"] + [f"   {x}" for x in rep["through_links"]]
         if rep["reference"]:
             lines += ["", "📄 Saved for reference only (compare by hand, never applied automatically):"] + [
                 f"   {x}" for x in rep["reference"]]

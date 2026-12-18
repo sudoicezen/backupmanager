@@ -683,10 +683,11 @@ def fh_restore_user(path: str, data: bytes | None, mode: int) -> tuple[bool, str
             if unit:
                 run_systemctl_user("daemon-reload")
             return True, f"Removed {fh_label(path)}" + (" (stopped and disabled first)." if unit else ".")
-        put_file(p, data, mode & 0o7777 or 0o600, link=False)
+        there = own_link_target(p)    # (a link into your dotfiles folder stays a link: the file it leads to is put back)
+        put_file(there or p, data, mode & 0o7777 or 0o600, link=False)
         if unit:
             run_systemctl_user("daemon-reload")
-        return True, f"Put back {fh_label(path)}."
+        return True, f"Put back {fh_label(path)}" + (f" (in {there}, where its link leads)." if there else ".")
     except OSError as e:
         return False, f"Couldn't write {fh_label(path)}: {e.strerror or e}"
 

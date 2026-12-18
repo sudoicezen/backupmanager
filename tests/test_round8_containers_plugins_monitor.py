@@ -575,3 +575,45 @@ def test_the_sudo_way_of_reading_says_it_too(tmp_path, monkeypatch):
     monkeypatch.setattr(CC.subprocess, "run", lambda *_a, **_k: types.SimpleNamespace(returncode=0, stdout=b"PW=caf\xe9\n"))
     assert CC.read_text(str(f), strict=True) == (None, CC.NOT_UTF8)
     assert CC.read_text(str(f)) == ("PW=caf�\n", "")
+
+
+# ---- r2-containers-3: 🕘 Earlier Versions lists only the files open in this editor ----
+
+async def test_earlier_versions_are_only_of_the_files_open_here(tmp_path):
+    from textual.app import App
+    pg = types.SimpleNamespace(eng=types.SimpleNamespace(name="docker", rootless=False, compose=[]))
+    f = str(tmp_path / "compose.yaml")
+    stack = {"name": "two-files", "dir": str(tmp_path)}
+    CC.save_history("docker", "two-files", str(tmp_path / "compose.override.yaml"), "services: {override: 1}\n")
+    CC.save_history("docker", "two-files", f, "services: {base: 1}\n")
+    app = App()
+    async with app.run_test(size=(160, 50)) as pilot:
+        ed = CC.ComposeEditor(pg, stack, f, "services: {}\n", str(tmp_path / ".env"), "", [f])
+        await app.push_screen(ed)
+        await pilot.pause()
+        got = []
+        ed.app.push_screen = lambda scr, cb=None: got.append((scr, cb))
+        ed._history()
+        opts = [o for x in got[0][0].fields if x.get("kind") == "select" for o in x["options"]]
+        assert opts and all(os.path.basename(v).startswith("compose.yaml.") for _l, v in opts), opts
+        got[0][1]({"f": opts[0][1]})
+        assert "base: 1" in ed._texts()[0]
+
+
+# ---- r2-containers-8: ♻ Restore of a stack that's down asks about an override file first, as ▶ Up does ----
+
+def test_restore_of_a_stack_remembered_without_its_override_asks(page, tmp_path, monkeypatch):
+    d = tmp_path / "web"
+    d.mkdir()
+    (d / "compose.yaml").write_text("services:\n  app:\n    image: nginx\n")
+    (d / "compose.override.yaml").write_text("services:\n  app:\n    volumes:\n      - ./data:/data\n")
+    s = _down("web", d, d / "compose.yaml")
+    page._remember("web", str(d), s["files"])
+    restored = []
+    page.app._stack_restore = lambda st, base, cmd: restored.append(cmd)
+    monkeypatch.setattr(page, "_sel", lambda *_a: s)
+    fn = next(f for label, f in page.stack_menu() if label.startswith("♻ Restore"))
+    fn()
+    assert not restored and len(page.app.menus) == 1 and "Restore it with" in page.app.menus[0][1][0][0]
+    page.app.menus[0][1][0][1]()                                   # with it
+    assert restored and restored[-1].count("-f") == 2 and restored[-1][restored[-1].index("-f", restored[-1].index("-f") + 1) + 1].endswith("compose.override.yaml")

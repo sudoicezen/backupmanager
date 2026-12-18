@@ -2085,9 +2085,11 @@ run_job() {
         # ("another computer was syncing" never hides an error or a skip of another destination)
         wait "$P"; PRC=$?
         (( PRC == 0 )) && continue
-        (( PRC == 12 && RC != 0 )) && continue
+        # (one held for your answer never hides another destination's error, skip or "busy": that one is tried again)
+        (( PRC == 7 && RC != 0 )) && continue
+        (( PRC == 12 && RC != 0 && RC != 7 )) && continue
         # (a real error wins over "skipped" and "busy" of another destination)
-        [[ "$RC" != 0 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
+        [[ "$RC" != 0 && "$RC" != 7 && ! "$RC" =~ ^(3|4|12|13|14)$ && "$PRC" =~ ^(3|4|12|13|14)$ ]] && continue
         RC=$PRC
     done
     N=$(awk '{s += $1} END {print s + 0}' "$COUNT_FILE" 2>/dev/null)

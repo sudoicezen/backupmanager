@@ -1012,13 +1012,20 @@ def rename_remote_everywhere(state: dict, old: str, new: str, root_ok: bool,
             install_check(eng, upd, state)
         report.append(("✅ " if ok else "❌ ") + f"{eng} job {upd['name']}: script regenerated")
     # Backrest plans (root): only those that use this computer's rclone config
+    # (each destination by its own config: a plan merged into another keeps the rclone config it had — a remote of the same
+    # name in Backrest's own rclone.conf is another remote, and stays as it is)
     for i, j in enumerate(state.get("backrest_jobs", [])):
-        upd, ch = changed("backrest", j)
-        if not ch:
-            continue
-        if not _uses_own_rclone_conf(j) and j.get("rclone_conf") not in also_confs:
-            report.append(f"ℹ️ Backrest plan {j['name']}: uses its own rclone config ({j.get('rclone_conf')}) — "
+        def mine(d: dict) -> bool:
+            return _uses_own_rclone_conf(d) or d.get("rclone_conf") in also_confs
+        main = {k: v for k, v in j.items() if k != "merged_plans"}
+        parts = [main] + list(j.get("merged_plans") or [])
+        news = [job_with_remote("backrest", d, old, new, names) if mine(d) else d for d in parts]
+        theirs = [d for d in parts if not mine(d) and job_with_remote("backrest", d, old, new, names) != d]
+        upd = {**news[0], **({"merged_plans": news[1:]} if "merged_plans" in j else {})}
+        for d in theirs:
+            report.append(f"ℹ️ Backrest plan {d.get('name')}: uses its own rclone config ({d.get('rclone_conf')}) — "
                           "left as it is")
+        if upd == j:
             continue
         if not root_ok:
             report.append(f"⚠️ Backrest plan {j['name']}: needs your sudo password — rename again from the app, "
@@ -1049,8 +1056,8 @@ def path_mover(state: dict, old: str, new: str):
     old, new = old.rstrip("/"), new.rstrip("/")
     if not old:
         return lambda o: o
-    # (not '/old2', not 'host:/old': that one is on another computer)
-    rx = re.compile(r"(?<![\w.:/-])" + re.escape(old) + r"(?=/|$|[\s\"',;\]\)])")
+    # (not '/old2', not 'host:/old': that one is on another computer; '/old:/data' — a compose volume, its folder here — is)
+    rx = re.compile(r"(?<![\w.:/-])" + re.escape(old) + r"(?=/|$|[\s\"',;:\]\)])")
     longer: set[str] = set()      # (folders beside it called the same and then a space: "/media/Backup 2")
 
     def gather(o) -> None:
@@ -1071,7 +1078,7 @@ def path_mover(state: dict, old: str, new: str):
 
     def loose(s: str) -> str:
         return rx.sub(lambda m: m.group(0) if any(s.startswith(x, m.start()) and s[m.start() + len(x):m.start() + len(x) + 1]
-                                                  in ("", "/", '"', "'", ",", ";", ")", "]", " ", "\n") for x in longer) else new, s)
+                                                  in ("", "/", '"', "'", ",", ";", ":", ")", "]", " ", "\n") for x in longer) else new, s)
 
     def whole(s: str) -> str:
         head = "local:" if s.startswith("local:") else ""

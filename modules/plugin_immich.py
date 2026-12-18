@@ -482,9 +482,14 @@ def actions(app) -> list:
 def _protecting_jobs(state: dict, im: dict) -> list:
     """The backup jobs that dump this Immich's database first."""
     jobs = state.get("restic_jobs", []) + state.get("backup_jobs", []) + state.get("backrest_jobs", [])
-    return [j for j in jobs if any(st.get("type") in ("postgres", "command") and
-                                   (im.get("db") and im["db"] in str(st.get("container", "")) or
-                                    "immich" in str(st.get("label", "")).lower()) for st in j.get("pre_steps") or [])]
+
+    def dumps(st: dict) -> bool:   # (only a step that dumps the database: "which Immich version made this backup" alone isn't one)
+        named = im.get("db") and im["db"] in str(st.get("container", "")) or "immich" in str(st.get("label", "")).lower()
+        if st.get("type") == "postgres":
+            return bool(named)
+        cmd = str(st.get("command", ""))
+        return st.get("type") == "command" and "pg_dump" in cmd and bool(named or im.get("db") and im["db"] in cmd)
+    return [j for j in jobs if any(dumps(st) for st in j.get("pre_steps") or [])]
 
 
 def _broken_jobs(state: dict, im: dict) -> list:

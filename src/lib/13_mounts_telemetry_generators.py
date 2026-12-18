@@ -942,7 +942,9 @@ def parse_existing_sync_script(script_path: Path) -> dict | None:
         if m:
             parsed[key] = int(m.group(1))
 
-    arr_match = re.search(r"SYNC_MAPPINGS=\((.*?)\)", text, re.DOTALL)
+    # (the list ends at a line that's only ")" — as the old app wrote it; a folder like "Photos (2024)" has one inside a line)
+    arr_match = (re.search(r"SYNC_MAPPINGS=\((.*?)^[ \t]*\)[ \t]*$", text, re.DOTALL | re.MULTILINE)
+                 or re.search(r"SYNC_MAPPINGS=\((.*?)\)", text, re.DOTALL))
     if arr_match:
         block = arr_match.group(1)
         pending_label = ""

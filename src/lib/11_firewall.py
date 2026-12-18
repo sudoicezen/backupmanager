@@ -396,6 +396,23 @@ def fsync_folder(*paths) -> None:
                 os.close(fd)
 
 
+def own_link_target(path) -> str | None:
+    """A file of yours that's a link (a dotfiles folder, say) and leads to a file of yours in your home: where it leads, so what's
+    put back goes there and the link stays. Anything else (a link elsewhere, to nothing, to a folder, or not a link): None — then
+    the link itself is replaced by a plain file, as before."""
+    try:
+        if not os.path.islink(path):
+            return None
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    home = os.path.realpath(HOME)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or not real.startswith(home + os.sep):
+        return None
+    return real
+
+
 def put_file(path, data: str | bytes, mode: int | None = 0o600, link: bool = True) -> None:
     """A file put in place whole, or not at all, with its rights from the start: a full disk, a kill or a power cut leaves the old one;
     a script that's running goes on in its old one (bash reads it as it goes). What's there already is only flushed. Raises OSError.

@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A file of yours that's a link stays a link when it's put back (decided 2026-12-18)](#a-file-of-yours-thats-a-link-stays-a-link-when-its-put-back-decided-2026-12-18)
 - [A safety copy that can't be kept is said; the change still goes ahead (decided 2026-12-18)](#a-safety-copy-that-cant-be-kept-is-said-the-change-still-goes-ahead-decided-2026-12-18)
 - [What you type on Settings stays until you save (decided 2026-12-18)](#what-you-type-on-settings-stays-until-you-save-decided-2026-12-18)
 - [For Borg, "?" in a name is one character it couldn't give (decided 2026-12-18)](#for-borg--in-a-name-is-one-character-it-couldnt-give-decided-2026-12-18)
@@ -119,6 +120,17 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A file of yours that's a link stays a link when it's put back (decided 2026-12-18)
+
+Restoring a config backup, or putting an earlier version back from 🗂 Changed Files, used to replace a file such as `~/.bashrc`,
+`~/.ssh/config` or `rclone.conf` with a plain file when it was a link into a dotfiles folder. The link was gone, and the dotfiles
+folder kept the old text. Now, when the link leads to a regular file of yours inside your home folder, the restored text goes into
+that file and the link stays. The report says which links were kept and where the text went.
+
+Any other link (one leading out of your home, to someone else's file, to a folder or to nothing) is still replaced by a plain file,
+as before: writing through it could change a file the restore was never meant to touch. Root's files are unchanged (they are
+installed by `sudo install`, which never follows a link).
 
 ## A safety copy that can't be kept is said; the change still goes ahead (decided 2026-12-18)
 

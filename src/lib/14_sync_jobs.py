@@ -1865,6 +1865,7 @@ sync_worker() {
                                 echo "ERROR: Path $GONE isn't there (no .sync marker)" >> "$RUN_LOG"
                             elif [[ -n "$GONE" ]]; then
                                 printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
+                                EXIT_CODE=7       # (held for your decision, like every hold: rclone's own code made it "failed - try again")
                                 if [[ "$WAS_HELD" == "$GONE" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
                                 echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
                                 log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
@@ -2033,7 +2034,7 @@ sync_worker() {
         fi
         give_back "$RCLONE_CONFIG"   # rclone may rewrite it (token refresh) while running as root
         # (rclone's own 7, a critical stop, isn't this script's "held for you to decide": a real-time sync tries it again)
-        [[ "$EXIT_CODE" == 7 && ! -e "$HOLD" ]] && EXIT_CODE=107
+        [[ "$EXIT_CODE" == 7 && ! -e "$HOLD" && ! -e "${STATUS_FILE%.last}.emptied" ]] && EXIT_CODE=107
         if [[ -n "$COUNT_FILE" ]]; then
             # "files changed" plus, for two-way syncs, how many changes rclone found on each side
             local C1 C2

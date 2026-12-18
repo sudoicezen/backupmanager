@@ -69,7 +69,9 @@ def test_every_file_changed_over_two_runs_is_held(tmp_path, made):
     assert sum("ENC" in p.read_text() for p in b.glob("f*.txt")) == 30
     for p in a.glob("f*.txt"):                                              # everything deleted: its own hold, as before
         p.unlink()
-    assert _run(job).returncode != 0
+    # (held for your decision: 7, like every hold — x-updating-4: it ended 107, "failed, try again", and a real-time sync retried)
+    r = _run(job)
+    assert r.returncode == 7, (r.returncode, _log(job)[-1500:])
     assert (BM.sync_hold(job) or {}).get("kind") != "manychanged" and len(list(b.glob("f*.txt"))) == 30
     assert "everything in Path 1" in _log(job)
 

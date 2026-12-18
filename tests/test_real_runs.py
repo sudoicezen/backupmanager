@@ -1809,7 +1809,8 @@ def test_rewriting_a_job_while_it_runs_leaves_the_run_whole(home):
                          start_new_session=True)
     for n in range(12):
         time.sleep(0.15)
-        job["excludes"] = "\n".join(f"pattern-{n}-{i}" for i in range(40 * (n % 3)))
+        job["excludes"] = "\n".join(f"pattern-{n}-{i}" for i in range(40 * (n % 3)))   # (its helper file: rewritten too)
+        job["delete_alert"] = 500 + n          # (the script itself: a new one each time — its excludes aren't in it any more)
         BM.generate_restic_backup_files(job, st)
     out, _ = p.communicate(timeout=120)
     assert p.returncode == 0 and "Completed Restic backup" in out, out[-2000:]
@@ -5753,3 +5754,124 @@ def test_tar_names_the_program_that_is_missing(home, monkeypatch):
     r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 1 and "zstd-that-isnt-here isn't installed here" in r.stdout and "read-only?" not in r.stdout, r.stdout
     assert not list((tmp_path / "t").glob("nozstd-*"))
+
+
+# ── Helper files (2026-12-18): a restic job's folders and excludes live in files beside its script, read as written ──
+def _restic_awkward_job(tmp_path, pw):
+    """Every AWKWARD name as a folder to back up, and as a file left out by its full path (written the way the app
+    writes one: path_as_exclude) beside a look-alike that must stay in."""
+    from test_helper_files import AWKWARD
+    base = tmp_path / "aw"
+    srcs, gone, kept = [], [], []
+    for i, n in enumerate(AWKWARD):
+        d = base / n.lstrip("/")
+        d.mkdir(parents=True, exist_ok=True)
+        assert BM.ensure_sync_marker(str(d))[0]
+        (d / "f.txt").write_text(f"folder {i}\n")
+        srcs.append(str(d))
+    plain = base / "plain"
+    plain.mkdir()
+    assert BM.ensure_sync_marker(str(plain))[0]
+    decoys = {" leading and trailing ": "leading and trailing", "star*?[x]": "starZZx", "back\\slash": "backslash",
+              "#not a comment": "not a comment", "$HOME and $(date)": "HOME and x"}
+    excl = []
+    for n in AWKWARD:
+        name = n.split("/")[-1]
+        (plain / name).write_text("left out\n")
+        gone.append(plain / name)
+        excl.append(BM.path_as_exclude("restic", str(plain / name)))
+        if name in decoys:
+            (plain / decoys[name]).write_text("stays\n")
+            kept.append(plain / decoys[name])
+    (plain / "junk.tmp").write_text("a pattern still works\n")
+    gone.append(plain / "junk.tmp")
+    srcs.append(str(plain))
+    job = {"name": "awk", "source": srcs[0], "sources": srcs, "password_file": str(pw), "repo": str(tmp_path / "awkrepo"),
+           "excludes": BM.excl_text(excl + ["*.tmp"]), "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6, "schedule": "daily"}
+    return job, base, gone, kept
+
+
+def test_restic_job_reads_awkward_folders_and_excludes_from_its_helper_files(home):
+    needs("restic")
+    tmp_path, _src, pw = home
+    job, base, gone, kept = _restic_awkward_job(tmp_path, pw)
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    ok, msg = BM.generate_restic_backup_files(job, st)
+    assert ok, msg
+    script = BM.SCRIPTS_DIR / "restic-backup-awk.sh"
+    text = script.read_text()
+    srcf, exf = BM.helper_path(script, "sources"), BM.helper_path(script, "excludes")
+    # the lists are in the files, exactly, in the job's order — and no folder name is in the script any more
+    assert srcf.read_bytes().decode("utf-8", "surrogateescape").split("\n")[:-1] == job["sources"]
+    assert exf.read_text().split("\n")[:-1] == BM.excl_list(job["excludes"])
+    assert (srcf.stat().st_mode & 0o777) == 0o600 and (script.stat().st_mode & 0o777) == 0o700
+    assert "Photos (2024)" not in text and "star*?[x]" not in text and "--files-from-verbatim" in text
+    assert "--files-from " not in text
+    _run(script)
+    env = {**os.environ, "RESTIC_REPOSITORY": job["repo"], "RESTIC_PASSWORD_FILE": str(pw)}
+    snaps = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=120).stdout)
+    assert len(snaps) == 1 and sorted(snaps[0]["paths"]) == sorted(job["sources"])
+    out = tmp_path / "restored"
+    r = subprocess.run(["restic", "restore", "latest", "--target", str(out)], env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+    own = (".sync", BM.CRUMB_NAME)
+    want = sorted(p.relative_to(base) for p in base.rglob("*") if p.is_file() and p.name not in own and p not in gone)
+    back = out / str(base).lstrip("/")
+    got = sorted(p.relative_to(back) for p in back.rglob("*") if p.is_file())
+    assert got == want, (set(got) ^ set(want))
+    for rel in want:
+        assert (back / rel).read_bytes() == (base / rel).read_bytes(), rel
+    assert all((back / p.relative_to(base)).exists() for p in kept)         # (the look-alikes: not left out by a pattern)
+
+
+def test_restic_job_stops_when_its_list_is_missing_or_changed_by_hand(home):
+    needs("restic")
+    tmp_path, src, pw = home
+    job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"))
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    assert BM.generate_restic_backup_files(job, st)[0]
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(pw)}
+    for kind, change in (("sources", None), ("excludes", None), ("sources", ""), ("sources", f"{src}\n{tmp_path}\n")):
+        f = BM.helper_path(script, kind)
+        keep = f.read_bytes()
+        f.unlink() if change is None else f.write_text(change)
+        r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120, env={**os.environ, "BM_MANUAL": "1"})
+        assert r.returncode == 1 and "ABORTED: nothing backed up" in r.stdout, (kind, change, r.stdout[-1500:])
+        assert ("missing" if change is None else "empty" if change == "" else "doesn't match") in r.stdout
+        f.write_bytes(keep)
+    assert not (tmp_path / "repo").exists()                     # (nothing was backed up, nor a repository made)
+    # its backups can still be listed and restored without them
+    _run(script)
+    for kind in BM.RESTIC_HELPER_KINDS:
+        BM.helper_path(script, kind).unlink()
+    r = subprocess.run(["bash", str(script), "--snapshots"], capture_output=True, text=True, timeout=120, env=env)
+    assert r.returncode == 0 and "home" in r.stdout, r.stdout + r.stderr
+
+
+def test_restic_job_fails_when_a_folder_goes_away_just_before_the_backup(home):
+    """restic says "does not exist, skipping" and ends with 0: each folder is looked at first."""
+    needs("restic")
+    tmp_path, src, pw = home
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "x").write_text("x\n")
+    assert BM.ensure_sync_marker(str(other))[0]
+    job = _job(tmp_path, src, pw, repo=str(tmp_path / "repo"), sources=[str(src), str(other)])
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    assert BM.generate_restic_backup_files(job, st)[0]
+    script = BM.SCRIPTS_DIR / "restic-backup-home.sh"
+    t = script.read_text()
+    cut = "        GONE_NOW=(); "
+    assert t.count(cut) == 1
+    script.write_text(t.replace(cut, f"        rm -rf -- {shlex_quote(str(other))}\n" + cut))    # (it goes after bm_sources looked)
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300, env={**os.environ, "BM_MANUAL": "1"})
+    assert r.returncode != 0 and "went away just before the backup" in r.stdout, r.stdout[-2000:]
+    env = {**os.environ, "RESTIC_REPOSITORY": str(tmp_path / "repo"), "RESTIC_PASSWORD_FILE": str(pw)}
+    snaps = subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=120).stdout
+    assert json.loads(snaps or "[]") == []                       # (no snapshot that silently lacks a folder)
+
+
+def shlex_quote(s: str) -> str:
+    import shlex
+    return shlex.quote(s)

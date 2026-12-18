@@ -75,3 +75,48 @@ def test_root_helper_files_go_through_roots_installer_first(bm, tmp_path, monkey
     monkeypatch.setattr(bm, "_sudo_install_bytes", lambda data, dest, mode, keep_bak="": got.append((str(dest), mode)) or (True, ""))
     ok, _ = bm.write_job_files(tmp_path / "bm-sync-x.sh", "#!/bin/bash\n", {"sources": "/a\n"}, root=True)
     assert ok and got == [(str(tmp_path / "bm-sync-x.sources"), 0o600), (str(tmp_path / "bm-sync-x.sh"), 0o755)]
+
+
+def test_restic_src_empty_skip_from_its_list_matches_the_old_one(bm, tmp_path):
+    """The "folder emptied" check's leave-outs, built by the script from the same excludes file restic reads, are the
+    ones the app used to quote into the script — for every kind of exclude, and Kopia's way too."""
+    srcs = ["/data/Photos (2024)/", "/srv/x"]
+    excl = ["*.tmp", "node_modules", "/data/Photos (2024)/cache/", "/data/Photos (2024)/$HOME and $(date)", "/elsewhere/y",
+            "rel/path", "/", "it's \"q\"", "#hash", "star*?[x]"]
+    job = {"sources": srcs, "excludes": bm.excl_text(excl)}
+    for engine in ("restic", "kopia"):
+        old = bm.src_empty_skip_bash(job, engine)
+        new = bm.src_empty_skip_list_bash(engine)
+        dump = 'printf "%s\\0" "${SRC_EMPTY_SKIP[@]}"; printf "|\\0"; printf "%s\\0" "${SRC_EMPTY_PRUNE[@]}"'
+        a = subprocess.run(["bash", "-c", old + "\n" + dump], capture_output=True).stdout
+        pre = 'SOURCE_DIRS=(); EXCLUDES=(); mapfile -t SOURCE_DIRS < "$1"; mapfile -t EXCLUDES < "$2"\n'
+        (tmp_path / "s").write_text(bm.helper_text(srcs))
+        (tmp_path / "e").write_text(bm.helper_text(bm.excl_list(job["excludes"])))
+        b = subprocess.run(["bash", "-c", pre + new + "\n" + dump, "bash", str(tmp_path / "s"), str(tmp_path / "e")], capture_output=True).stdout
+        assert a == b and b"Photos (2024)/cache" in b, (engine, a, b)
+
+
+def test_restic_job_with_a_line_break_in_a_name_is_refused_when_saved(bm, monkeypatch):
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
+    job = {"name": "lb", "source": "/data/a", "sources": ["/data/a", "/data/Holiday\nPhotos"], "repo": "/r", "password_file": "/p"}
+    ok, msg = bm.generate_restic_backup_files(job, {"restic_jobs": [job]})
+    assert not ok and "Holiday⏎Photos" in msg
+    assert not (bm.SCRIPTS_DIR / "restic-backup-lb.sh").exists() and not (bm.SCRIPTS_DIR / "restic-backup-lb.sources").exists()
+
+
+def test_restic_helper_files_go_and_move_with_the_job(bm, monkeypatch):
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
+    job = {"name": "hf", "source": "/data/a", "sources": ["/data/a"], "repo": "/r", "password_file": "/p", "schedule": "manual"}
+    st = {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []}
+    assert bm.generate_restic_backup_files(job, st)[0]
+    paths = {x["path"] for x in bm.job_artifacts(st, "restic", job)["files"]}
+    assert {str(p) for p in bm.restic_helper_paths("hf")} <= paths
+    bm.rename_backup_job(st, "restic", job, "hf2")
+    assert not any(p.exists() for p in bm.restic_helper_paths("hf"))
+    assert bm.generate_restic_backup_files(job, st)[0] and all(p.exists() for p in bm.restic_helper_paths("hf2"))
+    bm.remove_restic_job_files("hf2", job)
+    assert not any(p.exists() for p in bm.restic_helper_paths("hf2"))
+    # an emptied list of folders (a power cut right after it was saved) is found; an empty excludes list is normal
+    assert bm.generate_restic_backup_files(job, st)[0]
+    bm.restic_helper_paths("hf2")[0].write_text("")
+    assert [r["path"] for r in bm.emptied_files(st)] == [str(bm.restic_helper_paths("hf2")[0])]

@@ -311,7 +311,7 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
-        return (d == HOME + "/scripts" and n.endswith(".sh")) or \
+        return (d == HOME + "/scripts" and (n.endswith(".sh") or (n.startswith("restic-backup-") and n.endswith((".sources", ".excludes"))))) or \
             (n.startswith("rclone-sync-") and n.endswith(".sh") and under(p, HOME))
     if cat == "ssh":
         return d == HOME + "/.ssh"
@@ -2842,7 +2842,7 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
             add("units", Path(up), unit=Path(up).name)
 
     if SCRIPTS_DIR.is_dir():
-        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh"):
+        for pat in ("rclone-*.sh", "*-backup-*.sh", "backupmanager-*.sh", "restic-backup-*.sources", "restic-backup-*.excludes"):
             for p in SCRIPTS_DIR.glob(pat):
                 add("scripts", p)
     for j in state.get("syncs", []):  # sync scripts can live in a folder of the user's choosing
@@ -3878,8 +3878,9 @@ def _cfgbak_allowed_dest(cat: str, dest: Path) -> bool:
     if cat == "units":
         return dest.parent == SYSTEMD_USER_DIR and dest.suffix in (".service", ".timer", ".path")
     if cat == "scripts":
-        if dest.parent == SCRIPTS_DIR and dest.suffix == ".sh":
-            return True
+        if dest.parent == SCRIPTS_DIR and (dest.suffix == ".sh" or (dest.name.startswith("restic-backup-") and
+                                                                    dest.suffix in (".sources", ".excludes"))):
+            return True      # (a restic job's lists: its script reads them)
         # per-job sync scripts may sit in a custom folder inside your home
         return dest.name.startswith("rclone-sync-") and dest.suffix == ".sh" and \
             str(dest).startswith(str(HOME).rstrip("/") + "/")

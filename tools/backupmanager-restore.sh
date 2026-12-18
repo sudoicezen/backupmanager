@@ -237,7 +237,7 @@ def allowed(cat, p):   # (the same rules as backupmanager's own restore: _cfgbak
     if cat == "units":
         return d == HOME + "/.config/systemd/user" and n.endswith((".service", ".timer", ".path"))
     if cat == "scripts":
-        return (d == HOME + "/scripts" and n.endswith(".sh")) or \
+        return (d == HOME + "/scripts" and (n.endswith(".sh") or (n.startswith("restic-backup-") and n.endswith((".sources", ".excludes"))))) or \
             (n.startswith("rclone-sync-") and n.endswith(".sh") and under(p, HOME))
     if cat == "ssh":
         return d == HOME + "/.ssh"

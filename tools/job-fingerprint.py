@@ -92,6 +92,8 @@ def render() -> dict[str, str]:
 
 def _collect(bm, out, state, restic, engines, plan, syncs, reps, snaps, vm) -> None:
     bm.generate_restic_backup_files(restic, state)
+    for p in bm.restic_helper_paths(restic["name"]):     # (restic's helper files: its folders and excludes, beside its script)
+        out[f"scripts/{p.name}"] = p.read_text(errors="replace")
     for j in engines:
         bm.generate_engine_backup_files(j, state)
     for kind, j in [("restic", restic)] + [(e["engine"], e) for e in engines]:

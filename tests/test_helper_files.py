@@ -120,3 +120,23 @@ def test_restic_helper_files_go_and_move_with_the_job(bm, monkeypatch):
     assert bm.generate_restic_backup_files(job, st)[0]
     bm.restic_helper_paths("hf2")[0].write_text("")
     assert [r["path"] for r in bm.emptied_files(st)] == [str(bm.restic_helper_paths("hf2")[0])]
+
+
+def test_config_backup_carries_every_backup_jobs_lists_and_the_kit_lets_them_back(bm, tmp_path):
+    """A restic or Borg script restored from a config backup without its lists stops every run ("save the job again")."""
+    import re as _re
+    bm.SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
+    made = []
+    for e in ("restic", "borg"):
+        (bm.SCRIPTS_DIR / f"{e}-backup-docs.sh").write_text("#!/bin/bash\n")
+        for x in bm.BACKUP_LIST_SUFFIXES:
+            p = bm.SCRIPTS_DIR / f"{e}-backup-docs{x}"
+            p.write_text("/data\n")
+            made.append(p)
+    got = {f["path"] for f in bm.collect_config_files({})}
+    assert {str(p) for p in made} <= got, sorted({str(p) for p in made} - got)
+    assert all(bm._cfgbak_allowed_dest("scripts", p) for p in made)
+    assert not bm._cfgbak_allowed_dest("scripts", bm.SCRIPTS_DIR / "other-thing.repos")
+    # the restore kit holds the same list (it runs without the app)
+    kit = _re.search(r"^BACKUP_LISTS = (\(.*\))$", bm.RESTORE_KIT_SH, _re.M)
+    assert kit and eval(kit[1]) == bm.BACKUP_LIST_SUFFIXES

@@ -19584,6 +19584,18 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
     fi
     [[ -f "$HELD_F" && "${{APPEND_ONLY[$i]:-0}}" == 1 ]] && held_note "${{REPOS[$i]}}" 0     # (noted there by an earlier version: nothing to release)
+    # (a snapshot an earlier version set aside left no note: it was kept for ever and nothing offered its release. Looked for once
+    # per destination, then noted like today's — the app offers 🔓 Release and the reminders)
+    HELD_SEEN="$LOG_DIR/.{slug}.held-looked"; HSH=$(printf '%s' "${{REPOS[$i]}}" | md5sum | cut -c1-12)
+    if [[ "${{APPEND_ONLY[$i]:-0}}" != 1 ]] && ! grep -qxF -- "$HSH" "$HELD_SEEN" 2>/dev/null &&
+            HJ=$(restic --no-lock snapshots --tag "${{REPO_TAGS[$i]:-{slug}}},bm-held" "${{BM_HOSTF[@]}}" --json 2>>"$RUN_LOG"); then
+        if ! grep -qxF -- "$HSH" "$HELD_F" 2>/dev/null && python3 -I -c 'import json, sys
+sys.exit(0 if any("bm-held" in (x.get("tags") or []) for x in json.load(sys.stdin) or []) else 1)' <<<"$HJ" 2>/dev/null; then
+            held_note "${{REPOS[$i]}}" 1
+            log_line "Found in ${{REPOS[$i]}}: a snapshot an earlier version set aside after many files disappeared (marked bm-held). It's kept until you release it: Enter on the job › 🔓 Release, or $0 --release-held"
+        fi
+        printf '%s\n' "$HSH" >> "$HELD_SEEN"
+    fi
     # (set aside long enough: thinned like the others again. Only those with a day on them — older ones wait for you)
     if [[ -f "$HELD_F" && "${{APPEND_ONLY[$i]:-0}}" != 1 ]]; then
         read -r HN HL <<<"$(bm_release_held "${{PRUNE_TAGS[$i]:-{slug}}}" due)"; held_note "${{REPOS[$i]}}" "${{HL:-1}}"

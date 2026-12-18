@@ -21,7 +21,7 @@
   "scripts/borg-backup-fp-sample-borg.sources": "4247c70bf2fb6796",
   "scripts/kopia-backup-fp-sample-kopia.sh": "885c6efcb4a646f1",
   "scripts/restic-backup-fp-sample.excludes": "e3b0c44298fc1c14",
-  "scripts/restic-backup-fp-sample.sh": "0d322889dbfafeb5",
+  "scripts/restic-backup-fp-sample.sh": "33c522fec542cef5",
   "scripts/restic-backup-fp-sample.sources": "4247c70bf2fb6796",
   "scripts/tar-backup-fp-sample-tar.sh": "66f281ddcd553118",
   "snapshot-btrfs": "b501be8e26310c00",

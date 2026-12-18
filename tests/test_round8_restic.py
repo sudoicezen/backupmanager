@@ -457,3 +457,28 @@ def test_the_alert_names_the_kept_backups_by_the_ids_they_have_now(box):
                                                        timeout=120).stdout)]
     for short in m.group(1).split():
         assert any(i.startswith(short) for i in ids), (short, ids)
+
+
+def test_a_backup_set_aside_by_an_older_version_is_offered_for_release(box):
+    """x-updating-5: an earlier version marked the backup from before (bm-held) but left no note — kept for ever, and no menu offered
+    its release. The first run after the update finds it once, and notes it like today's."""
+    tmp, src, pw = box
+    (src / "a.txt").write_text("x")
+    job, script = make("restic", "r8old", box)
+    run(script)
+    env = {**os.environ, "RESTIC_REPOSITORY": job["repo"], "RESTIC_PASSWORD_FILE": str(pw)}
+    sid = json.loads(subprocess.run(["restic", "snapshots", "--json"], env=env, capture_output=True, text=True, timeout=120).stdout)[0]["id"]
+    assert subprocess.run(["restic", "tag", "--add", "bm-held", sid], env=env, capture_output=True, timeout=120).returncode == 0
+    logs = BM.RESTIC_LOGS_DIR
+    for n in (".r8old.held", ".r8old.held-looked"):
+        (logs / n).unlink(missing_ok=True)
+    assert not BM.held_backups(job)
+    (src / "b.txt").write_text("y")
+    out = run(script)
+    assert "an earlier version set aside" in out and BM.held_backups(job), out[-2000:]
+    # released: gone from the menu, and not found again (looked for once only)
+    assert "--release-held" in out
+    subprocess.run(["bash", str(script), "--release-held"], check=True, capture_output=True, timeout=300)
+    assert not BM.held_backups(job)
+    (src / "c.txt").write_text("z")
+    assert "an earlier version set aside" not in run(script) and not BM.held_backups(job)

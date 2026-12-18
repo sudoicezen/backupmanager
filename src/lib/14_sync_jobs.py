@@ -808,6 +808,16 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
         log_msg "NOTE: $N link(s) were left out (rclone doesn't follow links): $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
         send_sync_warning "Sync $JOB_ID: $N link(s) left out" "rclone doesn't copy links (shortcuts) by default, so these aren't in $DEST. If they matter, copy what they point to instead. (Said once a week.)" "$(printf '%s' "$NAMES" | head -n 5)"
     fi
+    # ("copied" means arrived: a cloud mount was still uploading what this run wrote — said every run in the log, as an alert
+    # once a day; it goes on uploading while the mount runs, so it isn't an error)
+    if [[ -n "${BM_UPLOADING:-}" ]]; then
+        log_msg "WARNING: $BM_UPLOADING"
+        local USTAMP="${STATUS_FILE%.last}.${PAIR_HASH:0:12}.uploading"
+        if [ -z "$(find "$USTAMP" -mtime -1 2>/dev/null)" ]; then
+            touch "$USTAMP" 2>/dev/null; give_back "$USTAMP"
+            send_sync_warning "Sync $JOB_ID: not all uploaded yet" "$BM_UPLOADING. (Said once a day while it lasts.)"
+        fi
+    fi
     # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
     # a real file that happens to be called "report.part" is in this list too)
     local SIDE SIDES=("$SOURCE"); [[ "$SYNC_MODE" == bisync ]] && SIDES+=("$DEST")

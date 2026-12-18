@@ -1719,6 +1719,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    # ("backed up" means arrived: a repository in a folder that's a cloud mount uploads after restic said done)
+    if [[ "$RESTIC_REPOSITORY" == /* ]] && [[ "$(findmnt -n -o FSTYPE --target "$RESTIC_REPOSITORY" 2>/dev/null | tail -n 1)" == fuse.rclone ]]; then
+        BM_UPLOADING=""; bm_rclone_settle "$RESTIC_REPOSITORY"
+        [[ -n "$BM_UPLOADING" ]] && log_line "WARNING: $BM_UPLOADING" && WARN_NOTES+=$'\n'"⏳ ${{REPOS[$i]}}: $BM_UPLOADING"
+    fi
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY

@@ -10356,11 +10356,45 @@ bm_flush_one() {   # bm_flush_one PATH [file]: the filesystem it's on, or that o
     rm -f -- "$E"
     return $RC
 }
+bm_rclone_left() {   # bm_rclone_left PATH: how many files the rclone mount holding PATH still has to upload from its cache here
+    # ("Dirty" in its cache's notes, as rclone keeps them), or "?" when that can't be seen. Where this mount's own notes can't be told
+    # apart, every mount's are counted: it waits longer, never says "arrived" too early. (Clonezilla's upload wait counts the same marks)
+    local T SRC PID A A1 C="" NEXT="" D FOUND=""
+    # (-r: names with a space come escaped, \x20 — printf %b gives them back as they are)
+    T=$(printf '%b' "$(findmnt -rn -o TARGET --target "$1" 2>/dev/null | tail -n 1)"); SRC=$(printf '%b' "$(findmnt -rn -o SOURCE --target "$1" 2>/dev/null | tail -n 1)")
+    [[ -n "$T" ]] || { echo '?'; return; }
+    for PID in $(pgrep -u "$EUID" -x rclone 2>/dev/null); do      # (the rclone serving this mount: its own --cache-dir, if it has one)
+        mapfile -d '' -t A < "/proc/$PID/cmdline" 2>/dev/null || continue
+        D=""; for A1 in "${A[@]}"; do [[ "${A1%/}" == "${T%/}" ]] && D=1; done
+        [[ -n "$D" ]] || continue
+        FOUND=1
+        for D in "${A[@]}"; do
+            if [[ -n "$NEXT" ]]; then C="$D"; NEXT=""; elif [[ "$D" == --cache-dir ]]; then NEXT=1; elif [[ "$D" == --cache-dir=* ]]; then C="${D#--cache-dir=}"; fi
+        done
+        break
+    done
+    [[ -n "$FOUND" ]] || { echo '?'; return; }     # (not our rclone, or one we can't look into: not guessed)
+    C="${C:-${XDG_CACHE_HOME:-$HOME/.cache}/rclone}/vfsMeta"
+    [[ -d "$C" ]] || { echo 0; return; }       # (nothing ever waited in it)
+    [[ "$SRC" == ?*:* && -d "$C/${SRC%%:*}" ]] && C="$C/${SRC%%:*}"
+    LC_ALL=C grep -rlsE '"Dirty": *true' -- "$C" 2>/dev/null | wc -l
+}
+bm_rclone_settle() {   # bm_rclone_settle PATH: give an rclone mount's upload a little time (BM_UPLOAD_SECS, 2 minutes); what's still
+    # waiting then is said in BM_UPLOADING. Not a failure: it's safe in the cache here and goes on uploading while the mount runs
+    local N T0=$SECONDS MAX="${BM_UPLOAD_SECS:-120}"
+    N=$(bm_rclone_left "$1")
+    while [[ "$N" =~ ^[0-9]+$ ]] && (( N > 0 && SECONDS - T0 < MAX )); do sleep 3; N=$(bm_rclone_left "$1"); done
+    if [[ "$N" =~ ^[1-9][0-9]*$ ]]; then
+        BM_UPLOADING="$N file(s) written to $1 are still uploading to $(printf '%b' "$(findmnt -rn -o SOURCE --target "$1" 2>/dev/null | tail -n 1)"): they are safe in this computer's rclone cache, NOT on the other side yet. Keep the mount running until they're up"
+    fi
+    return 0
+}
 bm_flush() {   # bm_flush PATH: what was written there is on the disk (0), or BM_FLUSH_WHY says why not
     local T
     BM_FLUSH_WHY=""
     case "$(findmnt -n -o FSTYPE --target "$1" 2>/dev/null | tail -n 1)" in
-        fuse.sshfs|fuse.rclone|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.curlftpfs|fuse.davfs*|fuse.gvfsd-fuse|fuse.glusterfs|fuse.ceph*) return 0 ;;
+        fuse.rclone) bm_rclone_settle "$1" ;;      # ("copied" means arrived: a mount uploads after the copy said done)
+        fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.curlftpfs|fuse.davfs*|fuse.gvfsd-fuse|fuse.glusterfs|fuse.ceph*) return 0 ;;
         fuse|fuse.*)      # (which disks are under it isn't known: every one of this computer)
             while IFS= read -r T; do bm_flush_one "$(printf '%b' "$T")" || return; done < <(
                 findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs,bcachefs,jfs,vfat,exfat,ntfs,ntfs3,fuseblk 2>/dev/null) ;;
@@ -11832,6 +11866,16 @@ after_sync_notes() {   # RUN_LOG — what a run that worked left behind: files c
         touch "$STAMP" 2>/dev/null; give_back "$STAMP"
         log_msg "NOTE: $N link(s) were left out (rclone doesn't follow links): $(printf '%s' "$NAMES" | head -n 5 | paste -sd ',' | cut -c1-300)"
         send_sync_warning "Sync $JOB_ID: $N link(s) left out" "rclone doesn't copy links (shortcuts) by default, so these aren't in $DEST. If they matter, copy what they point to instead. (Said once a week.)" "$(printf '%s' "$NAMES" | head -n 5)"
+    fi
+    # ("copied" means arrived: a cloud mount was still uploading what this run wrote — said every run in the log, as an alert
+    # once a day; it goes on uploading while the mount runs, so it isn't an error)
+    if [[ -n "${BM_UPLOADING:-}" ]]; then
+        log_msg "WARNING: $BM_UPLOADING"
+        local USTAMP="${STATUS_FILE%.last}.${PAIR_HASH:0:12}.uploading"
+        if [ -z "$(find "$USTAMP" -mtime -1 2>/dev/null)" ]; then
+            touch "$USTAMP" 2>/dev/null; give_back "$USTAMP"
+            send_sync_warning "Sync $JOB_ID: not all uploaded yet" "$BM_UPLOADING. (Said once a day while it lasts.)"
+        fi
     fi
     # (files with a temporary-file name are never synced, by design — said in the log at every run, never silently:
     # a real file that happens to be called "report.part" is in this list too)
@@ -19637,6 +19681,11 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    # ("backed up" means arrived: a repository in a folder that's a cloud mount uploads after restic said done)
+    if [[ "$RESTIC_REPOSITORY" == /* ]] && [[ "$(findmnt -n -o FSTYPE --target "$RESTIC_REPOSITORY" 2>/dev/null | tail -n 1)" == fuse.rclone ]]; then
+        BM_UPLOADING=""; bm_rclone_settle "$RESTIC_REPOSITORY"
+        [[ -n "$BM_UPLOADING" ]] && log_line "WARNING: $BM_UPLOADING" && WARN_NOTES+=$'\n'"⏳ ${{REPOS[$i]}}: $BM_UPLOADING"
+    fi
     OK_REPOS+=("${{REPOS[$i]}}")   # as saved (a login file's address can hold a password)
 done
 unset RESTIC_REPOSITORY
@@ -20925,6 +20974,12 @@ for (( i = 0; i < N_REPOS; i++ )); do
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    # ("backed up" means arrived: a destination folder that's a cloud mount uploads after the backup said done)
+    UP_AT="${{CRUMB_DST_PATHS[$i]:-}}"; [[ -n "$UP_AT" ]] || UP_AT="${{REPOS[$i]:-}}"     # (Kopia keeps no breadcrumb: its address)
+    if [[ "$UP_AT" == /* ]] && [[ "$(findmnt -n -o FSTYPE --target "$UP_AT" 2>/dev/null | tail -n 1)" == fuse.rclone ]]; then
+        BM_UPLOADING=""; bm_rclone_settle "$UP_AT"
+        [[ -n "$BM_UPLOADING" ]] && log_line "WARNING: $BM_UPLOADING" && NOTES+=$'\n'"⚠️ ⏳ $TARGET_NAME: $BM_UPLOADING"
+    fi
     OK_REPOS+=("$TARGET_NAME")
 done
 # (a password changed on purpose: once every destination took it, the flag goes — a later change without it is

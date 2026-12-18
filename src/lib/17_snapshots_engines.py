@@ -683,6 +683,12 @@ for (( i = 0; i < N_REPOS; i++ )); do
     fi
     [[ -n "${{CRUMB_DST_IDS[$i]:-}}" && -d "${{CRUMB_DST_PATHS[$i]}}" && ! -s "${{CRUMB_DST_PATHS[$i]}}/$CRUMB_NAME" ]] \
         && bm_dest_there && crumb_write destination "${{CRUMB_DST_PATHS[$i]}}" "${{CRUMB_DST_IDS[$i]}}"
+    # ("backed up" means arrived: a destination folder that's a cloud mount uploads after the backup said done)
+    UP_AT="${{CRUMB_DST_PATHS[$i]:-}}"; [[ -n "$UP_AT" ]] || UP_AT="${{REPOS[$i]:-}}"     # (Kopia keeps no breadcrumb: its address)
+    if [[ "$UP_AT" == /* ]] && [[ "$(findmnt -n -o FSTYPE --target "$UP_AT" 2>/dev/null | tail -n 1)" == fuse.rclone ]]; then
+        BM_UPLOADING=""; bm_rclone_settle "$UP_AT"
+        [[ -n "$BM_UPLOADING" ]] && log_line "WARNING: $BM_UPLOADING" && NOTES+=$'\n'"⚠️ ⏳ $TARGET_NAME: $BM_UPLOADING"
+    fi
     OK_REPOS+=("$TARGET_NAME")
 done
 # (a password changed on purpose: once every destination took it, the flag goes — a later change without it is

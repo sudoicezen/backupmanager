@@ -309,12 +309,14 @@ def _fh_beside(path: str, root: bool) -> str:
     return dest if ok else ""
 
 
-def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
+def fh_keep(path, why: str = "", new: bytes | str | None = None, only_look: bool = False) -> str:
     """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
     new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
+    only_look: a copy you asked for, nothing is about to change — a file that isn't there is never noted as "made by
+    backupmanager" (putting that "original" back emptied a crontab you made later, your own lines too).
     Never raises: keeping a copy must not stop the change itself."""
     try:
-        return _fh_keep(str(path), why or "changed by backupmanager", new)
+        return _fh_keep(str(path), why or "changed by backupmanager", new, only_look)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -334,7 +336,7 @@ def _fh_unreadable(path: str) -> bool:
         return True
 
 
-def _fh_keep(path: str, why: str, new) -> str:
+def _fh_keep(path: str, why: str, new, only_look: bool = False) -> str:
     s = fh_settings()
     if s["orig"] == "none" and s["copies"] == "none":
         return ""
@@ -352,8 +354,8 @@ def _fh_keep(path: str, why: str, new) -> str:
         rec = idx["files"].get(path)
         root = _fh_is_root_path(path)
         if data is None:
-            if rec is None and _fh_unreadable(path):
-                return ""      # (there, but unreadable now: nothing recorded — never taken for a file it made)
+            if rec is None and (only_look or _fh_unreadable(path)):
+                return ""      # (there, but unreadable now, or nothing's about to make it: nothing recorded — never taken for a file it made)
             if rec is None:    # backupmanager is about to create it: putting the original back = removing it
                 idx["files"][path] = {"first": time.time(), "created": True, "root": root}
                 fh_save(idx)

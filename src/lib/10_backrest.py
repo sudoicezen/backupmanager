@@ -663,9 +663,13 @@ s = json.load(sys.stdin) or []
 s.sort(key=t)   # (by the moment itself: Backrest wrote UTC times, this computer its own offset)
 print(s[-1]["id"] if s else "")' 2>/dev/null
 }}
-repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
-    case "$RESTIC_REPOSITORY" in *://*@*) echo "${{RESTIC_REPOSITORY%%://*}}://${{RESTIC_REPOSITORY#*@}}" ;;
-                                 *) echo "$RESTIC_REPOSITORY" ;; esac
+repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x). Up to the LAST @
+    # before the host: a password may hold one (p@ss showed "ss@host")
+    local R="$RESTIC_REPOSITORY" A H
+    case "$R" in
+        *://*@*) A="${{R#*://}}"; H="${{A%%/*}}"; echo "${{R%%://*}}://${{H##*@}}${{A#"$H"}}" ;;
+        *) echo "$R" ;;
+    esac
 }}
 
 bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / temporary filesystems, automount points, and
@@ -1658,6 +1662,8 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
                  merge_secs: int = 0) -> None:
     """Add one line to the activity log. links: [{"type": "trash"|"fw"|"file"|"state", "path": ..., ...}].
     merge_secs: replace the newest line instead of adding one when it says the same thing and is that recent."""
+    if SELF_TEST:       # (nothing happened: the self-test only looks)
+        return
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         # (one writer at a time — the app and a timer (alerts, outbox) at once lost each other's lines)
@@ -1888,7 +1894,11 @@ def activity_undo_entry(state: dict, link: dict) -> tuple[bool, str]:
             return False, f"'{ident}' isn't there any more."
         lst.pop(idx)
         return True, f"'{ident}' removed again (it didn't exist before that change)."
-    if idx is None:
+    if idx is None:      # (a removed job: what Removed Jobs would refuse, Undo refuses too)
+        kind = {"backrest_jobs": "br", "restic_jobs": "restic"}.get(key) or (before.get("engine") if key == "backup_jobs" else "")
+        why = job_back_blocked(kind, before, state) if kind else ""
+        if why:
+            return False, why
         lst.append(before)
     else:
         lst[idx] = before
@@ -2322,6 +2332,23 @@ def job_histories(kind: str, job: dict) -> list[dict]:
              "names": {r.get("merged_from") if i else job["name"]} - {None, ""}, "extra": i > 0} for i, r in enumerate(restic_repos(job))]
 
 
+def job_back_blocked(kind: str, entry: dict, state: dict) -> str:
+    """Why a removed job can't simply be added again ("" = it can) — from Removed Jobs and from the activity log's Undo alike.
+    Its repository now belongs to another job (it was merged into it): bringing it back would back up and prune the same
+    repository twice. A plan's root files go by name, also those of a plan merged into another one."""
+    if kind in ("restic", "borg", "kopia", "tar", "br"):
+        why = history_taken("backrest" if kind == "br" else kind, entry, state)
+        if why:
+            return why
+    if kind == "br":
+        both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get("backrest_jobs", []) for d in br_dests(j)}
+        if both:
+            return (f"The name '{sorted(map(str, both))[0]}' is used by a plan that's merged into another one now, and "
+                    "both would use the same password file. ✂️ Split that one off and remove it first, or "
+                    "import this plan again (🔁 Migrate from Backrest).")
+    return ""
+
+
 def history_taken(kind: str, entry: dict, state: dict) -> str:
     """Why a deleted job can't come back as it was ("" = it can): another job goes on with its backups, and both would add to them and
     thin them. Several restic jobs and plans in one repository are normal, each with its own tag; a Borg, Kopia or tar job has it alone."""
@@ -2369,18 +2396,9 @@ def trash_restore(m: dict, state: dict, places_ok: bool = False) -> tuple[bool, 
     for j in state.get(lst_key, []):
         if _trash_key(kind, j) == key and (kind not in ("borg", "kopia", "tar") or j.get("engine") == kind):
             return False, [f"There's already a {TRASH_KINDS[kind][1]} called '{key}' — remove or rename it first."]
-    # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
-    # the same repository twice
-    if kind in ("restic", "borg", "kopia", "tar", "br"):
-        why = history_taken("backrest" if kind == "br" else kind, entry, state)
-        if why:
-            return False, [why]
-    if kind == "br":   # (root's files go by name, also those of a plan merged into another one)
-        both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get(lst_key, []) for d in br_dests(j)}
-        if both:
-            return False, [f"The name '{sorted(map(str, both))[0]}' is used by a plan that's merged into another one now, and "
-                           "both would use the same password file. ✂️ Split that one off and remove it first, or "
-                           "import this plan again (🔁 Migrate from Backrest)."]
+    why = job_back_blocked(kind, entry, state)
+    if why:
+        return False, [why]
     notes = []
     # root's files are never copied back: the deleted job's folder is yours (anything running as you could change a
     # stored script, its mode or where it goes — a Backrest plan's .env is even read by root's script), so they're
@@ -2481,12 +2499,17 @@ def _trash_rebuild_root(kind: str, entry: dict, state: dict, m: dict) -> tuple[b
     return True, []   # (sync jobs: written again from their settings above; nothing of root's comes from the copy)
 
 
+def br_secret_files(job: dict) -> list[str]:
+    """Root's password and cloud-key files of a plan: every destination's (a merged plan has one pair per destination)."""
+    names = dict.fromkeys([str(job["name"]), *(str(d.get("name")) for d in br_dests(job) if d.get("name"))])
+    return [f"{BR_SECRET_DIR / n}{x}" for n in names for x in (".pass", ".env")]
+
+
 def remove_br_job(job: dict) -> None:
     base = br_unit_base(job)
-    secret = BR_SECRET_DIR / job["name"]
     side, side_units = job_side_paths("backrest", job)
     trash_save("br", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                           ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env", *side],
+                           ROOT_LIB_DIR / f"{base}.sh", *br_secret_files(job), *side],
                [(f"{base}.timer", "system"), *side_units])
     _br_remove_root_files(job, side)
 
@@ -2500,9 +2523,8 @@ def _br_remove_root_files(job: dict, side: list | None = None) -> None:
         side, _u = job_side_paths("backrest", job)
     remove_job_side_files("backrest", job, side)
     root_systemctl("disable", "--now", f"{base}.timer")
-    secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env",
+                    str(ROOT_LIB_DIR / f"{base}.sh"), *br_secret_files(job),
                     # root's copies (rclone configs, login addresses): made again whenever the plan is installed
                     *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
                    capture_output=True)

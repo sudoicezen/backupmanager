@@ -1,6 +1,6 @@
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
-    Changes nothing: no job is run and nothing is saved."""
+    Changes nothing: no job is run and nothing is saved, and start-up's own installs are left out (SELF_TEST)."""
     import asyncio as _aio
     problems: list[str] = []
     visited = 0

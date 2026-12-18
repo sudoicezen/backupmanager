@@ -5,6 +5,8 @@
 
     def _fh_startup(self) -> None:
         self._fh_settings_sync()
+        if SELF_TEST:      # (clearing old copies and its daily timer: it only looks)
+            return
 
         def work() -> None:
             fh_purge(self.state)
@@ -291,7 +293,7 @@
             n = 0
             for r in rows:
                 before = len(fh_load()["versions"])
-                fh_keep(r["path"], "saved by you")
+                fh_keep(r["path"], "saved by you", only_look=True)
                 n += len(fh_load()["versions"]) > before
             self.call_from_thread(self._fh_refresh)
             self.call_from_thread(self.set_status, f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}"

@@ -889,7 +889,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     """A script that verifies a job's repositories and reports problems to Discord."""
     q = shlex.quote
     c = job.get("check") or {}
-    pct = max(0, min(100, int(c.get("percent", 5) or 0)))
+    pct = max(0, min(100, _int_or(c.get("percent"), 5)))      # (empty: the usual 5%, not none at all; text: never a crash)
     base = check_unit_base(kind, job)
     log_dir = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
     root = kind == "backrest"   # Backrest checks run as root: alerts go through the 📮 outbox, sent on as you

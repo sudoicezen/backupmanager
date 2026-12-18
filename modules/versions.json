@@ -22,9 +22,9 @@
       "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
     },
     "wireguard": {
-      "version": 11,
+      "version": 12,
       "core_min": "2026.12.10.254",
-      "notes": "a config is on the disk before it takes the old one's place, here and on the other computer"
+      "notes": "re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key"
     },
     "firewall": {
       "version": 5,
@@ -32,9 +32,9 @@
       "notes": "the automatic undo's files are whole and on the disk before they count"
     },
     "sharing": {
-      "version": 6,
+      "version": 7,
       "core_min": "2026.12.10.254",
-      "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
+      "notes": "Samba's settings are copied for root to install in a file only you can read (it was readable by everyone, and smb.conf left readable by everyone too); a cancelled Stop sharing leaves no copy behind."
     },
     "backrestimport": {
       "version": 13,

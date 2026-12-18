@@ -201,7 +201,7 @@ bm_since_refused() {   # DESTINATION → true (and said): a folder is still away
     log_line "NOT thinned: a folder of this job was away or empty, and no backup to $(bm_hide_login "$1") has compared it with the one from before yet. Run a backup first."
     return 0
 }
-bm_hide_login() { sed -E 's#(://)[^/@ ]*@#\1***@#' <<<"$1"; }
+bm_hide_login() { sed -E 's#(://)([^/[:space:]]*|[^/@[:space:]:]*:[^/@"]+)@#\1***@#' <<<"$1"; }   # (as _strip_logins: up to the LAST @ before the host - a password may hold one - or user:password with spaces)
 # Borg, Kopia and tar (they have no "keep this one" mark): the backup from before is kept by a note here — for 30 days
 # Borg and Kopia thin nothing, tar leaves that one archive out of its count.
 bm_kept_file() { echo "$LOG_DIR/.$SRC_JOB.back-held.$(bm_src_hash "$1")"; }

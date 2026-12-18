@@ -57,6 +57,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
+- **7** (not released yet) — Samba's settings are copied for root to install in a file only you can read (it was readable by everyone); smb.conf keeps its own permissions (it was put back readable by everyone); a cancelled "Stop sharing?" leaves no copy behind (Samba and NFS).
 - **6** (not released yet) — a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner.
 - **5** (not released yet) — share and export files that are not plain text are read and kept as they are.
 - **3** (2026-12-15) — anonymous access never acts as root: a root-owned folder's guests (Samba)
@@ -108,6 +109,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **12** (not released yet) — re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key.
 - **11** (not released yet) — a config is on the disk before it takes the old one's place, here and on the other computer.
 - **10** (not released yet) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
 - **9** (not released yet) — a tunnel of any name is told from your local network.

@@ -551,7 +551,7 @@ def test_the_apps_restores_leave_the_folders_above_alone(tmp_path):
     cmd = BM.restore_on_disk(["bash", "-c", f'chmod 775 "{up.parent}" "{up}" "{place}"; cat > "{place}/x"; exit 3'], [str(place), str(place / "in/side")])
     r = subprocess.run(cmd, input="text", text=True, capture_output=True, timeout=60)
     assert r.returncode == 3 and (place / "x").read_text() == "text", r
-    assert [oct(d.stat().st_mode & 0o777) for d in (up.parent, up, place)] == ["0o700", "0o700", "0o775"]
+    assert [oct(d.stat().st_mode & 0o777) for d in (up.parent, up, place)] == ["0o700", "0o700", "0o700"]      # (r2-kit-6: the place too)
     # stopped in the middle
     cmd = BM.restore_on_disk(["bash", "-c", f'chmod 775 "{up}"; touch "{tmp_path}/go"; exec sleep 60'], [str(place)])
     p = subprocess.Popen(cmd)

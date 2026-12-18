@@ -207,6 +207,15 @@ show_effective() {
     "$SSHD" -T 2>/dev/null | grep -Ei '^(port|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|allowusers|denyusers|allowgroups|denygroups|maxauthtries|logingracetime|x11forwarding) ' | sed 's/^/EFFECTIVE /'
 }
 
+settle_tries() {   # an earlier try still waiting to be undone: undone now - its wait went on, and took the settings made after it away
+    # again later (or, after "remove", put an earlier hardening back) while the app said otherwise. One that was confirmed stays
+    for R in "$STATE_DIR"/restore-*.sh; do
+        [ -f "$R" ] || continue
+        T=${R##*/restore-}; T=${T%.sh}
+        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
+        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
+    done
+}
 case "${1:-}" in
 status)
     echo "OPENSSH=$VER"
@@ -225,14 +234,7 @@ apply)
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
     [ -L "$MAIN" ] && MAIN=$(readlink -f "$MAIN")      # (a link into a dotfiles folder stays one)
     [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
-    # (an earlier try still waiting to be undone: undone now - its wait went on, and took these settings away again later, while the app
-    # said "hardened". One that was confirmed stays)
-    for R in "$STATE_DIR"/restore-*.sh; do
-        [ -f "$R" ] || continue
-        T=${R##*/restore-}; T=${T%.sh}
-        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
-        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
-    done
+    settle_tries
     # (every copy is checked before anything is touched: on a full disk they were empty, and sshd_config was emptied with them)
     ADDED=0
     if [ -f "$DROPIN" ]; then
@@ -301,6 +303,7 @@ apply)
     done
     ;;
 remove)
+    settle_tries
     if [ -f "$DROPIN" ]; then
         mv -f "$DROPIN" "$DROPIN.removed-$STAMP"
         if ! ERR=$("$SSHD" -t 2>&1); then

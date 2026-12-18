@@ -645,46 +645,49 @@
           nothing there           -> save as new (or ask, if "import" was ticked)
           couldn't check          -> ask whether to save anyway
         """
-        self.set_status(f"🔍 Checking for an existing {label} repository at {repo}…")
+        # (as shown on the screen: never with a login in it - rest:https://user:pw@host/x is checked as it is, shown as rest:https://host/x)
+        shown = _strip_logins(repo)
+        self.set_status(f"🔍 Checking for an existing {label} repository at {shown}…")
 
         def done(state: str, detail: str) -> None:
+            detail = _strip_logins(detail)      # (restic's own words can name the address, login and all)
             if state == "ok":
                 save(True, False)
             elif state == "exists":
                 what = f" ({detail})" if detail else ""
-                reopen(f"A {label} repository already exists at {repo}{what}. Enter its password — it will be "
+                reopen(f"A {label} repository already exists at {shown}{what}. Enter its password — it will be "
                        "imported and used as-is, never re-created.")
             elif state == "badpass":
-                reopen(f"That password doesn't unlock the {label} repository at {repo}. Check it and try again.")
+                reopen(f"That password doesn't unlock the {label} repository at {shown}. Check it and try again.")
             elif state == "missing":
                 if not import_ticked:
                     if detail:
-                        self.notify(f"{repo}: {detail} — this job's own will be added next to them.", timeout=10)
+                        self.notify(f"{shown}: {detail} — this job's own will be added next to them.", timeout=10)
                     save(False, False)
                     return
 
                 def answer(v: dict | None) -> None:
                     if v is None:
-                        reopen(f"No {label} repository was found at {repo}. Check the location.")
+                        reopen(f"No {label} repository was found at {shown}. Check the location.")
                     else:
                         save(False, True)
 
                 self.push_screen(FormModal(
                     "No repository found",
                     [{"kind": "note", "value": f"You marked this as an existing repository, but nothing was found at "
-                                               f"[bold]{repo}[/bold]{' for this job: ' + detail if detail else ''}.\n\nCreate a new {label} repository there instead?"}],
+                                               f"[bold]{shown}[/bold]{' for this job: ' + detail if detail else ''}.\n\nCreate a new {label} repository there instead?"}],
                     "Create New Repository", "warning",
                 ), answer)
             elif state == "error":
                 def answer_err(v: dict | None) -> None:
                     if v is None:
-                        reopen(f"Couldn't check {repo}: {detail}")
+                        reopen(f"Couldn't check {shown}: {detail}")
                     else:
                         save(import_ticked, False)
 
                 self.push_screen(FormModal(
                     "Couldn't check the repository",
-                    [{"kind": "note", "value": f"Checking [bold]{repo}[/bold] failed:\n{detail}\n\n"
+                    [{"kind": "note", "value": f"Checking [bold]{shown}[/bold] failed:\n{detail}\n\n"
                                                "Save the job anyway? (Backups will fail until the location and "
                                                "password are right.)"}],
                     "Save Anyway", "warning",

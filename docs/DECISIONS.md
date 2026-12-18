@@ -8,6 +8,9 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Folders that are there keep their permissions after a restore (decided 2026-12-18)](#folders-that-are-there-keep-their-permissions-after-a-restore-decided-2026-12-18)
+- [--self-test only looks (decided 2026-12-18)](#--self-test-only-looks-decided-2026-12-18)
+- [Undo refuses what Removed Jobs refuses (decided 2026-12-18)](#undo-refuses-what-removed-jobs-refuses-decided-2026-12-18)
 - [The app's own restore isn't taken for an older drive (decided 2026-12-17)](#the-apps-own-restore-isnt-taken-for-an-older-drive-decided-2026-12-17)
 - [A login that can't be kept private stops the command (decided 2026-12-17)](#a-login-that-cant-be-kept-private-stops-the-command-decided-2026-12-17)
 - [A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)](#a-backups-folders-are-looked-at-again-after-it-and-a-mirrors-count-must-be-whole-decided-2026-12-17)
@@ -112,6 +115,33 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Folders that are there keep their permissions after a restore (decided 2026-12-18)
+
+restic gives every folder it restores into the owner and permissions in the backup. A folder you made private (700)
+after the backup was open to others (775) again after the app's own restore to the original place. The restore kit
+already kept them; the app kept only the folders *above* what it restored. Now the app's restores (Get a File Back, the
+snapshot browser, a plan's whole restore) note the owner and permissions of every folder that's there at and inside
+what's restored, and put them back afterwards, also when the restore is stopped. Folders the restore makes new get the
+backup's. Given up: restoring a folder's old permissions on purpose; chmod it by hand afterwards.
+
+## --self-test only looks (decided 2026-12-18)
+
+`--self-test` is how someone checks a newer download before installing it. It replaced the installed copy and the copy
+the timers run, wrote the launcher and the alert helper and changed ~/.bashrc, so the version being tried became the
+one the jobs use. Now start-up's own installs and fix-ups (those, moving old settings on, the file-history clean-up and
+its timer, your own plugins) are left out with it. Its pages are opened with the settings as they are.
+Saving the settings and the activity log do nothing during it either (a page or a timer would otherwise still save:
+the tool update check did on a computer without network), and the checks that run commands or delete are skipped: the
+update checks, the stale-mount fix, emptying the bin, tidying leftovers, the freeze report. Kept at the shared place, not
+in each caller, so a new start-up step can't bring the writing back.
+
+## Undo refuses what Removed Jobs refuses (decided 2026-12-18)
+
+A plan merged into another leaves no copy in Removed Jobs, but the activity log's ↩ Undo brought it back as a plan of
+its own: two timers backing up and thinning one history, and removing it again deleted the password file the merged
+plan's destination uses. Undo now asks the same question Removed Jobs asks (`job_back_blocked`) and says why it can't.
+Removing a merged plan removes every destination's password and cloud-key files (it said it did; only the first went).
 
 ## The app's own restore isn't taken for an older drive (decided 2026-12-17)
 

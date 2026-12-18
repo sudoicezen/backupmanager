@@ -3739,8 +3739,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "SLOW": str(adv_value(job, "slow_minutes", state)),
         "RSYNC_EXTRA": " -H -A -X" if job.get("keep_extra") and job.get("tool") == "rsync" else "",
         "WRITE_WAIT": str(max(1, _int_or(state.get("sync_write_wait_min"), 60))),
-        "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0,
-                                              _int_or(state.get("sync_change_hold_pct"), 30))))),
+        # (empty or null, edited by hand or imported: the usual hold — never 0, which turns the ransomware stop off without a word)
+        "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct"), _int_or(state.get("sync_change_hold_pct"), 30))))),
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'

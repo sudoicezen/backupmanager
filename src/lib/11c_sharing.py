@@ -175,8 +175,7 @@ def nfs_exports_text(exports: list[dict]) -> str:
 def write_temp(text: str, suffix: str = "") -> str:
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, prefix="backupmanager-",
                                      errors="surrogateescape") as tmp:      # (smb.conf's own bytes go back as they were)
-        tmp.write(text)
-        os.chmod(tmp.name, 0o644)
+        tmp.write(text)      # (yours alone, as made: smb.conf may be readable by root only, and root installs the copy)
         return tmp.name
 
 

@@ -1489,6 +1489,17 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "input", "id": "dns", "label": "DNS for the device (optional):", "value": dns},
         ]
 
+    def _wg_free_conf(self, t: dict, name: str, n: int = 1) -> Path:
+        """A device's config file name that no other device uses and isn't there yet (two devices whose names are written the
+        same way - alice@nas and root@nas, or two comments without Latin letters - never share one: it holds a private key)."""
+        taken = {str(p.get("conf_file", "")) for tt in self.state.get("wg_tunnels", []) for p in tt.get("peers", [])}
+        base = f"{t['name']}-{sanitize_slug(name) or 'device'}"
+        while True:
+            f = WG_CLIENT_DIR / (f"{base}.conf" if n == 1 else f"{base}-{n}.conf")
+            if str(f) not in taken and not f.exists():
+                return f
+            n += 1
+
     def _wg_make_peer(self, t: dict, name: str, v: dict, behind: str = "", host_key: str = "",
                       addr: str = "", before: dict | None = None) -> tuple[dict, str]:
         """Create a peer on server tunnel t; returns (peer, client config text). addr: keep this tunnel address (a
@@ -1512,17 +1523,14 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         # (every device its own file — the one place all callers pass through (V17 came back through "deploy to
         # hosts"): two devices whose names are written the same way (alice@nas and root@nas → "nas") never share one,
         # and an existing file is never overwritten: it holds another device's private key)
-        taken = {str(p.get("conf_file", "")) for tt in self.state.get("wg_tunnels", []) for p in tt.get("peers", [])}
-        base, n = f"{t['name']}-{sanitize_slug(name) or 'device'}", 1
+        n = 1
         while True:
-            f = WG_CLIENT_DIR / (f"{base}.conf" if n == 1 else f"{base}-{n}.conf")
-            if str(f) not in taken:
-                try:
-                    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    break
-                except FileExistsError:
-                    pass
-            n += 1
+            f = self._wg_free_conf(t, name, n)
+            try:
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                break
+            except FileExistsError:
+                n += 1
         with os.fdopen(fd, "w") as fh:
             fh.write(conf)
         fsync_folder(f, f.parent)      # (its private key is nowhere else)
@@ -1676,7 +1684,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             conf = wg_client_conf(t, p, priv, v["endpoint"].strip(), routing)
             WG_CLIENT_DIR.mkdir(parents=True, exist_ok=True)
             os.chmod(WG_CLIENT_DIR, 0o700)
-            f = WG_CLIENT_DIR / f"{t['name']}-{sanitize_slug(p['name'])}.conf"
+            # (its own file when it has one in our folder; else a name no other device uses - two re-issued devices named the
+            # same way overwrote each other's config and private key)
+            own = Path(p.get("conf_file") or "")
+            f = own if own.parent == WG_CLIENT_DIR and own.name.endswith(".conf") else self._wg_free_conf(t, p.get("name", ""))
             tmp = f.with_name(f.name + ".new")    # (swapped in only when the tunnel took the new key)
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
             os.fchmod(fd, 0o600)

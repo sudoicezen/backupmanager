@@ -419,4 +419,7 @@ def test_script_is_written_whatever_the_numbers_say(bad):
     if bad:
         assert BM.render_sync_script(_state(job), {**job, "change_hold_pct": bad, "bwlimit": float("nan")}) == good
     off = BM.render_sync_script({**_state(job), "sync_change_hold_pct": 0}, job)
-    assert off != good and BM.render_sync_script(_state(job), {**job, "change_hold_pct": None}) == off     # (none: off, as before)
+    assert off != good
+    # (r2-sync-3-11: empty or null is the usual hold, never off — 0 turned the ransomware stop off without a word; a real 0 is off)
+    assert BM.render_sync_script(_state(job), {**job, "change_hold_pct": None}) == good
+    assert BM.render_sync_script(_state(job), {**job, "change_hold_pct": 0}) != good

@@ -234,7 +234,7 @@ def load_state() -> dict:
                     save_state(data)
             merge_measured(data)
             try:
-                if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
+                if not SELF_TEST and migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                     with contextlib.suppress(OSError):
                         save_state(data)
             except OSError:
@@ -440,6 +440,8 @@ def flush_units(folder) -> None:
 def save_state(state: dict) -> None:
     """Save the settings. If the file changed since this program last read it (another window is open, a timer saved),
     both sides' changes are kept — the last save used to win, and a job added in the other window was gone."""
+    if SELF_TEST:       # (r2-state-updates-2: "see whether it works here" only looks — whatever a page or a timer would save)
+        return
     private_config_dir()
     with _STATE_LOCK:
         lk = None

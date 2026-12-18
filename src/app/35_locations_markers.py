@@ -24,7 +24,8 @@
         for r in self._known_repos(kind):
             if r["repo"] in (exclude or set()):
                 continue
-            items.append((f"📋 {r['repo']}   (already used by {r['used_by']})", lambda r=r: done(r["repo"], r)))
+            # (shown without a login in the address: rest:https://user:pw@host/x is chosen as it is, but never shown)
+            items.append((f"📋 {_strip_logins(r['repo'])}   (already used by {r['used_by']})", lambda r=r: done(r["repo"], r)))
 
         def local() -> None:
             start = next((d for d in (f"/media/{getpass_user()}", "/mnt", "/media") if os.path.isdir(d)), str(HOME))

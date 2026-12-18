@@ -163,15 +163,16 @@
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
         os.environ["BACKUPMANAGER_RUNNING"] = "1"   # (the SSH-login block checks this one)
-        self.set_timer(6, self._autostart_offer)
-        self.set_timer(2, self._central_startup)
-        self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
-        self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
-        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists() or timers_need_job_copy():
-            install_job_script_copy()   # the timers run this copy; keep it current with the running version
-        if not DEMO:
-            self.set_timer(4, self._after_restore_script)
-        install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
+        if not SELF_TEST:      # (it only looks)
+            self.set_timer(6, self._autostart_offer)
+            self.set_timer(2, self._central_startup)
+            self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
+            self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
+            if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists() or timers_need_job_copy():
+                install_job_script_copy()   # the timers run this copy; keep it current with the running version
+            if not DEMO:
+                self.set_timer(4, self._after_restore_script)
+            install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
         self._disc_cancel: threading.Event | None = None

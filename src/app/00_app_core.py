@@ -934,6 +934,8 @@ class BackupManagerApp(App):
                 if self._in_suspend or lag < self.FREEZE_THRESHOLD_SECONDS or self._freeze_started is not None:
                     continue
                 self._freeze_started = self._heartbeat
+                if SELF_TEST:       # (a slow computer, said on screen; no report written)
+                    continue
                 try:
                     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
                     with open(self.FREEZE_LOG, "a") as fh:
@@ -1644,7 +1646,7 @@ class BackupManagerApp(App):
     def on_mount(self) -> None:
         # your own plugins: only for this screen app (never the background services — the uptime monitor, the 📮
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
-        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+        if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:
             if CENTRAL_CMD.is_symlink() or CENTRAL_CMD.exists():
                 write_central_launcher()     # (an older install's link to the script: the quicker launcher now)
             probs = load_local_plugins(self.state)
@@ -1744,9 +1746,10 @@ class BackupManagerApp(App):
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
-        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
+        if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
             self.run_worker(tidy_leftovers, thread=True, group="tidy", exclusive=True)
-        self.call_after_refresh(self._trash_startup)
+        if not SELF_TEST:   # (empties what's past its keeping time)
+            self.call_after_refresh(self._trash_startup)
         self.call_after_refresh(self._fh_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
@@ -1756,7 +1759,7 @@ class BackupManagerApp(App):
         sys_units = stale_report["conflicting_system_units"]
         issues = stale_report["issues"]
 
-        if self.state.get("auto_fix_stale_mounts", True) and issues and not sys_units:
+        if self.state.get("auto_fix_stale_mounts", True) and issues and not sys_units and not SELF_TEST:   # (it unmounts and restarts units)
             auto = [i for i in issues if i.get("auto", True)]
             self._execute_stale_mount_fix({**stale_report, "issues": auto}, quiet_startup=True, left=len(issues) - len(auto))
         else:
@@ -1786,11 +1789,12 @@ class BackupManagerApp(App):
         self.set_interval(0.6, self._flash_dependency_indicator)
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
-        self._startup_sync_and_mount_fixes()
+        if not SELF_TEST:
+            self._startup_sync_and_mount_fixes()
         if not all_jobs(self.state):
             # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
             self.set_timer(0.5, self._focus_firstrun)
-        if not DEMO:   # (the retired AI assistant: its key and settings removed once, said once)
+        if not DEMO and not SELF_TEST:   # (the retired AI assistant: its key and settings removed once, said once)
             with contextlib.suppress(Exception):
                 _chg, _note = retire_ai_assistant(self.state)
                 if _chg:
@@ -1808,10 +1812,12 @@ class BackupManagerApp(App):
                 self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
                                                          timeout=25))
         self._setup_themes()
-        self._maybe_auto_check_updates()
+        if not SELF_TEST:   # (package managers, GitHub, and the time of the check saved)
+            self._maybe_auto_check_updates()
         self._watch_script_file()
         self.set_interval(30, self._watch_script_file)
-        self._maybe_auto_check_tools()
+        if not SELF_TEST:
+            self._maybe_auto_check_tools()
 
     def _say_damaged_settings(self) -> None:
         """A settings file that couldn't be read and was put aside: said once, and never over a window you're using. (It was only said on
@@ -1825,7 +1831,8 @@ class BackupManagerApp(App):
             if len(self.screen_stack) > 1:
                 self.set_timer(5, self._say_damaged_settings)
                 return
-            mark.write_text("\n".join((said + bad)[-50:]))
+            if not SELF_TEST:   # (said again by the real app)
+                mark.write_text("\n".join((said + bad)[-50:]))
             self._result("⚠️ Your settings file was damaged", False, f"It couldn't be read and was put aside as {bad[-1]}, so jobs may be missing "
                          "here. They still run from their own scripts, but alerts may be off.\n\nRestore your newest config backup: 🛟 Backups › "
                          "Config Backup › ♻️ Restore. Don't make the jobs again by hand before that.")

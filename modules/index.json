@@ -53,10 +53,10 @@
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 6,
-   "sha256": "b35a7c132a5ebe523e7b9a234c5ec4ce3f3daf3399a4c1ec3d56360d0ec039ee",
+   "version": 7,
+   "sha256": "6856622b5853451bdfd272c8487d1134823f6dc40bcba44ecee1dc63aebd9844",
    "core_min": "2026.12.16.1",
-   "notes": "a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner"
+   "notes": "Samba's settings are copied for root to install in a file only you can read (it was readable by everyone, and smb.conf left readable by everyone too); a cancelled Stop sharing leaves no copy behind."
   },
   "uptime.py": {
    "id": "uptime",
@@ -74,10 +74,10 @@
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 11,
-   "sha256": "412562a5cbb17e3e61fff6b00c0d5c0212cca92feb7e0671ca4a7a453114c68c",
+   "version": 12,
+   "sha256": "f9453ce64d2d1574c9cb0c69daf2877d658e3157322f5cd71466839fb7bfe9d0",
    "core_min": "2026.12.16.1",
-   "notes": "a config is on the disk before it takes the old one's place, here and on the other computer"
+   "notes": "re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key"
   }
  }
 }

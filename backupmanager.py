@@ -351,6 +351,9 @@ sys.argv = [arg for arg in sys.argv if arg != "--bootstrapped"]
 # 🎬 Demo mode: made-up data in a throw-away home folder; every outside command is answered with canned text, so
 # nothing on this computer is read or changed. (--screenshots also saves a picture of the main pages.)
 DEMO = "--demo" in sys.argv[1:] or "--screenshots" in sys.argv[1:] or os.environ.get("BM_DEMO") == "1"
+# --self-test only looks: start-up's own installs and fix-ups (the copy the timers run, the `backupmanager` command, ~/.bashrc,
+# the alert helper, moving old settings on) are left out — the version being tried out never becomes the one your jobs use
+SELF_TEST = "--self-test" in sys.argv[1:]
 if DEMO:
     import tempfile as _tf
     _demo_home = os.environ.get("BM_DEMO_HOME") or _tf.mkdtemp(prefix="backupmanager-demo-")
@@ -4645,9 +4648,13 @@ s = json.load(sys.stdin) or []
 s.sort(key=t)   # (by the moment itself: Backrest wrote UTC times, this computer its own offset)
 print(s[-1]["id"] if s else "")' 2>/dev/null
 }}
-repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x)
-    case "$RESTIC_REPOSITORY" in *://*@*) echo "${{RESTIC_REPOSITORY%%://*}}://${{RESTIC_REPOSITORY#*@}}" ;;
-                                 *) echo "$RESTIC_REPOSITORY" ;; esac
+repo_show() {{   # the repository without a password in it (rest:https://user:pw@host/x → rest:https://host/x). Up to the LAST @
+    # before the host: a password may hold one (p@ss showed "ss@host")
+    local R="$RESTIC_REPOSITORY" A H
+    case "$R" in
+        *://*@*) A="${{R#*://}}"; H="${{A%%/*}}"; echo "${{R%%://*}}://${{H##*@}}${{A#"$H"}}" ;;
+        *) echo "$R" ;;
+    esac
 }}
 
 bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / temporary filesystems, automount points, and
@@ -5640,6 +5647,8 @@ def log_activity(area: str, what: str, detail: str = "", links: list[dict] | Non
                  merge_secs: int = 0) -> None:
     """Add one line to the activity log. links: [{"type": "trash"|"fw"|"file"|"state", "path": ..., ...}].
     merge_secs: replace the newest line instead of adding one when it says the same thing and is that recent."""
+    if SELF_TEST:       # (nothing happened: the self-test only looks)
+        return
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         # (one writer at a time — the app and a timer (alerts, outbox) at once lost each other's lines)
@@ -5870,7 +5879,11 @@ def activity_undo_entry(state: dict, link: dict) -> tuple[bool, str]:
             return False, f"'{ident}' isn't there any more."
         lst.pop(idx)
         return True, f"'{ident}' removed again (it didn't exist before that change)."
-    if idx is None:
+    if idx is None:      # (a removed job: what Removed Jobs would refuse, Undo refuses too)
+        kind = {"backrest_jobs": "br", "restic_jobs": "restic"}.get(key) or (before.get("engine") if key == "backup_jobs" else "")
+        why = job_back_blocked(kind, before, state) if kind else ""
+        if why:
+            return False, why
         lst.append(before)
     else:
         lst[idx] = before
@@ -6304,6 +6317,23 @@ def job_histories(kind: str, job: dict) -> list[dict]:
              "names": {r.get("merged_from") if i else job["name"]} - {None, ""}, "extra": i > 0} for i, r in enumerate(restic_repos(job))]
 
 
+def job_back_blocked(kind: str, entry: dict, state: dict) -> str:
+    """Why a removed job can't simply be added again ("" = it can) — from Removed Jobs and from the activity log's Undo alike.
+    Its repository now belongs to another job (it was merged into it): bringing it back would back up and prune the same
+    repository twice. A plan's root files go by name, also those of a plan merged into another one."""
+    if kind in ("restic", "borg", "kopia", "tar", "br"):
+        why = history_taken("backrest" if kind == "br" else kind, entry, state)
+        if why:
+            return why
+    if kind == "br":
+        both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get("backrest_jobs", []) for d in br_dests(j)}
+        if both:
+            return (f"The name '{sorted(map(str, both))[0]}' is used by a plan that's merged into another one now, and "
+                    "both would use the same password file. ✂️ Split that one off and remove it first, or "
+                    "import this plan again (🔁 Migrate from Backrest).")
+    return ""
+
+
 def history_taken(kind: str, entry: dict, state: dict) -> str:
     """Why a deleted job can't come back as it was ("" = it can): another job goes on with its backups, and both would add to them and
     thin them. Several restic jobs and plans in one repository are normal, each with its own tag; a Borg, Kopia or tar job has it alone."""
@@ -6351,18 +6381,9 @@ def trash_restore(m: dict, state: dict, places_ok: bool = False) -> tuple[bool, 
     for j in state.get(lst_key, []):
         if _trash_key(kind, j) == key and (kind not in ("borg", "kopia", "tar") or j.get("engine") == kind):
             return False, [f"There's already a {TRASH_KINDS[kind][1]} called '{key}' — remove or rename it first."]
-    # its repository now belongs to another job (it was merged into it): bringing it back would back up and prune
-    # the same repository twice
-    if kind in ("restic", "borg", "kopia", "tar", "br"):
-        why = history_taken("backrest" if kind == "br" else kind, entry, state)
-        if why:
-            return False, [why]
-    if kind == "br":   # (root's files go by name, also those of a plan merged into another one)
-        both = {d.get("name") for d in br_dests(entry)} & {d.get("name") for j in state.get(lst_key, []) for d in br_dests(j)}
-        if both:
-            return False, [f"The name '{sorted(map(str, both))[0]}' is used by a plan that's merged into another one now, and "
-                           "both would use the same password file. ✂️ Split that one off and remove it first, or "
-                           "import this plan again (🔁 Migrate from Backrest)."]
+    why = job_back_blocked(kind, entry, state)
+    if why:
+        return False, [why]
     notes = []
     # root's files are never copied back: the deleted job's folder is yours (anything running as you could change a
     # stored script, its mode or where it goes — a Backrest plan's .env is even read by root's script), so they're
@@ -6463,12 +6484,17 @@ def _trash_rebuild_root(kind: str, entry: dict, state: dict, m: dict) -> tuple[b
     return True, []   # (sync jobs: written again from their settings above; nothing of root's comes from the copy)
 
 
+def br_secret_files(job: dict) -> list[str]:
+    """Root's password and cloud-key files of a plan: every destination's (a merged plan has one pair per destination)."""
+    names = dict.fromkeys([str(job["name"]), *(str(d.get("name")) for d in br_dests(job) if d.get("name"))])
+    return [f"{BR_SECRET_DIR / n}{x}" for n in names for x in (".pass", ".env")]
+
+
 def remove_br_job(job: dict) -> None:
     base = br_unit_base(job)
-    secret = BR_SECRET_DIR / job["name"]
     side, side_units = job_side_paths("backrest", job)
     trash_save("br", job, [f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                           ROOT_LIB_DIR / f"{base}.sh", str(secret) + ".pass", str(secret) + ".env", *side],
+                           ROOT_LIB_DIR / f"{base}.sh", *br_secret_files(job), *side],
                [(f"{base}.timer", "system"), *side_units])
     _br_remove_root_files(job, side)
 
@@ -6482,9 +6508,8 @@ def _br_remove_root_files(job: dict, side: list | None = None) -> None:
         side, _u = job_side_paths("backrest", job)
     remove_job_side_files("backrest", job, side)
     root_systemctl("disable", "--now", f"{base}.timer")
-    secret = BR_SECRET_DIR / job["name"]
     subprocess.run(["sudo", "-n", "rm", "-f", f"/etc/systemd/system/{base}.timer", f"/etc/systemd/system/{base}.service",
-                    str(ROOT_LIB_DIR / f"{base}.sh"), str(secret) + ".pass", str(secret) + ".env",
+                    str(ROOT_LIB_DIR / f"{base}.sh"), *br_secret_files(job),
                     # root's copies (rclone configs, login addresses): made again whenever the plan is installed
                     *[str(BR_SECRET_DIR / f"{d['name']}{x}") for d in br_dests(job) for x in (".rclone.conf", ".repo")]],
                    capture_output=True)
@@ -6913,7 +6938,7 @@ def load_state() -> dict:
                     save_state(data)
             merge_measured(data)
             try:
-                if migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
+                if not SELF_TEST and migrate_alert_channels(data):     # old single webhook / per-job URLs → named Discord channels
                     with contextlib.suppress(OSError):
                         save_state(data)
             except OSError:
@@ -7119,6 +7144,8 @@ def flush_units(folder) -> None:
 def save_state(state: dict) -> None:
     """Save the settings. If the file changed since this program last read it (another window is open, a timer saved),
     both sides' changes are kept — the last save used to win, and a job added in the other window was gone."""
+    if SELF_TEST:       # (r2-state-updates-2: "see whether it works here" only looks — whatever a page or a timer would save)
+        return
     private_config_dir()
     with _STATE_LOCK:
         lk = None
@@ -10331,7 +10358,14 @@ FLUSH_FILE_SH = ("E=$(LC_ALL=C sync -- \"$1\" 2>&1) || case \"$E\" in *\"nput/ou
 RESTORE_FLUSH_SH = FLUSH_BASH + r"""
 N=$1; shift; P=("${@:1:N}"); shift "$N"
 N=$1; shift; UP=("${@:1:N}"); shift "$N"
+N=$1; shift; IN=("${@:1:N}"); shift "$N"
 WAS=(); for d in "${UP[@]}"; do [[ -d "$d" && ! -L "$d" ]] && WAS+=("$(stat -c '%i %u:%g %a' -- "$d") $d"); done
+# (and the folders that are there already, at and inside what's restored: restic gives them the backup's owner and
+# permissions — a folder you closed since was open to others again)
+for t in "${IN[@]}"; do
+    [[ -d "$t" && ! -L "$t" ]] || continue
+    while IFS= read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
+done
 up_back() {
     local w i o m d I O M
     for w in "${WAS[@]}"; do
@@ -10369,7 +10403,8 @@ def restore_on_disk(cmd: list[str], places: list[str]) -> list[str]:
             where.setdefault(p, p)
     at = [os.path.abspath(p) for p in places]
     above = sorted({d for p in at for d in map(str, Path(p).parents) if not any(d == x or d.startswith(x.rstrip("/") + "/") for x in at)}, key=len)
-    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), str(len(above)), *above, *cmd[len(sudo):]]
+    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), str(len(above)), *above,
+            str(len(at)), *at, *cmd[len(sudo):]]
 
 
 def on_disk_problem(path: str, root: bool = False) -> str:
@@ -14703,8 +14738,8 @@ def render_sync_script(state: dict, job: dict) -> str:
         "SLOW": str(adv_value(job, "slow_minutes", state)),
         "RSYNC_EXTRA": " -H -A -X" if job.get("keep_extra") and job.get("tool") == "rsync" else "",
         "WRITE_WAIT": str(max(1, _int_or(state.get("sync_write_wait_min"), 60))),
-        "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct", state.get("sync_change_hold_pct", 30)) or 0,
-                                              _int_or(state.get("sync_change_hold_pct"), 30))))),
+        # (empty or null, edited by hand or imported: the usual hold — never 0, which turns the ransomware stop off without a word)
+        "MC_PCT": str(max(0, min(100, _int_or(job.get("change_hold_pct"), _int_or(state.get("sync_change_hold_pct"), 30))))),
         **sync_bwlimit_vals(job),
         "ROOT_READ_USER": "1" if job.get("root_reads_user") else "0",
         "SAVED_PLACES": "\n".join(f'            "{_bash_dq(x)}") W="{_bash_dq(root_realpath(x))}" ;;'
@@ -17877,7 +17912,7 @@ bm_since_refused() {   # DESTINATION → true (and said): a folder is still away
     log_line "NOT thinned: a folder of this job was away or empty, and no backup to $(bm_hide_login "$1") has compared it with the one from before yet. Run a backup first."
     return 0
 }
-bm_hide_login() { sed -E 's#(://)[^/@ ]*@#\1***@#' <<<"$1"; }
+bm_hide_login() { sed -E 's#(://)([^/[:space:]]*|[^/@[:space:]:]*:[^/@"]+)@#\1***@#' <<<"$1"; }   # (as _strip_logins: up to the LAST @ before the host - a password may hold one - or user:password with spaces)
 # Borg, Kopia and tar (they have no "keep this one" mark): the backup from before is kept by a note here — for 30 days
 # Borg and Kopia thin nothing, tar leaves that one archive out of its count.
 bm_kept_file() { echo "$LOG_DIR/.$SRC_JOB.back-held.$(bm_src_hash "$1")"; }
@@ -22623,6 +22658,15 @@ show_effective() {
     "$SSHD" -T 2>/dev/null | grep -Ei '^(port|passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication|allowusers|denyusers|allowgroups|denygroups|maxauthtries|logingracetime|x11forwarding) ' | sed 's/^/EFFECTIVE /'
 }
 
+settle_tries() {   # an earlier try still waiting to be undone: undone now - its wait went on, and took the settings made after it away
+    # again later (or, after "remove", put an earlier hardening back) while the app said otherwise. One that was confirmed stays
+    for R in "$STATE_DIR"/restore-*.sh; do
+        [ -f "$R" ] || continue
+        T=${R##*/restore-}; T=${T%.sh}
+        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
+        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
+    done
+}
 case "${1:-}" in
 status)
     echo "OPENSSH=$VER"
@@ -22641,14 +22685,7 @@ apply)
     RESTORE="$STATE_DIR/restore-$TOKEN.sh"
     [ -L "$MAIN" ] && MAIN=$(readlink -f "$MAIN")      # (a link into a dotfiles folder stays one)
     [ -f "$MAIN" ] || has_include || die "$MAIN doesn't exist and no Include of sshd_config.d was found — not changing it"
-    # (an earlier try still waiting to be undone: undone now - its wait went on, and took these settings away again later, while the app
-    # said "hardened". One that was confirmed stays)
-    for R in "$STATE_DIR"/restore-*.sh; do
-        [ -f "$R" ] || continue
-        T=${R##*/restore-}; T=${T%.sh}
-        if [ -f "/tmp/backupmanager-ssh-confirm-$T" ]; then rm -f "$R" "/etc/systemd/system/backupmanager-ssh-rollback-boot-$T.service" "/etc/systemd/system/multi-user.target.wants/backupmanager-ssh-rollback-boot-$T.service"
-        else sh "$R" >/dev/null 2>&1; rm -f "$R"; fi
-    done
+    settle_tries
     # (every copy is checked before anything is touched: on a full disk they were empty, and sshd_config was emptied with them)
     ADDED=0
     if [ -f "$DROPIN" ]; then
@@ -22717,6 +22754,7 @@ apply)
     done
     ;;
 remove)
+    settle_tries
     if [ -f "$DROPIN" ]; then
         mv -f "$DROPIN" "$DROPIN.removed-$STAMP"
         if ! ERR=$("$SSHD" -t 2>&1); then
@@ -34220,7 +34258,7 @@ def check_script(kind: str, job: dict, state: dict) -> str:
     """A script that verifies a job's repositories and reports problems to Discord."""
     q = shlex.quote
     c = job.get("check") or {}
-    pct = max(0, min(100, int(c.get("percent", 5) or 0)))
+    pct = max(0, min(100, _int_or(c.get("percent"), 5)))      # (empty: the usual 5%, not none at all; text: never a crash)
     base = check_unit_base(kind, job)
     log_dir = BR_LOG_DIR if kind == "backrest" else RESTIC_LOGS_DIR if kind == "restic" else backup_logs_dir(kind)
     root = kind == "backrest"   # Backrest checks run as root: alerts go through the 📮 outbox, sent on as you
@@ -47751,12 +47789,14 @@ def _fh_beside(path: str, root: bool) -> str:
     return dest if ok else ""
 
 
-def fh_keep(path, why: str = "", new: bytes | str | None = None) -> str:
+def fh_keep(path, why: str = "", new: bytes | str | None = None, only_look: bool = False) -> str:
     """Call BEFORE backupmanager changes (or deletes) a file. Keeps the original and a copy of this version.
     new: what's about to be written — nothing is kept when it's the same. Returns a short note ('' = nothing kept).
+    only_look: a copy you asked for, nothing is about to change — a file that isn't there is never noted as "made by
+    backupmanager" (putting that "original" back emptied a crontab you made later, your own lines too).
     Never raises: keeping a copy must not stop the change itself."""
     try:
-        return _fh_keep(str(path), why or "changed by backupmanager", new)
+        return _fh_keep(str(path), why or "changed by backupmanager", new, only_look)
     except Exception:  # noqa: BLE001
         return ""
 
@@ -47776,7 +47816,7 @@ def _fh_unreadable(path: str) -> bool:
         return True
 
 
-def _fh_keep(path: str, why: str, new) -> str:
+def _fh_keep(path: str, why: str, new, only_look: bool = False) -> str:
     s = fh_settings()
     if s["orig"] == "none" and s["copies"] == "none":
         return ""
@@ -47794,8 +47834,8 @@ def _fh_keep(path: str, why: str, new) -> str:
         rec = idx["files"].get(path)
         root = _fh_is_root_path(path)
         if data is None:
-            if rec is None and _fh_unreadable(path):
-                return ""      # (there, but unreadable now: nothing recorded — never taken for a file it made)
+            if rec is None and (only_look or _fh_unreadable(path)):
+                return ""      # (there, but unreadable now, or nothing's about to make it: nothing recorded — never taken for a file it made)
             if rec is None:    # backupmanager is about to create it: putting the original back = removing it
                 idx["files"][path] = {"first": time.time(), "created": True, "root": root}
                 fh_save(idx)
@@ -52851,6 +52891,8 @@ class BackupManagerApp(App):
                 if self._in_suspend or lag < self.FREEZE_THRESHOLD_SECONDS or self._freeze_started is not None:
                     continue
                 self._freeze_started = self._heartbeat
+                if SELF_TEST:       # (a slow computer, said on screen; no report written)
+                    continue
                 try:
                     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
                     with open(self.FREEZE_LOG, "a") as fh:
@@ -53561,7 +53603,7 @@ class BackupManagerApp(App):
     def on_mount(self) -> None:
         # your own plugins: only for this screen app (never the background services — the uptime monitor, the 📮
         # outbox — which must not depend on code you added), and only the files you approved, exactly as approved
-        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:
+        if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:
             if CENTRAL_CMD.is_symlink() or CENTRAL_CMD.exists():
                 write_central_launcher()     # (an older install's link to the script: the quicker launcher now)
             probs = load_local_plugins(self.state)
@@ -53661,9 +53703,10 @@ class BackupManagerApp(App):
         self.set_timer(5.0, self._cfgbak_orphan_check)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
-        if not DEMO and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
+        if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
             self.run_worker(tidy_leftovers, thread=True, group="tidy", exclusive=True)
-        self.call_after_refresh(self._trash_startup)
+        if not SELF_TEST:   # (empties what's past its keeping time)
+            self.call_after_refresh(self._trash_startup)
         self.call_after_refresh(self._fh_startup)
         self.call_after_refresh(self._home_running_tick)
         self._setup_ssh_tables()
@@ -53673,7 +53716,7 @@ class BackupManagerApp(App):
         sys_units = stale_report["conflicting_system_units"]
         issues = stale_report["issues"]
 
-        if self.state.get("auto_fix_stale_mounts", True) and issues and not sys_units:
+        if self.state.get("auto_fix_stale_mounts", True) and issues and not sys_units and not SELF_TEST:   # (it unmounts and restarts units)
             auto = [i for i in issues if i.get("auto", True)]
             self._execute_stale_mount_fix({**stale_report, "issues": auto}, quiet_startup=True, left=len(issues) - len(auto))
         else:
@@ -53703,11 +53746,12 @@ class BackupManagerApp(App):
         self.set_interval(0.6, self._flash_dependency_indicator)
         self.set_interval(0.25, self._flush_log_entries)
         self._start_freeze_watchdog()
-        self._startup_sync_and_mount_fixes()
+        if not SELF_TEST:
+            self._startup_sync_and_mount_fixes()
         if not all_jobs(self.state):
             # (no backups yet: the first thing to do has the focus — Enter starts it, no Tab needed)
             self.set_timer(0.5, self._focus_firstrun)
-        if not DEMO:   # (the retired AI assistant: its key and settings removed once, said once)
+        if not DEMO and not SELF_TEST:   # (the retired AI assistant: its key and settings removed once, said once)
             with contextlib.suppress(Exception):
                 _chg, _note = retire_ai_assistant(self.state)
                 if _chg:
@@ -53725,10 +53769,12 @@ class BackupManagerApp(App):
                 self.set_timer(1.0, lambda: self.notify(_pi[1], title="⚠️ This system", severity="warning",
                                                          timeout=25))
         self._setup_themes()
-        self._maybe_auto_check_updates()
+        if not SELF_TEST:   # (package managers, GitHub, and the time of the check saved)
+            self._maybe_auto_check_updates()
         self._watch_script_file()
         self.set_interval(30, self._watch_script_file)
-        self._maybe_auto_check_tools()
+        if not SELF_TEST:
+            self._maybe_auto_check_tools()
 
     def _say_damaged_settings(self) -> None:
         """A settings file that couldn't be read and was put aside: said once, and never over a window you're using. (It was only said on
@@ -53742,7 +53788,8 @@ class BackupManagerApp(App):
             if len(self.screen_stack) > 1:
                 self.set_timer(5, self._say_damaged_settings)
                 return
-            mark.write_text("\n".join((said + bad)[-50:]))
+            if not SELF_TEST:   # (said again by the real app)
+                mark.write_text("\n".join((said + bad)[-50:]))
             self._result("⚠️ Your settings file was damaged", False, f"It couldn't be read and was put aside as {bad[-1]}, so jobs may be missing "
                          "here. They still run from their own scripts, but alerts may be off.\n\nRestore your newest config backup: 🛟 Backups › "
                          "Config Backup › ♻️ Restore. Don't make the jobs again by hand before that.")
@@ -56862,15 +56909,16 @@ class BackupManagerApp(App):
     def _setup_extra_tables(self) -> None:
         os.environ["BM_INSIDE"] = "1"   # shells started from here don't auto-open another backupmanager
         os.environ["BACKUPMANAGER_RUNNING"] = "1"   # (the SSH-login block checks this one)
-        self.set_timer(6, self._autostart_offer)
-        self.set_timer(2, self._central_startup)
-        self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
-        self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
-        if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists() or timers_need_job_copy():
-            install_job_script_copy()   # the timers run this copy; keep it current with the running version
-        if not DEMO:
-            self.set_timer(4, self._after_restore_script)
-        install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
+        if not SELF_TEST:      # (it only looks)
+            self.set_timer(6, self._autostart_offer)
+            self.set_timer(2, self._central_startup)
+            self.run_worker(lambda: gen_seed(self.state), thread=True, group="gen-seed")
+            self.set_timer(3, self._tasks_notice)   # a restore / repair from earlier (or another window) still going?
+            if self.state.get("cfgbak_jobs") or CHECKIN_BIN.exists() or CFGBAK_JOB_BIN.exists() or timers_need_job_copy():
+                install_job_script_copy()   # the timers run this copy; keep it current with the running version
+            if not DEMO:
+                self.set_timer(4, self._after_restore_script)
+            install_alert_helper()   # (written only when missing or different: never from an archive — round 6)
         self.discovery_results: list[dict] = []
         self._disc_progress: dict = {}
         self._disc_cancel: threading.Event | None = None
@@ -73925,46 +73973,49 @@ class BackupManagerApp(App):
           nothing there           -> save as new (or ask, if "import" was ticked)
           couldn't check          -> ask whether to save anyway
         """
-        self.set_status(f"🔍 Checking for an existing {label} repository at {repo}…")
+        # (as shown on the screen: never with a login in it - rest:https://user:pw@host/x is checked as it is, shown as rest:https://host/x)
+        shown = _strip_logins(repo)
+        self.set_status(f"🔍 Checking for an existing {label} repository at {shown}…")
 
         def done(state: str, detail: str) -> None:
+            detail = _strip_logins(detail)      # (restic's own words can name the address, login and all)
             if state == "ok":
                 save(True, False)
             elif state == "exists":
                 what = f" ({detail})" if detail else ""
-                reopen(f"A {label} repository already exists at {repo}{what}. Enter its password — it will be "
+                reopen(f"A {label} repository already exists at {shown}{what}. Enter its password — it will be "
                        "imported and used as-is, never re-created.")
             elif state == "badpass":
-                reopen(f"That password doesn't unlock the {label} repository at {repo}. Check it and try again.")
+                reopen(f"That password doesn't unlock the {label} repository at {shown}. Check it and try again.")
             elif state == "missing":
                 if not import_ticked:
                     if detail:
-                        self.notify(f"{repo}: {detail} — this job's own will be added next to them.", timeout=10)
+                        self.notify(f"{shown}: {detail} — this job's own will be added next to them.", timeout=10)
                     save(False, False)
                     return
 
                 def answer(v: dict | None) -> None:
                     if v is None:
-                        reopen(f"No {label} repository was found at {repo}. Check the location.")
+                        reopen(f"No {label} repository was found at {shown}. Check the location.")
                     else:
                         save(False, True)
 
                 self.push_screen(FormModal(
                     "No repository found",
                     [{"kind": "note", "value": f"You marked this as an existing repository, but nothing was found at "
-                                               f"[bold]{repo}[/bold]{' for this job: ' + detail if detail else ''}.\n\nCreate a new {label} repository there instead?"}],
+                                               f"[bold]{shown}[/bold]{' for this job: ' + detail if detail else ''}.\n\nCreate a new {label} repository there instead?"}],
                     "Create New Repository", "warning",
                 ), answer)
             elif state == "error":
                 def answer_err(v: dict | None) -> None:
                     if v is None:
-                        reopen(f"Couldn't check {repo}: {detail}")
+                        reopen(f"Couldn't check {shown}: {detail}")
                     else:
                         save(import_ticked, False)
 
                 self.push_screen(FormModal(
                     "Couldn't check the repository",
-                    [{"kind": "note", "value": f"Checking [bold]{repo}[/bold] failed:\n{detail}\n\n"
+                    [{"kind": "note", "value": f"Checking [bold]{shown}[/bold] failed:\n{detail}\n\n"
                                                "Save the job anyway? (Backups will fail until the location and "
                                                "password are right.)"}],
                     "Save Anyway", "warning",
@@ -78020,6 +78071,8 @@ class BackupManagerApp(App):
 
     def _fh_startup(self) -> None:
         self._fh_settings_sync()
+        if SELF_TEST:      # (clearing old copies and its daily timer: it only looks)
+            return
 
         def work() -> None:
             fh_purge(self.state)
@@ -78306,7 +78359,7 @@ class BackupManagerApp(App):
             n = 0
             for r in rows:
                 before = len(fh_load()["versions"])
-                fh_keep(r["path"], "saved by you")
+                fh_keep(r["path"], "saved by you", only_look=True)
                 n += len(fh_load()["versions"]) > before
             self.call_from_thread(self._fh_refresh)
             self.call_from_thread(self.set_status, f"💾 Saved {n} new cop{'y' if n == 1 else 'ies'}"
@@ -78448,7 +78501,8 @@ class BackupManagerApp(App):
         for r in self._known_repos(kind):
             if r["repo"] in (exclude or set()):
                 continue
-            items.append((f"📋 {r['repo']}   (already used by {r['used_by']})", lambda r=r: done(r["repo"], r)))
+            # (shown without a login in the address: rest:https://user:pw@host/x is chosen as it is, but never shown)
+            items.append((f"📋 {_strip_logins(r['repo'])}   (already used by {r['used_by']})", lambda r=r: done(r["repo"], r)))
 
         def local() -> None:
             start = next((d for d in (f"/media/{getpass_user()}", "/mnt", "/media") if os.path.isdir(d)), str(HOME))
@@ -80020,7 +80074,7 @@ class BackupManagerApp(App):
         return False
 def run_self_test() -> int:
     """Start the app invisibly, open every page, menu and Actions list, and report anything that breaks.
-    Changes nothing: no job is run and nothing is saved."""
+    Changes nothing: no job is run and nothing is saved, and start-up's own installs are left out (SELF_TEST)."""
     import asyncio as _aio
     problems: list[str] = []
     visited = 0

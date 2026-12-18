@@ -183,8 +183,7 @@ def nfs_exports_text(exports: list[dict]) -> str:
 def write_temp(text: str, suffix: str = "") -> str:
     with tempfile.NamedTemporaryFile("w", delete=False, suffix=suffix, prefix="backupmanager-",
                                      errors="surrogateescape") as tmp:      # (smb.conf's own bytes go back as they were)
-        tmp.write(text)
-        os.chmod(tmp.name, 0o644)
+        tmp.write(text)      # (yours alone, as made: smb.conf may be readable by root only, and root installs the copy)
         return tmp.name
 
 
@@ -584,7 +583,11 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             tmps.append(tmp)
             if cur_conf is not None:
                 steps.append(["sudo", "cp", "-p", str(SMB_CONF), f"{SMB_CONF}.bak-backupmanager-{stamp}"])
-            steps.append(["sudo", "install", "-D", "-m", "644", tmp, str(SMB_CONF)])
+            try:      # (it keeps its own permissions: one readable by root only stays like that)
+                mode = f"{SMB_CONF.stat().st_mode & 0o7777:o}"
+            except OSError:
+                mode = "644"
+            steps.append(["sudo", "install", "-D", "-m", mode, tmp, str(SMB_CONF)])
         tmp = write_temp(shares_text)
         tmps.append(tmp)
         steps.append(["sudo", "install", "-D", "-m", "644", tmp, str(SMB_SHARES_CONF)])
@@ -699,13 +702,13 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
 
     def _smb_remove(self, share: dict) -> None:
         shares = [s for s in self.state.get("smb_shares", []) if s is not share]
-        steps, tmps, err = self._smb_apply_plan(shares, None, False, False, "")
         labelled = selinux_undo_text(share["path"]) if selinux_enforcing() and share_exposes_secrets(share["path"]) else ""
-        if err:
-            self._show_text("Not changed", err)
-            return
 
-        def go() -> None:
+        def go() -> None:      # (the plan, and its copies of the settings, only once it's confirmed: Cancel leaves none behind)
+            steps, tmps, err = self._smb_apply_plan(shares, None, False, False, "")
+            if err:
+                self._show_text("Not changed", err)
+                return
             ok = self._run_terminal_steps(steps, f"Removing the SMB share '{share['name']}'…")
             for t in tmps:
                 os.unlink(t)
@@ -1006,9 +1009,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 self._nfs_wizard(ex)
             else:
                 exports = [e for e in self.state.get("nfs_exports", []) if e is not ex]
-                steps, tmps = self._nfs_apply_plan(exports, None, False, "")
 
-                def go() -> None:
+                def go() -> None:      # (planned once it's confirmed: Cancel leaves no copy behind)
+                    steps, tmps = self._nfs_apply_plan(exports, None, False, "")
                     ok = self._run_terminal_steps(steps, f"Removing the NFS export {ex['path']}…")
                     for t in tmps:
                         os.unlink(t)

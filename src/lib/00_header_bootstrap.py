@@ -351,6 +351,9 @@ sys.argv = [arg for arg in sys.argv if arg != "--bootstrapped"]
 # 🎬 Demo mode: made-up data in a throw-away home folder; every outside command is answered with canned text, so
 # nothing on this computer is read or changed. (--screenshots also saves a picture of the main pages.)
 DEMO = "--demo" in sys.argv[1:] or "--screenshots" in sys.argv[1:] or os.environ.get("BM_DEMO") == "1"
+# --self-test only looks: start-up's own installs and fix-ups (the copy the timers run, the `backupmanager` command, ~/.bashrc,
+# the alert helper, moving old settings on) are left out — the version being tried out never becomes the one your jobs use
+SELF_TEST = "--self-test" in sys.argv[1:]
 if DEMO:
     import tempfile as _tf
     _demo_home = os.environ.get("BM_DEMO_HOME") or _tf.mkdtemp(prefix="backupmanager-demo-")

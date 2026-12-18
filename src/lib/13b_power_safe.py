@@ -62,7 +62,14 @@ FLUSH_FILE_SH = ("E=$(LC_ALL=C sync -- \"$1\" 2>&1) || case \"$E\" in *\"nput/ou
 RESTORE_FLUSH_SH = FLUSH_BASH + r"""
 N=$1; shift; P=("${@:1:N}"); shift "$N"
 N=$1; shift; UP=("${@:1:N}"); shift "$N"
+N=$1; shift; IN=("${@:1:N}"); shift "$N"
 WAS=(); for d in "${UP[@]}"; do [[ -d "$d" && ! -L "$d" ]] && WAS+=("$(stat -c '%i %u:%g %a' -- "$d") $d"); done
+# (and the folders that are there already, at and inside what's restored: restic gives them the backup's owner and
+# permissions — a folder you closed since was open to others again)
+for t in "${IN[@]}"; do
+    [[ -d "$t" && ! -L "$t" ]] || continue
+    while IFS= read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
+done
 up_back() {
     local w i o m d I O M
     for w in "${WAS[@]}"; do
@@ -100,7 +107,8 @@ def restore_on_disk(cmd: list[str], places: list[str]) -> list[str]:
             where.setdefault(p, p)
     at = [os.path.abspath(p) for p in places]
     above = sorted({d for p in at for d in map(str, Path(p).parents) if not any(d == x or d.startswith(x.rstrip("/") + "/") for x in at)}, key=len)
-    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), str(len(above)), *above, *cmd[len(sudo):]]
+    return [*sudo, "bash", "-c", RESTORE_FLUSH_SH, "restore", str(len(where)), *where.values(), str(len(above)), *above,
+            str(len(at)), *at, *cmd[len(sudo):]]
 
 
 def on_disk_problem(path: str, root: bool = False) -> str:

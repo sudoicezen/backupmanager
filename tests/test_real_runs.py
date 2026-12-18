@@ -156,6 +156,68 @@ def test_borg_excludes_in_every_way_of_writing_them(home):
     assert not [d for d in ("videos/f.txt", "full/f.txt", "bare/f.txt", "trash/f.txt") if d in got], got
 
 
+def test_borg_awkward_names_back_up_restore_and_leave_out_exactly(home):
+    """Helper files (2026-12-18): a Borg job's folders and excludes are lines of files beside its script, never bash in it.
+    Every awkward name (quotes, $(…), a backslash, spaces at both ends, #, a dash first, * ? [ ], a tab, accents, ; & | `)
+    as a folder to back up AND as a folder left out: backed up, restored and compared exactly; what's left out is exactly
+    that folder — a near-miss name beside it stays in."""
+    needs("borg")
+    from test_helper_files import AWKWARD
+    tmp_path, _src, pw = home
+    root = tmp_path / "aw"
+    names = [n.rsplit("/", 1)[-1] for n in AWKWARD]
+    srcs, excludes, left_out = [], [], []
+    for i, b in enumerate(names):
+        s = root / b
+        (s / b).mkdir(parents=True)                       # (the folder left out has the same awkward name)
+        (s / f"{b[:-1]}Z").mkdir()                        # (a near miss: one letter other at the end — stays in)
+        if b != b.rstrip():
+            (s / b.rstrip()).mkdir()                       # (the name without its trailing space — stays in)
+            (s / b.rstrip() / "t.txt").write_text(f"trim {i}\n")
+        (s / "f.txt").write_text(f"top {i}\n")
+        (s / b / "gone.txt").write_text("left out\n")
+        (s / f"{b[:-1]}Z" / "near.txt").write_text(f"near {i}\n")
+        ok, err = BM.ensure_sync_marker(str(s))
+        assert ok, err
+        srcs.append(str(s))
+        excludes.append(BM.path_as_exclude("borg", str(s / b)))     # (as the app writes a folder you pick to leave out)
+        left_out.append(s / b)
+    (root / names[0] / "#hash" / "inside").mkdir(parents=True)        # (a typed pattern that starts with #)
+    (root / names[0] / "#hash" / "inside" / "x.txt").write_text("x\n")
+    excludes.append("#hash/inside")
+    repo = tmp_path / "borgrepo"
+    job = _job(tmp_path, srcs[0], pw, repo=str(repo), engine="borg", excludes="\n".join(excludes) + "\n")
+    job["sources"] = srcs
+    ok, msg = BM.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+    assert ok, msg
+    script = BM.backup_script_path("borg", "home")
+    text = script.read_text()
+    for b in names:                                    # (no name is written into the script: it reads them)
+        assert b.strip() not in text, b
+    assert "fm:#hash/inside" in BM.helper_path(script, "excludes").read_text().splitlines()
+    _run(script)
+    env = {**os.environ, "BORG_PASSCOMMAND": f"cat {pw}", "BORG_RELOCATED_REPO_ACCESS_IS_OK": "yes"}
+    name = subprocess.run(["borg", "list", "--short", str(repo)], env=env, capture_output=True, text=True,
+                          timeout=120).stdout.split()[-1]
+    out = tmp_path / "restored"
+    out.mkdir()
+    r = subprocess.run(["borg", "extract", f"{repo}::{name}"], cwd=out, env=env, capture_output=True, timeout=300)
+    assert r.returncode == 0, r.stderr
+
+    def tree(top: Path, skip: Path | None = None) -> dict:
+        own = (".sync", BM.CRUMB_NAME)
+        return {str(p.relative_to(top)): p.read_bytes() for p in top.rglob("*")
+                if p.is_file() and p.name not in own and not (skip and (p == skip or skip in p.parents))
+                and "#hash" not in str(p)}
+    for s, gone in zip(srcs, left_out):
+        back = out / s.lstrip("/")
+        assert back.is_dir(), s
+        assert not (back / gone.name).exists(), f"{gone} was meant to be left out"
+        assert tree(back) == tree(Path(s), gone), s
+        assert (back / "f.txt").exists() and len(tree(back)) == (3 if gone.name != gone.name.rstrip() else 2), sorted(tree(back))
+    assert not (out / srcs[0].lstrip("/") / "#hash" / "inside").exists()
+
+
 def test_tar_job_script_writes_a_complete_archive(home):
     needs("zstd")
     tmp_path, src, pw = home
@@ -3473,9 +3535,8 @@ def test_a_repository_that_is_gone_is_never_made_anew(home, engine):
     repo.rename(away)
     if engine == "kopia":
         repo.mkdir()                                 # (the empty mount point)
-    else:                                            # (no breadcrumb guard, as for a server's address)
-        text = script.read_text()
-        script.write_text(BM.re.sub(r"CRUMB_DST_PATHS=\(.*\)", 'CRUMB_DST_PATHS=("")', text))
+    else:                                            # (no breadcrumb guard, as for a server's address: Borg's list file)
+        BM.helper_path(script, "crumbdests").write_text("\n")
     r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=200)
     assert r.returncode != 0 and "is gone: it was there at an earlier run" in r.stdout, r.stdout[-1500:]
     assert not repo.exists() or not any(repo.iterdir())

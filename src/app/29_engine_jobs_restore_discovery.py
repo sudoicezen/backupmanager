@@ -146,6 +146,11 @@
             if engine == "borg" and (is_rclone_remote(v["repo"]) or v["repo"].startswith("rclone:")):
                 return ("Borg can't use rclone remotes directly. Mount the remote under 'Rclone: Systemd Mounts' "
                         "and use the mount path, or use ssh://user@host/path.")
+            # (a name with a line break can't be a line of the job's list files; one that isn't UTF-8 stops Borg at every run)
+            why = borg_names_problem(v.get("source") or [], v.get("excludes") or "", [v["repo"]], [v.get("passfile") or ""]) \
+                if engine == "borg" else ""
+            if why:
+                return why
             needs_pass = eng["password"] or (engine == "tar" and v.get("encrypt"))
             # (a new one's only: an existing Borg or tar backup may really have such a password, and its file keeps the space)
             why = typed_password_problem(v.get("rawpass") or "") if needs_pass and not editing and not v.get("import") else None

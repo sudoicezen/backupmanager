@@ -366,8 +366,8 @@ def test_round5_disks_containers_and_scripts():
     assert int(re.search(r"^KEEP=(\d+)", rep, re.M).group(1)) >= 2   # (0 would have destroyed every snapshot there)
     job = {"name": "b", "engine": "borg", "source": "/a", "sources": ["/a"], "repo": "/r", "password_file": "/p",
            "excludes": ".local/share/Trash\n*.iso\n/abs/x"}
-    body = BM._borg_script_body(job)
-    assert '"*/.local/share/Trash"' in body and '"/abs/x"' in body
+    lines = BM.borg_exclude_lines(job)       # (its .excludes file's lines: helper files, 2026-12-18)
+    assert "*/.local/share/Trash" in lines and "/abs/x" in lines
 
 
 def test_log_helpers_keep_200_and_a_size_cap(tmp_path):

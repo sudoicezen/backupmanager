@@ -249,6 +249,13 @@ bm_back_engine() {   # DESTINATION tar|… → true: nothing is thinned now. Aft
 
 
 def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
+    """SRC_EMPTY_SKIP / SRC_EMPTY_PRUNE quoted into a script (src_empty_skip_args says what they hold)."""
+    args, prune = src_empty_skip_args(job, engine)
+    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\n"
+            "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
+
+
+def src_empty_skip_args(job: dict, engine: str = "restic") -> tuple[list[str], list[str]]:
     """What the "source emptied" check doesn't count as a file (round 6: an editor lock or a temp file left in an
     emptied folder made it "not empty", and old backups were thinned): the same leftovers a sync leaves alone, the
     marker and breadcrumb, and the job's own excludes that are a plain name or a full path. Counting too little only
@@ -270,8 +277,7 @@ def src_empty_skip_bash(job: dict, engine: str = "restic") -> str:
                 prune += ["-o", "-name", ex]
             else:
                 args += ["!", "-name", ex, "!", "-path", f"*/{ex}/*"]
-    return ("SRC_EMPTY_SKIP=(" + " ".join(shlex.quote(a) for a in args) + ")\n"
-            "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in prune) + ")")
+    return args, prune
 
 
 
@@ -465,12 +471,31 @@ def restic_literal(path: str) -> str:
     return re.sub(r"([\[\]*?\\])", r"\\\1", path)
 
 
+def borg_fm_literal(path: str) -> str:
+    """A real name in Borg's usual (fm:) pattern: [ * ? match themselves."""
+    return re.sub(r"([\[*?])", r"[\1]", path)
+
+
+# (a name Borg's usual exclude can't say exactly: one ending in a space — an exclude line is stripped — or with a line break)
+BORG_INEXACT_RE = r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$"
+
+
+def borg_exact_exclude(path: str) -> str:
+    """That one path and what's in it, nothing else, as a Borg regex (checked with borg 1.2.8: "trail " left out, "trail" and
+    "trailX" kept). Borg matches paths without their first /; control characters are written as \\xHH, so the line stays one."""
+    body = "".join(f"\\x{ord(c):02x}" if ord(c) < 0x20 else f"\\u{ord(c):04x}" if c in "\x85\u2028\u2029" else re.escape(c)
+                   for c in path.lstrip("/"))
+    return f"re:^{body}$"
+
+
 def path_as_exclude(kind: str, path: str, source: str = "") -> str:
     """A real file or folder as an exclude: [ ] * ? and \\ in its name match themselves, in each tool's own way. ('Film [2020]'
     left out 'Film 2' instead, and itself stayed in every backup.) source: the job's folder it's in."""
+    if kind == "borg" and path.startswith("/") and re.search(BORG_INEXACT_RE, path):
+        return borg_exact_exclude(path)
     head = source.rstrip("/") if kind == "kopia" and source and path.startswith(source.rstrip("/") + "/") else ""
     rest = path[len(head):]      # (Kopia's script looks for the job's folder at the start, as it is)
-    rest = re.sub(r"([\[*?])", r"[\1]", rest) if kind == "borg" else restic_literal(rest)
+    rest = borg_fm_literal(rest) if kind == "borg" else restic_literal(rest)
     # (excludes are kept one per line, without spaces around them: such a character matches as "any one")
     return head + re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$", "?", rest)
 

@@ -745,7 +745,7 @@ else
     echo; echo "--- 🏠 Guest revoke: skipped (needs sudo from your user) ---"
 fi
 
-# --- Borg on a drive that fills up (2026.12.22.1): it took "no space left" for a file it can't read and finished a broken backup — the
+# --- Borg on a drive that fills up (2026.12.20.1): it took "no space left" for a file it can't read and finished a broken backup — the
 # app's own job on a small drive (a file), filled to within a little; nothing broken may stay, and old backups can still go ---
 if command -v borg >/dev/null 2>&1 && command -v mkfs.ext4 >/dev/null 2>&1; then
     echo; echo "--- Borg on a drive that fills up ---"

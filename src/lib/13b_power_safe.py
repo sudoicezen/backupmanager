@@ -618,6 +618,41 @@ bm_lists_back() {   # two ways: rclone saves its lists before what it copied is 
     rm -f -- "$BISYNC_MARKER"
     log_msg "The two-way sync's lists from before the run that was cut off aren't there: both sides are compared afresh (nothing is deleted)"
 }
+bm_stumps() {   # two ways with a cloud or server only rclone reaches: an upload the last run couldn't finish (the line went dead, rclone was ended)
+    # can leave its first part there under the file's own name, dated now. "The newer one wins" then put that stump over the whole file here
+    # (which was kept as .conflict1). Such a file - smaller, not older, changed here since the last good run, and exactly the beginning of
+    # the one here - is sent again before anything is compared. 0: go on; 1: couldn't (tried again by the next run)
+    local L R N S CT LIST_OPTS
+    [[ "$SYNC_MODE" == bisync && -e "$UNSENT" ]] || return 0
+    if [[ "$SOURCE" == /* && "$DEST" != /* ]]; then L="${SOURCE%/}" R="$DEST"; elif [[ "$DEST" == /* && "$SOURCE" != /* ]]; then L="${DEST%/}" R="$SOURCE"; else return 0; fi
+    bm_both_there once || return 0      # (the run says so itself; the note stays)
+    CT=$(mktemp -d) || { log_msg "ERROR: no room for temporary files"; return 1; }
+    if ! bm_into "$CT/here" out rclone lsf -R --files-only --format stp --separator $'\t' "$L" "${OPTS[@]}" || \
+       ! bm_into "$CT/there" out rclone lsf -R --files-only --format stp --separator $'\t' "$R" "${OPTS[@]}" || \
+       ! { if [[ -f "$BISYNC_MARKER" ]]; then find "$L/" -type f -newerct "@$(( $(stat -c %Y -- "$BISYNC_MARKER") - 3600 ))" -printf '%P\n'; else cut -f3- "$CT/here"; fi > "$CT/new" 2>/dev/null; [[ -e "$CT/new" ]]; } || \
+       ! LC_ALL=C awk -F'\t' '{ n = substr($0, length($1) + length($2) + 3) } FILENAME == ARGV[1] { new[$0] = 1; next }
+            FILENAME == ARGV[2] { if (n in new) { size[n] = $1; at[n] = $2 } next }
+            (n in size) && $1 + 0 < size[n] + 0 && $2 >= at[n] { print $1 "\t" n }' "$CT/new" "$CT/here" "$CT/there" > "$CT/maybe"; then
+        log_msg "Couldn't look for half-sent files on $R after a run that didn't finish"; rm -rf -- "$CT"; return 1
+    fi
+    : > "$CT/fix"
+    while IFS=$'\t' read -r S N; do
+        if [[ "$S" != 0 ]]; then
+            rclone cat "${R%/}$([[ "$R" == *: ]] || echo /)$N" 2>/dev/null </dev/null | cmp -s -n "$S" -- - "$L/$N"
+            [[ "${PIPESTATUS[*]}" == "0 0" ]] || continue      # (something else than its beginning, or it can't be read: both versions stay, as ever)
+        fi
+        printf '%s\n' "$N" >> "$CT/fix"
+    done < "$CT/maybe"
+    if [[ -s "$CT/fix" ]]; then
+        bm_list_opts; N=$(grep -c '' "$CT/fix")
+        if ! rclone copy "$L" "$R" "${LIST_OPTS[@]}" --retries=3 --files-from-raw "$CT/fix" --ignore-times --log-file="$CT/e"; then
+            log_msg "ERROR: $N half-sent file(s) on $R couldn't be sent again: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
+            rm -rf -- "$CT"; return 1
+        fi
+        log_msg "$N file(s) had only half arrived on $R when an earlier run stopped, and were sent again: $(head -n 10 "$CT/fix" | paste -sd ',' | cut -c1-400)"
+    fi
+    rm -rf -- "$CT"; return 0
+}
 bm_cut_names() { head -n 10 < "$1"; }
 bm_after_cut() {   # before a run does anything: what a run that was cut off may have damaged is put right.
     # 0: go on; 1: couldn't, and nothing may be synced; 7: you decide (CUT_N files, named in the log)

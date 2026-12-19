@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
 - [A restic that waits for itself is stopped (decided 2026-12-19)](#a-restic-that-waits-for-itself-is-stopped-decided-2026-12-19)
 - [restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)](#restic-works-without-its-cache-when-this-computers-own-disk-is-almost-full-decided-2026-12-19)
 - [Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)](#borg-keeps-64-mb-free-on-a-drive-of-this-computer-decided-2026-12-19)
@@ -114,14 +115,14 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## After a first sync you're asked who should hear about trouble (the owner, 2026-12-17)
 
-Planned for the next release.
+Released in 2026.12.20.1.
 
 - Only the first-backup guide asked this. Somebody with syncs alone could have one stop and wait for an answer without knowing. Now a new sync asks the same question when no alerts are set up: once, and not for a sync whose own alerts are off.
 - The desktop notification is recommended only where it can show (a desktop session, and notify-send installed). Otherwise phone or email comes first, also in the first-backup guide, which recommended the desktop on servers too.
 
 ## What a sync leaves behind when a drive is away, half there, or the wrong one (decided 2026-12-17)
 
-Planned for the next release. Found by pulling and swapping drives in a test computer.
+Released in 2026.12.20.1. Found by pulling and swapping drives in a test computer.
 
 - A real-time sync no longer gives up on a change. After its ten quick tries it looks every 5 minutes whether the missing side is back, and only then runs: no run, no log line and no alert in between. A run that failed for another reason (a full disk) is tried again after 6 hours. A new change still starts a run at once.
 - rclone moves the old version of a file aside before the new one has arrived. One file it couldn't read was then missing in the copy, at every run. After a failed run the old versions whose new ones never came go back. What the run deleted stays deleted. rsync never had this.
@@ -129,6 +130,21 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)
+
+Torture test: the line to a WebDAV server went dead in the middle of an upload. The server kept the first megabyte under the file's real name,
+dated now. The next two-way run saw two versions, "the newer one wins", and put the stump over the whole file; that one was kept as
+`.conflict1`. Nothing was lost, but the file you open was broken, on both sides.
+
+A two-way run now leaves a note until it went well. When the note is there, the next run first looks for such files: smaller than here, not
+older, changed here since the last good run, and **exactly the beginning** of the file here. They are sent again in full.
+
+**Why so strict:** anything else could be somebody's edit, and then both versions stay, as before. **Never by deleting the stump:** a deletion
+there could be carried back to this side. **Given up:** somebody who shortened a file on the cloud by cutting off its end, between the failed
+run and the next one, while it had changed here too, gets the whole file back.
+**Not covered:** a sync between two clouds (neither side's files are here to compare with). One-way syncs always copied such a file again.
+**Existing users:** the job files are written again with this update (settings format 44).
 
 ## A restic that waits for itself is stopped (decided 2026-12-19)
 
@@ -324,7 +340,7 @@ Removing a merged plan removes every destination's password and cloud-key files 
 
 ## The app's own restore isn't taken for an older drive (decided 2026-12-17)
 
-Planned for the next release. Found by the second check of the day's fixes; the owner chose the note.
+Released in 2026.12.20.1. Found by the second check of the day's fixes; the owner chose the note.
 
 - A two-way sync stops when one side "looks like an older copy" (a clone of the drive put in its place). A restore puts files back
   with the dates they had then, so the next run after the app's own restore stopped and asked too: a warning when nothing is wrong.
@@ -335,7 +351,7 @@ Planned for the next release. Found by the second check of the day's fixes; the 
 
 ## A login that can't be kept private stops the command (decided 2026-12-17)
 
-Planned for the next release. Found by the test wall, whose runtime folder couldn't be written.
+Released in 2026.12.20.1. Found by the test wall, whose runtime folder couldn't be written.
 
 - Your own restic commands read a repository's login (cloud keys, an address with its password) from a private file. When that file
   couldn't be written, the command went ahead with the login on its command line, where `ps`, sudo's log and the activity log show it.
@@ -346,7 +362,7 @@ Planned for the next release. Found by the test wall, whose runtime folder could
 
 ## A backup's folders are looked at again after it, and a mirror's count must be whole (decided 2026-12-17)
 
-Planned for the next release. Found by pulling drives and filling disks in a test computer.
+Released in 2026.12.20.1. Found by pulling drives and filling disks in a test computer.
 
 - A job looked at its folders before the backup only. A drive that went after that gave an empty or partial backup, and the clean-up in the same run removed the last whole one. Every engine now looks again right after the backup: a folder that went counts as "away", so the rule for those holds (nothing old goes, unless the job chose otherwise). None of the folders left: the backup doesn't count and the run is a failure.
 - Kopia thins while it makes a backup, so nothing could be held afterwards. It now keeps every one while it runs, and the job's own rule is set again after the look. A run that's cut off in between leaves "keep every one" until the next run: more space for a day, nothing lost.
@@ -355,7 +371,7 @@ Planned for the next release. Found by pulling drives and filling disks in a tes
 
 ## A new password is typed twice (decided 2026-12-17)
 
-Planned for the next release. The owner's wish: people make typing mistakes, and these boxes hide what is typed. A mistake
+Released in 2026.12.20.1. The owner's wish: people make typing mistakes, and these boxes hide what is typed. A mistake
 in a new repository's password becomes its real password, and shows only when the backup is needed on another computer.
 
 - **Asked twice wherever a new password is chosen:** the restic window, the Borg / Kopia / tar form, another destination, and
@@ -366,7 +382,7 @@ in a new repository's password becomes its real password, and shows only when th
 
 ## The second full review: what was decided while fixing it (decided 2026-12-17)
 
-Every fix was run by somebody else than its author. Planned for the next release. By area:
+Every fix was run by somebody else than its author. Released in 2026.12.20.1. By area:
 
 ### Sync run
 

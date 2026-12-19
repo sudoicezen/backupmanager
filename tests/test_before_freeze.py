@@ -1,4 +1,4 @@
-"""Small findings put right before the release of 2026-12-22: what a page, an alert or a drill said, and what "stop" stops."""
+"""Small findings put right before the release of 2026-12-20: what a page, an alert or a drill said, and what "stop" stops."""
 import os
 import time
 from pathlib import Path

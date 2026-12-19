@@ -562,7 +562,7 @@ bm_bisync() {
 }
 bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one really ran), only while both sides are there
     if ! bm_both_there; then BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); return 108; fi
-    BM_RAN=1; bm_note_begin
+    BM_RAN=1; bm_note_begin; [[ -e "$UNSENT" ]] || { : > "$UNSENT"; give_back "$UNSENT"; }
     bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "$@" --log-file="$RUN_LOG"
 }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
@@ -1329,6 +1329,7 @@ sync_worker() {
         local RCO=(--rc --rc-addr="127.0.0.1:${RC_PORT}")
         local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 MYNOTE=0 CUT_FAILED=0 CUT_N=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
         local WNOTE="${STATUS_FILE%.last}.writing.${PAIR_HASH:0:12}"     # (there while what a run wrote isn't surely on the disk)
+        local UNSENT="${STATUS_FILE%.last}.unsent.${PAIR_HASH:0:12}"      # (two ways: there until a run went well, see bm_stumps)
         local DEL_CAP=""     # (how many deletions this run may do: from its own count, see bm_del_cap)
         RUN_LOG=$(mktemp)
         # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
@@ -1486,6 +1487,7 @@ sync_worker() {
                    "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
         # (first of all — before old kept copies go, anything is counted or compared: what a power cut damaged, from the good side)
         local CRC=0; bm_after_cut || CRC=$?
+        (( CRC )) || bm_stumps || CRC=$?
         if (( CRC )); then
             if (( CRC == 7 )); then
                 hold "cutoff $CUT_N" "$CUT_N file(s) differ between $SOURCE and $DEST after a run that was cut off (a power cut?), although their date is the same - nothing was synced, so a damaged one can't replace the good one. Their names are above: open them on both sides and copy the good one over the other, or approve it in backupmanager to leave them as they are."
@@ -1948,7 +1950,7 @@ sync_worker() {
             bm_put_back "${KD1:-}" "$SOURCE" "$BISYNC_MARKER.older.1"; bm_put_back "${KD2:-}" "$DEST" "$BISYNC_MARKER.older.2"
             bm_run_end
             if [ $EXIT_CODE -eq 0 ]; then
-                rm -f -- "$BISYNC_MARKER.older.1" "$BISYNC_MARKER.older.2"
+                rm -f -- "$BISYNC_MARKER.older.1" "$BISYNC_MARKER.older.2" "$UNSENT"
                 bm_save_lists
                 rm -f "${STATUS_FILE%.last}.emptied"
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
@@ -4529,7 +4531,7 @@ def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     # over. (a side being brought back, ".bringing", and a run that was cut off, ".writing", stay: the next run on these folders
     # has to finish that)
     if not rm_sync_files(job, sync_status_files(job, "last", "last.next", "ok", "emptied", "held.*", "asked.*", "mostly.*",
-                                                "@.tempnames", "@.symlinks", "clock.*", "waits") + sync_baselines(state, job)):
+                                                "@.tempnames", "@.symlinks", "clock.*", "waits", "unsent.*") + sync_baselines(state, job)):
         notes.append("⚠️ what its runs wrote down (last run, questions) couldn't all be removed")
     return True, notes
 

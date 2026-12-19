@@ -1,4 +1,4 @@
-"""Second batch of small findings put right before the release of 2026-12-22."""
+"""Second batch of small findings put right before the release of 2026-12-20."""
 import os
 import subprocess
 from pathlib import Path

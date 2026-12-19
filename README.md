@@ -351,6 +351,102 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.20.1
+
+**A safety release. Please update.** Two full reviews read every part of the program line by line and ran it, and then read the fixes
+again. Most of what they found is fixed here. Your job files are written again once, after you say yes (settings format 44); until
+then they keep running as they are.
+
+**Look at these yourself after updating:**
+
+1. **Cloud mounts.** A backup or sync into a folder that's an rclone mount used to say ✅ while files were still uploading. Now it
+   waits up to 2 minutes and says when some are still on their way. If such a job says so, keep the mount running.
+2. **Held backups from before.** A backup set aside because many files vanished, by an older version, could stay for ever without
+   a way to release it. The next run finds it and offers **🔓 Release** (Enter on the job).
+3. **"Every 18 hours" from Backrest.** A plan imported with a step that doesn't fit a day ran at uneven times. It now runs at the
+   nearest even step (every 12 hours for 13 to 23), which its note says. If you keep "the last N" snapshots, that reaches back less far.
+4. **A mirror whose files are replaced all the time.** Dated database dumps, for example. Mirrors now stop and ask when more than half the files
+   on the other side would be deleted (20 files or more). If that's normal for one of yours, change it under **✏️ Edit › Advanced**.
+5. **"Skip these" lines with a `*`.** Do you have a line like `2019*` in an rclone sync? It used to skip only files with such a name.
+   Now it also skips folders, like `2019-trip`, with everything in them. The update names each sync this touches. To go on copying
+   such a folder, change the line.
+
+**Any folder name works now.** A sync's, restic job's or Borg job's folders and lists are kept in small text files beside its script,
+and the script reads them instead of having them written into it. Brackets, quotes, `$`, `#` and spaces at either end can't cut a
+list short any more. If one of those files goes missing, the job stops and tells you, instead of backing up the wrong thing. Config
+backups carry them. A folder name with a line break in it can't be used: you're told when you save, with a command to rename it.
+
+**"Done" means it's on the disk, and whole.**
+- When this computer's own disk was full, restic backups failed or hung for ever, even with plenty of room on the backup drive. Now they
+  work, a bit slower, and the log tells you to free some space.
+- When that disk fills up in the middle of a restic backup, the backup could get stuck and block every later one. Now a stuck one is
+  stopped within the hour, you get an alert, and the next backup starts as usual.
+- A copy is finished only when it's really on the disk, also after a power cut. What a cut-off run left half-written is compared by
+  content and made again.
+- A drive or a folder that's away is never taken for "you deleted everything": nothing old is removed until it's back and compared,
+  for every kind of backup. A drive that goes away while a backup runs is a failed backup, not a ✅.
+- A restic folder that disappears just before the backup starts fails that destination instead of being left out silently.
+- After the clock jumps, nothing is cleared for its age.
+- Copying ZFS snapshots to another computer carries on by itself when the connection dropped at the very end. Until now it kept failing until
+  you repaired the copy by hand.
+- If the power goes out while a restic backup is clearing out old backups, the next backup goes through. It may first wait a few
+  minutes, to be sure nothing is still using the repository. Until now that next backup could fail.
+- When the drive is full, a Kopia backup now says it failed. It could say "saved, but some files couldn't be read" when nothing had
+  been saved.
+- When the drive fills up during a Borg backup, that backup fails and the older ones stay safe. Until now Borg could save a broken backup,
+  say "warning", and leave the whole repository damaged. Borg now keeps 64 MB of the drive free for this.
+- A tar archive from a run that was cut off at the very end is cleaned up later like any other. It used to stay for ever.
+
+**Two-way syncs**
+- If one side of a two-way sync is a cloud drive you mounted as a folder, the sync could stop and warn about ransomware although nothing
+  was wrong. That false alarm is gone. A real one still stops the sync.
+- If the line to a cloud went dead while a file was being sent, some clouds kept the first part of it under its real name. The next run
+  took that for the newer version, and your whole file was set aside as a `.conflict1` copy. Now such a file is sent again in full.
+- When everything on one side is deleted, the sync waits for your answer. It no longer says "failed, try again".
+- A side that went back in time (an older copy of a drive) is asked about.
+- When a two-way sync deletes a file, it keeps a copy for a while, in case you want it back. For some cloud drives, the app didn't show
+  you those copies. Now it does.
+- A sync goes on by itself once a drive that was away is back.
+- A sync that waits for your answer reminds you every week, also when its alerts are set to "once".
+- A "Skip these" line with a TAB in the name is really skipped. Until now rclone copied that folder all the same.
+- If you choose a running sync to stop and it ends by itself first, the app no longer stops the next one in the list.
+- You can pause a root sync whose folder was moved. Until now the pause was refused, and the alerts kept coming.
+
+**Restoring**
+- The restore script looks at every job's folders first. It brings back what's missing (also in the other direction for a sync), or
+  leaves the job paused. It's safe after a power cut, and running it again goes on where it was.
+- A file that was a link into your dotfiles stays a link when it's put back.
+- Find a File can put a file back into its original place when the whole folder was deleted.
+- Kopia backups are listed in your own time, not UTC, so "the one from before the mistake" really is.
+- A scan for existing backups says when it couldn't read everything. Until now it showed what it found as if that were all.
+- Kopia's "Restore Whole Snapshot" says it's one folder, and names the job's others.
+
+**Secrets**
+- A login with `@` in its password no longer shows in logs and alerts; addresses in menus and lists never show a login.
+- Config backups made "without passwords" leave out every password, also in scripts, crontab lines and plugins' logins, and name what
+  couldn't be checked.
+- What root may use from an rclone config is checked against a list of safe settings before root runs.
+
+**Also new**
+- An **Advanced** button for syncs and restic jobs, with a safe choice already picked: a mirror stops when it would delete more than half
+  the files; kept copies on a full disk go oldest first; a held sync reminds you every week; "keep it until I release it".
+- rsync and tar can keep hard links, ACLs and extended attributes (on for new jobs between Linux disks).
+- The warning about far more changed files than usual works again after the computer's clock was wrong.
+- A storage limit warning is sent again the next day if nobody could get it.
+- If a job has almost stopped moving, you get a message. The job goes on, unless it's a restic that's completely frozen.
+- The daily disk check reads ext4's own error count, which can show a failing disk or cable before files are lost.
+- Folder names with brackets, like `Batman [#404]`, are shown whole, also where you confirm a deletion.
+- The recovery scorecard knows a USB disk you put away after the backup is another disk.
+- **Find Backups on Selected Remote** no longer closes the app on a slow computer.
+- Merging and splitting jobs say what stops being kept or checked before you agree.
+
+**Add-ons** (update them under 🧩 Plugins): Docker / Podman 14, Backrest importer 14, WireGuard 13 and others. See `modules/CHANGES.md`.
+
+Tested in a virtual computer whose power was cut, whose drives were pulled out or filled up, and whose network was cut off, in the
+middle of backups and syncs, more than a hundred times. After each time every file was compared. That's how several of the mistakes above were found.
+
+Also tested on Fedora 45 (restic 0.19, Borg 1.4, Kopia 0.23) as a full restore onto a new computer: every job back, every file the same.
+
 ### 2026.12.16.1
 
 **Please update. This release fixes mistakes that could lose files or lock you out.** Every part of the program was read line by line
@@ -488,27 +584,6 @@ root-only on purpose) couldn't be read, and every night ended "made, but files w
 **Version numbers carry the real date again:** `2026.12.15.1` is the first release of December 15 (the date part had
 stayed `2026.12.10` since the 10th). Same shape as before, so every installed copy still sees it as newer and shows
 these notes. Versions are git tags; GitHub releases only for milestones.
-
-### 2026.12.10.254
-
-**Add-ons have their own versions.** A fix to an add-on (Docker / Podman, firewall, WireGuard, the monitors, the disk
-tools…) now ships as that add-on's new version — not as a new backupmanager.
-- **⬆ Check for Updates** lists add-on updates separately ("🧩 Docker/Podman 2 → 3", with what's new) and **🧩 Update
-  Add-ons** takes them; they're used from the next start.
-- **Every add-on file is still checked before it's used:** the version this backupmanager was released with (built
-  in — offline and first installs), or a newer one checked against the add-on list in the repository and, when you
-  trust a signing key (🔏 Signed Updates), against the signed checksums. One that needs a newer backupmanager isn't
-  offered. How it works: [docs/ADDONS.md](docs/ADDONS.md).
-- **GitHub:** every version is published as a pre-release; milestones become full releases (the repo's "Latest
-  release").
-- Made safe before release (an independent review): an add-on list next to the script counts only in a real git
-  checkout whose folder, list and add-on files are yours alone — a backupmanager.py downloaded into a shared folder
-  like /tmp can never be made to load another account's add-on code; an add-on changed together with a new app
-  version is never offered to older apps (it may use what's new); odd values in a list never crash the start-up.
-- The security check's note on an unencrypted rclone.conf no longer suggests encrypting it stops programs running as
-  you: with the password stored for jobs that run on their own, it doesn't — it protects copies that leave the
-  computer.
-- Tests: the guide's new app test no longer needs restic installed (it failed only on CI's Python-version runs).
 <!-- recent-changes:end -->
 
 ## License

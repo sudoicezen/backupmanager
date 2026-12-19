@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.16.1.
+Last updated for version 2026.12.20.1.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -28,8 +28,9 @@ Together that's about **15 minutes of test jobs per push**. GitHub's records for
 | Part | Count | Examples |
 | --- | --- | --- |
 | Screen and logic tests (`tests/test_screens.py`) | 320 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
-| Real runs (`tests/test_real_runs.py`) | 158 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
-| Root checks (`tools/root-checks.sh`) | 39 checks | replication on real ZFS (incremental, resume, bookmarks, protected history); Btrfs snapshots; root jobs never reading your home folder |
+| Real runs (`tests/test_real_runs.py`) | 176 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
+| The other test files (67 of them) | 1154 | each area on its own: syncs, restores, add-ons, power cuts, odd folder names |
+| Root checks (`tools/root-checks.sh`) | 101 checks | replication on real ZFS (incremental, resume, bookmarks, protected history); Btrfs snapshots; root jobs never reading your home folder |
 | Immich check (`tools/immich-check.sh`) | 10 checks | the add-on's dump step and the app's own restore, against Immich's real Postgres image |
 | Job fingerprint (`tests/test_job_fingerprint.py`) | 1 | any change to the job files the app writes must come with a settings-format bump or a reason in the changelog |
 
@@ -43,6 +44,20 @@ Debian, Fedora, Arch and others). It's run by hand before bigger releases, not o
 
 The restore drill (2026-12-16): the standalone restore script was run whole on blank Fedora 44 and Ubuntu 24.04 machines, with 22 jobs of every shape (root's too),
 and every file was compared afterwards: see docs/REVIEW-2026-12-15.md. Run by hand when that script changes.
+
+### Breaking things on purpose (December 2026)
+
+A virtual computer with about 22 jobs of every kind, two backup drives and a small cloud of its own. Something is broken in the middle of a
+run, the computer is started again, every job runs once more, and then every file and every backup is compared. Run by hand before bigger releases.
+
+| What was done | What it found (all fixed in 2026.12.20.1) |
+|---|---|
+| Power cut, drive pulled out, or both | a copy that looked whole but wasn't; a lock left behind by restic's clean-up |
+| A backup drive, or the computer's own disk, that's full or fills up meanwhile | Borg finished a broken backup with a warning; restic failed, or froze for ever |
+| The network gone for seconds, minutes or for good | a half-sent file on a cloud won over the whole one in a two-way sync |
+| A cloud mounted as a folder, and the power cut while it uploads | a two-way sync took every file for changed |
+| Sleep and a jumping clock | nothing |
+| Bytes changed inside finished backups, 120 times | the checks noticed 112; the other 8 harmed no file |
 
 ## The test campaign (December 2026)
 

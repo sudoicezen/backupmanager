@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.16.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.20.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -10952,6 +10952,41 @@ bm_lists_back() {   # two ways: rclone saves its lists before what it copied is 
     rm -f -- "$BISYNC_MARKER"
     log_msg "The two-way sync's lists from before the run that was cut off aren't there: both sides are compared afresh (nothing is deleted)"
 }
+bm_stumps() {   # two ways with a cloud or server only rclone reaches: an upload the last run couldn't finish (the line went dead, rclone was ended)
+    # can leave its first part there under the file's own name, dated now. "The newer one wins" then put that stump over the whole file here
+    # (which was kept as .conflict1). Such a file - smaller, not older, changed here since the last good run, and exactly the beginning of
+    # the one here - is sent again before anything is compared. 0: go on; 1: couldn't (tried again by the next run)
+    local L R N S CT LIST_OPTS
+    [[ "$SYNC_MODE" == bisync && -e "$UNSENT" ]] || return 0
+    if [[ "$SOURCE" == /* && "$DEST" != /* ]]; then L="${SOURCE%/}" R="$DEST"; elif [[ "$DEST" == /* && "$SOURCE" != /* ]]; then L="${DEST%/}" R="$SOURCE"; else return 0; fi
+    bm_both_there once || return 0      # (the run says so itself; the note stays)
+    CT=$(mktemp -d) || { log_msg "ERROR: no room for temporary files"; return 1; }
+    if ! bm_into "$CT/here" out rclone lsf -R --files-only --format stp --separator $'\t' "$L" "${OPTS[@]}" || \
+       ! bm_into "$CT/there" out rclone lsf -R --files-only --format stp --separator $'\t' "$R" "${OPTS[@]}" || \
+       ! { if [[ -f "$BISYNC_MARKER" ]]; then find "$L/" -type f -newerct "@$(( $(stat -c %Y -- "$BISYNC_MARKER") - 3600 ))" -printf '%P\n'; else cut -f3- "$CT/here"; fi > "$CT/new" 2>/dev/null; [[ -e "$CT/new" ]]; } || \
+       ! LC_ALL=C awk -F'\t' '{ n = substr($0, length($1) + length($2) + 3) } FILENAME == ARGV[1] { new[$0] = 1; next }
+            FILENAME == ARGV[2] { if (n in new) { size[n] = $1; at[n] = $2 } next }
+            (n in size) && $1 + 0 < size[n] + 0 && $2 >= at[n] { print $1 "\t" n }' "$CT/new" "$CT/here" "$CT/there" > "$CT/maybe"; then
+        log_msg "Couldn't look for half-sent files on $R after a run that didn't finish"; rm -rf -- "$CT"; return 1
+    fi
+    : > "$CT/fix"
+    while IFS=$'\t' read -r S N; do
+        if [[ "$S" != 0 ]]; then
+            rclone cat "${R%/}$([[ "$R" == *: ]] || echo /)$N" 2>/dev/null </dev/null | cmp -s -n "$S" -- - "$L/$N"
+            [[ "${PIPESTATUS[*]}" == "0 0" ]] || continue      # (something else than its beginning, or it can't be read: both versions stay, as ever)
+        fi
+        printf '%s\n' "$N" >> "$CT/fix"
+    done < "$CT/maybe"
+    if [[ -s "$CT/fix" ]]; then
+        bm_list_opts; N=$(grep -c '' "$CT/fix")
+        if ! rclone copy "$L" "$R" "${LIST_OPTS[@]}" --retries=3 --files-from-raw "$CT/fix" --ignore-times --log-file="$CT/e"; then
+            log_msg "ERROR: $N half-sent file(s) on $R couldn't be sent again: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
+            rm -rf -- "$CT"; return 1
+        fi
+        log_msg "$N file(s) had only half arrived on $R when an earlier run stopped, and were sent again: $(head -n 10 "$CT/fix" | paste -sd ',' | cut -c1-400)"
+    fi
+    rm -rf -- "$CT"; return 0
+}
 bm_cut_names() { head -n 10 < "$1"; }
 bm_after_cut() {   # before a run does anything: what a run that was cut off may have damaged is put right.
     # 0: go on; 1: couldn't, and nothing may be synced; 7: you decide (CUT_N files, named in the log)
@@ -11633,7 +11668,7 @@ bm_bisync() {
 }
 bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one really ran), only while both sides are there
     if ! bm_both_there; then BM_SEG=$(( $(wc -l < "$RUN_LOG" 2>/dev/null || echo 0) + 1 )); return 108; fi
-    BM_RAN=1; bm_note_begin
+    BM_RAN=1; bm_note_begin; [[ -e "$UNSENT" ]] || { : > "$UNSENT"; give_back "$UNSENT"; }
     bm_bisync "$SOURCE" "$DEST" "${OPTS[@]}" "${BOPTS[@]}" "$@" --log-file="$RUN_LOG"
 }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
@@ -12400,6 +12435,7 @@ sync_worker() {
         local RCO=(--rc --rc-addr="127.0.0.1:${RC_PORT}")
         local RUN_LOG EXIT_CODE=0 BM_RAN=0 BM_WROTE=0 MYNOTE=0 CUT_FAILED=0 CUT_N=0 SIDE_GONE="" SIDE_N=0 SIDE_RC=0 SIDE_WHY=""
         local WNOTE="${STATUS_FILE%.last}.writing.${PAIR_HASH:0:12}"     # (there while what a run wrote isn't surely on the disk)
+        local UNSENT="${STATUS_FILE%.last}.unsent.${PAIR_HASH:0:12}"      # (two ways: there until a run went well, see bm_stumps)
         local DEL_CAP=""     # (how many deletions this run may do: from its own count, see bm_del_cap)
         RUN_LOG=$(mktemp)
         # a hold ("more deletions than allowed", "everything deleted on one side", "too many deletes") is about the
@@ -12557,6 +12593,7 @@ sync_worker() {
                    "${OWN_EXCL[@]}" "${NETX[@]}" "${SKIP_EXCL[@]}")
         # (first of all — before old kept copies go, anything is counted or compared: what a power cut damaged, from the good side)
         local CRC=0; bm_after_cut || CRC=$?
+        (( CRC )) || bm_stumps || CRC=$?
         if (( CRC )); then
             if (( CRC == 7 )); then
                 hold "cutoff $CUT_N" "$CUT_N file(s) differ between $SOURCE and $DEST after a run that was cut off (a power cut?), although their date is the same - nothing was synced, so a damaged one can't replace the good one. Their names are above: open them on both sides and copy the good one over the other, or approve it in backupmanager to leave them as they are."
@@ -13019,7 +13056,7 @@ sync_worker() {
             bm_put_back "${KD1:-}" "$SOURCE" "$BISYNC_MARKER.older.1"; bm_put_back "${KD2:-}" "$DEST" "$BISYNC_MARKER.older.2"
             bm_run_end
             if [ $EXIT_CODE -eq 0 ]; then
-                rm -f -- "$BISYNC_MARKER.older.1" "$BISYNC_MARKER.older.2"
+                rm -f -- "$BISYNC_MARKER.older.1" "$BISYNC_MARKER.older.2" "$UNSENT"
                 bm_save_lists
                 rm -f "${STATUS_FILE%.last}.emptied"
                 printf '%s' "$FILTER_SIG" > "$BISYNC_MARKER"
@@ -15600,7 +15637,7 @@ def take_down_sync_job(state: dict, job: dict) -> tuple[bool, list[str]]:
     # over. (a side being brought back, ".bringing", and a run that was cut off, ".writing", stay: the next run on these folders
     # has to finish that)
     if not rm_sync_files(job, sync_status_files(job, "last", "last.next", "ok", "emptied", "held.*", "asked.*", "mostly.*",
-                                                "@.tempnames", "@.symlinks", "clock.*", "waits") + sync_baselines(state, job)):
+                                                "@.tempnames", "@.symlinks", "clock.*", "waits", "unsent.*") + sync_baselines(state, job)):
         notes.append("⚠️ what its runs wrote down (last run, questions) couldn't all be removed")
     return True, notes
 
@@ -30516,7 +30553,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "4c4ac616c5662152539df65eceecda88ec9a3ac985087acf181fd0e4fe6f04e8", "requires": [], "view": "",
+                         "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -30526,46 +30563,46 @@ MODULE_INDEX: dict[str, dict] = {
     # script's own namespace and adds its page methods to the app. Its pages' layout stays here, so they show an
     # "install the module" button until it's loaded.
     "vmlab": {"title": "Recovery rehearsal", "file": "vmlab.py",
-              "sha256": "07eec4d534667cec0c6d02f3b86a3c46b9dbdc529a016d73bd89debd72591284", "requires": [], "view": "",
+              "sha256": "77efba0fa5009f4088bc72f0b0387b8f48790ee51d231b5f71d9513c0359ba68", "requires": [], "view": "",
               "kind": "namespace", "plugins": ["rehearsal"],
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "25e10706e00733e3bb47e13c2534a5d9ec6e6164c05a77144292f3c9be302a3c", "requires": [],
+                  "sha256": "50fe30467bc37b6755e50c46ec8b575596d7afa5c4cfd507f92773752d5d1271", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
                            "keep running without it — they're plain wg-quick configs."},
     "firewall": {"title": "Firewall", "file": "firewall.py",
-                 "sha256": "563e94f144e65adb3cfbdb7ce01f347eb2186c29350f68339b97df092beaeb77", "requires": [],
+                 "sha256": "f28c7aa06e215de9a24921b5a1423732b8c6307e031efdcb30f801198fb80775", "requires": [],
                  "view": "", "kind": "namespace", "plugins": ["firewall"],
                  "about": "See which firewall is active and its rules, turn ufw on or off, allow or close ports — "
                           "every change saves the current rules first, and over SSH undoes itself after "
                           "3 minutes unless you keep it. Rules you've already set keep working without it."},
     "sharing": {"title": "Sharing", "file": "sharing.py",
-                "sha256": "d11b23500a4bb8fb7bb6197ae81224d6348a77f803807c4d912fad31f281cacb", "requires": [],
+                "sha256": "c796fb53ff98941734677a814f9f9946da71089b3feb81d32d397417d25b5d45", "requires": [],
                 "view": "", "kind": "namespace", "plugins": ["shares"],
                 "about": "Share folders from this computer with Windows, macOS and Linux (Samba) or other Linux "
                          "machines (NFS) — with the firewall and SELinux steps shown first. Shares you've already "
                          "set up keep working without it; mounting a share from another computer is built in."},
     "backrestimport": {"title": "Backrest importer", "file": "backrestimport.py",
-                       "sha256": "212e49ecb15bdb88b6e41b3d86a8d17b0f86f25a2c46decbf9872f16843926fa", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
+                       "sha256": "98ef2982f15b341a3babc16fc7f8a0ea0c7ac8bc91b04d3d2ef7fff939e32b9f", "requires": [], "view": "", "kind": "namespace", "plugins": ["backrestimport"],
                        "about": "Move your Backrest plans here: finds Backrest's container or reads its config.json, maps "
                                 "its folders and continues the same repositories and snapshot history — nothing is "
                                 "uploaded again. Plans you've already moved keep running without it."},
     "disktools": {"title": "Disk tools", "file": "disktools.py",
-                  "sha256": "bdbf702f779cc9c778c207d14cef0d8ac785b50c738507d644399926da4cbaf3", "requires": [],
+                  "sha256": "fd8986e87235a822781dc1a8677030a4c0b811c3caf4252aecb1684af460c31b", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["disktools"],
                   "about": "Partitioning (guided layouts, partition tables, adding and deleting partitions), Wipe and "
                            "NUKE (zero a whole drive). Format, the terminal partition editor and the bootable USB stay "
                            "in backupmanager itself, so a new disk can be prepared offline during a recovery."},
     "remotehealth": {"title": "Remote health monitor", "file": "remotehealth.py",
-                     "sha256": "b4636326e792e6a55e97789a9bdab0631f47d3d9f6365a2cac7ec5baab53768c", "requires": [],
+                     "sha256": "b3be02bbf94dedc3513eb6788baf7e0f8b60822a5c50e5cf5d1455fc5d6ab9b3", "requires": [],
                      "view": "", "kind": "namespace", "plugins": ["health"],
                      "about": "Live CPU, memory, disk, network and GPU use of your other computers over SSH, while its "
                               "page is open. Nothing is installed on them; nothing runs in the background."},
     "uptime": {"title": "Uptime monitor", "file": "uptime.py",
-               "sha256": "cf0c59cb91853c279b8be96a8f6ffa08e75c40457438daaff60d33c6f56f897c", "requires": [], "view": "",
+               "sha256": "bfe1f76bab1579b1d88a3fd21e71b8750f456c4b6b847b3b5b2a469870cdba3d", "requires": [], "view": "",
                "kind": "namespace", "plugins": ["uptime"],
                "about": "Checks containers, VMs, services, hosts and web pages every minute and alerts you when one "
                         "stays down; an optional status web page. Its timer runs this file from your computer — "
@@ -30577,7 +30614,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 10, "docker": 1, "podman": 1, "vmlab": 4, "wireguard": 7, "firewall": 2, "sharing": 4, "backrestimport": 8, "disktools": 5, "remotehealth": 1, "uptime": 2}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 14, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 13, "firewall": 5, "sharing": 8, "backrestimport": 14, "disktools": 7, "remotehealth": 3, "uptime": 6}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

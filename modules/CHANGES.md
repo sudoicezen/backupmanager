@@ -5,15 +5,15 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
-- **14** (not released yet) — a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say "nothing was done" while it goes on.
-- **13** (not released yet) — 🕘 Earlier Versions lists only the versions of the files open in the editor (an override file's
+- **14** (2026-12-20) — a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say "nothing was done" while it goes on.
+- **13** (2026-12-20) — 🕘 Earlier Versions lists only the versions of the files open in the editor (an override file's
   version was loaded over compose.yaml); ♻ Restore of a stack that's down asks about an override file next to it first, as ▶ Up does.
-- **12** (not released yet) — Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones.
-- **11** (not released yet) — a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know.
-- **10** (not released yet) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder
+- **12** (2026-12-20) — Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones.
+- **11** (2026-12-20) — a new stack never replaces an existing .env; a compose override file and the project name in .env count; Up asks about an override it did not know.
+- **10** (2026-12-20) — all of a stack's compose files are used, also ones outside its folder; stacks sharing a folder
   are safe from each other's delete and move; unnamed volumes are data; a volume is restored only from its own data, and
   what was in it is kept; deleting stops when the copy or taking it down failed.
-- **9** (not released yet) — deleting a stack's folder never goes into a disk or share mounted inside it.
+- **9** (2026-12-20) — deleting a stack's folder never goes into a disk or share mounted inside it.
 - **8** (2026-12-15) — the Podman page works with podman-compose (it has no --project-directory:
   run from the stack's folder; its relative compose file names are read as full paths); a move whose steps failed is
   put back at once.
@@ -43,40 +43,40 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Firewall (`firewall`)
 
-- **5** (not released yet) — the automatic undo's files are whole and on the disk before they count.
-- **4** (not released yet) — ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named.
-- **3** (not released yet) — ufw: changing an open port to deny, reject or limit really changes it.
-- **2** (not released yet) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
+- **5** (2026-12-20) — the automatic undo's files are whole and on the disk before they count.
+- **4** (2026-12-20) — ufw rules are placed by what is in front of them, counted again right before the change; a rule that can't be placed is named.
+- **3** (2026-12-20) — ufw: changing an open port to deny, reject or limit really changes it.
+- **2** (2026-12-20) — the automatic undo of a change made over SSH puts the old rules back for real (ufw that was on,
   iptables that had none), also after a restart, and says "back" only when that worked.
 
 ## Other add-ons
 
-- **Partitioning & Secure Wipe 5** (not released yet) — A USB drive over 2 TiB gets a partition table that can hold it.
-- **Sharing 4** (not released yet) — Folders with your keys in them (~/.ssh, ~/.config, your home folder) can't be shared anonymously, over NFS either.
-- **Recovery rehearsal 4** (not released yet) — Each app gets only its own database dump, and "Everything came back" is said only when every restore and check worked.
-- **Backrest importer 8** (not released yet) — Freshly imported plans can be converted to a normal job; "every 22 days" schedules keep running.
+- **Partitioning & Secure Wipe 5** (2026-12-20) — A USB drive over 2 TiB gets a partition table that can hold it.
+- **Sharing 4** (2026-12-20) — Folders with your keys in them (~/.ssh, ~/.config, your home folder) can't be shared anonymously, over NFS either.
+- **Recovery rehearsal 4** (2026-12-20) — Each app gets only its own database dump, and "Everything came back" is said only when every restore and check worked.
+- **Backrest importer 8** (2026-12-20) — Freshly imported plans can be converted to a normal job; "every 22 days" schedules keep running.
 docker, podman, vmlab, wireguard, firewall, sharing, backrestimport, disktools, remotehealth, uptime: **1** — the
 versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
-- **8** (not released yet) — a folder or description with the word "error" in it can be shared; what the firewall box does when no network is given is said as it is.
-- **7** (not released yet) — Samba's settings are copied for root to install in a file only you can read (it was readable by everyone); smb.conf keeps its own permissions (it was put back readable by everyone); a cancelled "Stop sharing?" leaves no copy behind (Samba and NFS).
-- **6** (not released yet) — a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner.
-- **5** (not released yet) — share and export files that are not plain text are read and kept as they are.
+- **8** (2026-12-20) — a folder or description with the word "error" in it can be shared; what the firewall box does when no network is given is said as it is.
+- **7** (2026-12-20) — Samba's settings are copied for root to install in a file only you can read (it was readable by everyone); smb.conf keeps its own permissions (it was put back readable by everyone); a cancelled "Stop sharing?" leaves no copy behind (Samba and NFS).
+- **6** (2026-12-20) — a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner.
+- **5** (2026-12-20) — share and export files that are not plain text are read and kept as they are.
 - **3** (2026-12-15) — anonymous access never acts as root: a root-owned folder's guests (Samba)
   and clients (NFS) act as nobody (before, every client was root there).
 - **2** (2026-12-15) — shares made here were listed twice (the second as "other (smb.conf)").
 
 ## Backrest importer (`backrestimport`)
 
-- **14** (not released yet) — after an import where a plan failed, only the plans that moved are named to turn off in Backrest, and the failed ones are said to stay on; "every 18 hours" (or any step that doesn't fit a day) runs every 12 hours (the nearest even step, more often) and says so — it ran at 00:00 and 18:00.
-- **13** (not released yet) — a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over.
-- **12** (not released yet) — a converted job's password is on the disk before the plan is switched off.
-- **11** (not released yet) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.
-- **10** (not released yet) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.
-- **9** (not released yet) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
-- **7** (not released yet) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
+- **14** (2026-12-20) — after an import where a plan failed, only the plans that moved are named to turn off in Backrest, and the failed ones are said to stay on; "every 18 hours" (or any step that doesn't fit a day) runs every 12 hours (the nearest even step, more often) and says so — it ran at 00:00 and 18:00.
+- **13** (2026-12-20) — a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over.
+- **12** (2026-12-20) — a converted job's password is on the disk before the plan is switched off.
+- **11** (2026-12-20) — a plan whose old password couldn't be read is not called put back; a Docker that doesn't answer is said.
+- **10** (2026-12-20) — Convert to a Normal Job carries over the steps and limits and can be repeated after a cut-off.
+- **9** (2026-12-20) — a folder mounted inside another is backed up too; importing again keeps the folders you added; logins stay out of its windows.
+- **7** (2026-12-20) — a conversion to a normal job that's cut off half-way is said by the Setup Doctor (the plan's
   timer was already off, so nothing backed its folders up).
 - **6** (2026-12-15) — uses the app's own number reader instead of a copy with the same name
   (while the add-on was on, the copy replaced the app's everywhere; they read numbers the same way).
@@ -92,11 +92,11 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
-- **9** (not released yet) — a database's emptied folder keeps its owner; works on computers whose language isn't English.
-- **8** (not released yet) — the restore command in the rehearsal's guide names the repository itself: `sudo -E` isn't known to newer Ubuntu's sudo.
-- **7** (not released yet) — the monthly rehearsal's timer survives a power cut right after it was made.
-- **6** (not released yet) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
-- **5** (not released yet) — the rehearsal: fixes from the review of 2026-12-16.
+- **9** (2026-12-20) — a database's emptied folder keeps its owner; works on computers whose language isn't English.
+- **8** (2026-12-20) — the restore command in the rehearsal's guide names the repository itself: `sudo -E` isn't known to newer Ubuntu's sudo.
+- **7** (2026-12-20) — the monthly rehearsal's timer survives a power cut right after it was made.
+- **6** (2026-12-20) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
+- **5** (2026-12-20) — the rehearsal: fixes from the review of 2026-12-16.
 - **3** (2026-12-15) — ending or removing a rehearsal names what couldn't be removed (restored
   files, a disk) and keeps it listed; the monthly run's report says so.
 - **2** (2026-12-15) — two rehearsals whose names come out the same (`bmdr-<name>`, cut to 24
@@ -106,9 +106,9 @@ versions in backupmanager 2026.12.10.254.
 
 ## Disk tools (`disktools`)
 
-- **7** (not released yet) — an extended partition shows what is inside it, and is protected like it.
-- **6** (not released yet) — drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again.
-- **4** (not released yet) — Delete Partition takes the partition's number from the kernel, not from its name.
+- **7** (2026-12-20) — an extended partition shows what is inside it, and is protected like it.
+- **6** (2026-12-20) — drives and their fstab lines are matched more strictly; a changed or busy drive is asked about again.
+- **4** (2026-12-20) — Delete Partition takes the partition's number from the kernel, not from its name.
 - **3** (2026-12-15) — the same-drive check is part of every drive-writing step (no tool can miss
   it); Add a Partition formats only the single partition it made.
 - **2** (2026-12-15) — New Partition Table, Guided Partitioning and Delete Partition check right
@@ -116,13 +116,13 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
-- **13** (not released yet) — a found tunnel that was started or stopped shows it after a refresh.
-- **12** (not released yet) — re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key.
-- **11** (not released yet) — a config is on the disk before it takes the old one's place, here and on the other computer.
-- **10** (not released yet) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
-- **9** (not released yet) — a tunnel of any name is told from your local network.
-- **8** (not released yet) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
-- **7** (not released yet) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing
+- **13** (2026-12-20) — a found tunnel that was started or stopped shows it after a refresh.
+- **12** (2026-12-20) — re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key.
+- **11** (2026-12-20) — a config is on the disk before it takes the old one's place, here and on the other computer.
+- **10** (2026-12-20) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
+- **9** (2026-12-20) — a tunnel of any name is told from your local network.
+- **8** (2026-12-20) — importing a tunnel asks before it routes; a deploy says when the running tunnel keeps the old key.
+- **7** (2026-12-20) — 📥 Import works (it showed the private key on the screen as the error); "only these users" routing
   comes up; a deploy never replaces the host's own config, nor sends a network it is on itself into the tunnel; a new tunnel
   never overwrites a config that's there.
 - **6** (2026-12-15) — setting a host up again through its own tunnel no longer cuts it off: what was installed is
@@ -139,12 +139,12 @@ versions in backupmanager 2026.12.10.254.
 
 ## Remote health (`remotehealth`)
 
-- **3** (not released yet) — a mounted ISO image or DVD isn't a full disk.
-- **2** (not released yet) — a changed host key is said, not "needs a key login".
+- **3** (2026-12-20) — a mounted ISO image or DVD isn't a full disk.
+- **2** (2026-12-20) — a changed host key is said, not "needs a key login".
 
 ## Uptime monitor (`uptime`)
 
-- **6** (not released yet) — the status page's address is right on a computer without the hostname program.
-- **5** (not released yet) — time asleep or switched off doesn't count as down; paused monitors aren't counted as down.
-- **4** (not released yet) — the status page's timer survives a power cut right after it was made.
-- **3** (not released yet) — checks and the status page: fixes from the review of 2026-12-16.
+- **6** (2026-12-20) — the status page's address is right on a computer without the hostname program.
+- **5** (2026-12-20) — time asleep or switched off doesn't count as down; paused monitors aren't counted as down.
+- **4** (2026-12-20) — the status page's timer survives a power cut right after it was made.
+- **3** (2026-12-20) — checks and the status page: fixes from the review of 2026-12-16.

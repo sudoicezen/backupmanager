@@ -1,26 +1,26 @@
 {
  "format": 1,
- "core": "2026.12.16.1",
+ "core": "2026.12.20.1",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
    "version": 14,
    "sha256": "98ef2982f15b341a3babc16fc7f8a0ea0c7ac8bc91b04d3d2ef7fff939e32b9f",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so"
   },
   "container_common.py": {
    "id": "container_common",
    "version": 14,
    "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say \"nothing was done\" while it goes on"
   },
   "disktools.py": {
    "id": "disktools",
    "version": 7,
    "sha256": "fd8986e87235a822781dc1a8677030a4c0b811c3caf4252aecb1684af460c31b",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "an extended partition shows what is inside it, and is protected like it"
   },
   "docker.py": {
@@ -34,7 +34,7 @@
    "id": "firewall",
    "version": 5,
    "sha256": "f28c7aa06e215de9a24921b5a1423732b8c6307e031efdcb30f801198fb80775",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "the automatic undo's files are whole and on the disk before they count"
   },
   "podman.py": {
@@ -48,35 +48,35 @@
    "id": "remotehealth",
    "version": 3,
    "sha256": "b3be02bbf94dedc3513eb6788baf7e0f8b60822a5c50e5cf5d1455fc5d6ab9b3",
-   "core_min": "2026.12.10.254",
+   "core_min": "2026.12.20.1",
    "notes": "a mounted ISO image or DVD isn't a full disk"
   },
   "sharing.py": {
    "id": "sharing",
    "version": 8,
    "sha256": "c796fb53ff98941734677a814f9f9946da71089b3feb81d32d397417d25b5d45",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "a folder or description with the word \"error\" in it can be shared; what the firewall box does when no network is given is said as it is"
   },
   "uptime.py": {
    "id": "uptime",
    "version": 6,
    "sha256": "bfe1f76bab1579b1d88a3fd21e71b8750f456c4b6b847b3b5b2a469870cdba3d",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "the status page's address is right on a computer without the hostname program"
   },
   "vmlab.py": {
    "id": "vmlab",
    "version": 9,
    "sha256": "77efba0fa5009f4088bc72f0b0387b8f48790ee51d231b5f71d9513c0359ba68",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "a database's emptied folder keeps its owner; works on computers whose language isn't English"
   },
   "wireguard.py": {
    "id": "wireguard",
    "version": 13,
    "sha256": "50fe30467bc37b6755e50c46ec8b575596d7afa5c4cfd507f92773752d5d1271",
-   "core_min": "2026.12.16.1",
+   "core_min": "2026.12.20.1",
    "notes": "a found tunnel that was started or stopped shows it after a refresh"
   }
  }

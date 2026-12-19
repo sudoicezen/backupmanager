@@ -601,7 +601,11 @@ def test_a_damaged_borg_cache_is_set_aside(tmp_path, monkeypatch, lost, what):
     time.sleep(1.1)
     r = run()
     assert r.returncode == 0, r.stdout + r.stderr
-    assert bool(list(cache.parent.glob("*.damaged-*"))) == (lost != "files") and "Unreachable" not in r.stdout
+    aside, own = list(cache.parent.glob("*.damaged-*")), what == b"\0" and "chunks" in lost
+    # (own: Borg 1.4.4 makes those anew by itself, older ones crash and it's set aside. Either way the backup has to be whole)
+    assert (own or bool(aside) == (lost != "files")) and "Unreachable" not in r.stdout
+    c = subprocess.run(["borg", "check", "--verify-data", str(tmp_path / "repo")], capture_output=True, text=True, env={**env, "BORG_PASSPHRASE": "pw"})
+    assert c.returncode == 0, c.stdout + c.stderr
     n = subprocess.run(["borg", "list", "--short", str(tmp_path / "repo")], capture_output=True, text=True, env={**env, "BORG_PASSPHRASE": "pw"})
     assert len(n.stdout.split()) == 2, n.stdout + n.stderr
     assert all(p.exists() for p in sec)

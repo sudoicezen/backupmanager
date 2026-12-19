@@ -501,6 +501,7 @@ async def test_no_form_ends_the_app_on_a_closed_folder(bm, monkeypatch, shut, tm
     def body(w, app):
         app.state.update(backrest_jobs=[], restic_jobs=[], wg_tunnels=[])
         # WireGuard's import, the folder and the file; go() too, when it was closed in between
+        monkeypatch.setattr(app, "require_dep_ids", lambda *a, **k: True)      # (WireGuard isn't on every computer these run on)
         app._wg_import()
         form, go = w.cb[-1]
         v = {"file": "", "name": "wg9", "start": False, "boot": False}
@@ -532,8 +533,9 @@ async def test_no_form_ends_the_app_on_a_closed_folder(bm, monkeypatch, shut, tm
 def test_you_can_still_read_what_is_made_in_roots_log_folder(tmp_path):
     """The syncs' logs are two folders further down: made after a plan had closed the folder, they couldn't be opened by anyone but root."""
     me = os.getuid()
-    if not me or not shutil.which("setfacl") or subprocess.run(["unshare", "--map-auto", "-rm", "setpriv", "--reuid", str(me), "true"],
-                                                               capture_output=True).returncode:
+    # (in a container it can hang for good; no pipes: the one that hangs keeps them open)
+    if not me or not shutil.which("setfacl") or subprocess.run(["timeout", "-k", "2", "20", "unshare", "--map-auto", "-rm", "setpriv", "--reuid", str(me), "true"],
+                                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         pytest.skip("needs setfacl and spare user ids")
     (tmp_path / "fn.sh").write_text(BM.root_logs_bash())
     r = subprocess.run(["unshare", "--map-auto", "-rm", "bash", "-c", f"""mount -t tmpfs x /mnt || exit 9; . '{tmp_path}/fn.sh'; umask 022; mkdir /mnt/log

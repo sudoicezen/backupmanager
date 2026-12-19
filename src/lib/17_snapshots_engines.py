@@ -1479,11 +1479,14 @@ made_list() {{   # this computer's own list of the archives it made in this dest
     echo "$LOG_DIR/.$PREFIX.made.$(printf '%s' "$DEST" | md5sum | cut -c1-12)"
 }}
 note_made() {{   # note_made NAME → on that list; a full disk: said (an archive that isn't on it is never removed)
+    # Before the archive gets its name: cut off between the two, it was "another computer's" for ever and never removed. A name
+    # on the list without its archive does nothing. Once only: retention counts the lines, and would remove one too many
     local ML; ML=$(made_list)
+    grep -qxF -- "$1" "$ML" 2>/dev/null && return 0
     {{ [[ ! -s "$ML" || -z "$(tail -c 1 -- "$ML")" ]] || echo >> "$ML"; }} 2>/dev/null   # (a line cut off by a full disk: ended first)
-    {{ echo "$1" >> "$ML"; }} 2>/dev/null && return 0
+    {{ echo "$1" >> "$ML"; }} 2>/dev/null && {{ bm_flush_one "$ML" file || log_line "NOTE: $ML isn't safely on the disk ($BM_FLUSH_WHY)"; return 0; }}
     log_line "WARNING: couldn't add $1 to $ML (is its disk full?) - retention won't remove that archive"
-    NOTES+=$'\n'"⚠️ $TARGET_NAME: $1 was made, but couldn't be added to this computer's list of archives (is the disk with $LOG_DIR full?) - it will never be removed automatically: delete it by hand when you no longer need it."
+    NOTES+=$'\n'"⚠️ $TARGET_NAME: $1 couldn't be added to this computer's list of archives (is the disk with $LOG_DIR full?) - it will never be removed automatically: delete it by hand when you no longer need it."
 }}
 list_current() {{ list_archives; }}
 restore_current() {{ fetch_archive "$1" | decrypt_stream "$1" | $(decompressor "$1") | tar -x -p{tar_extra} -C "$2"; }}
@@ -1564,11 +1567,11 @@ backup_current() {{
     if [[ -n "$BUILT_TARGET" ]]; then
         log_line "Copying the archive made for the first destination → $TARGET"
         if [[ "$BUILT_TARGET" == /* ]] && ! is_remote; then
-            BM_FLUSH_WHY=""; cp -- "$BUILT_TARGET" "$TARGET.partial" 2>>"$RUN_LOG" && bm_place "$TARGET.partial" "$TARGET" && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            BM_FLUSH_WHY=""; cp -- "$BUILT_TARGET" "$TARGET.partial" 2>>"$RUN_LOG" && {{ note_made "$NAME"; BM_FLUSH_WHY=""; bm_place "$TARGET.partial" "$TARGET"; }} && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
         elif command -v rclone >/dev/null 2>&1; then
             # (--timeout: how long the server may take to answer after the upload — one archive holds everything)
-            rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && \
-                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ note_made "$NAME"; BACKUP_NOTE="copied $NAME"; return 0; }}
+            rclone copyto --timeout=30m "$BUILT_TARGET" "$TARGET.partial" >>"$RUN_LOG" 2>&1 && note_made "$NAME" && \
+                rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 && {{ BACKUP_NOTE="copied $NAME"; return 0; }}
         fi
         [[ "$BUILT_TARGET" == /* ]] && ! is_remote && [[ -n "$BM_FLUSH_WHY" ]] && log_line "$BM_FLUSH_WHY"
         log_line "Copying failed — making the archive for $DEST from the folders instead."
@@ -1615,6 +1618,7 @@ backup_current() {{
     fi
     # finished: only now under its real name (a run cut off midway leaves a .partial, never a short archive that
     # counts as a kept one — and pushes a good older one out); on disk for real before the rename (a power cut)
+    note_made "$NAME"; BM_FLUSH_WHY=""   # (one this computer made: the only kind its retention removes)
     if is_remote; then
         rclone moveto --timeout=30m "$TARGET.partial" "$TARGET" >>"$RUN_LOG" 2>&1 || {{ log_line "couldn't rename $TARGET.partial"; return 1; }}
     else
@@ -1622,7 +1626,6 @@ backup_current() {{
         bm_place "$TARGET.partial" "$TARGET" 2>>"$RUN_LOG" || {{ log_line "ERROR: the archive isn't safely on the disk: $BM_FLUSH_WHY"; rm -f -- "$TARGET.partial"; return 1; }}
     fi
     [[ -z "$BUILT_TARGET" ]] && BUILT_TARGET="$TARGET"
-    note_made "$NAME"   # (one this computer made: the only kind its retention removes)
     BACKUP_NOTE="created $NAME"
     (( TAR_RC == 1 )) && BACKUP_NOTE="$BACKUP_NOTE ⚠️ (some files changed while archiving)"
     return 0

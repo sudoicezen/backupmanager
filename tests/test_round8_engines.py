@@ -193,6 +193,54 @@ def test_tar_list_of_own_archives_survives_a_full_disk(world):
     assert "couldn't be added to this computer's list" in out and "with warnings" in out
 
 
+def test_a_tar_run_cut_off_at_its_last_step_is_still_cleaned_up(world):
+    """x-interrupted-11: killed between giving the archive its name and noting it as this computer's: it counted as another
+    computer's for ever, and was never removed."""
+    tmp, _src, _pw, job = world
+    dest = tmp / "t"
+    j = job("tar", "r11cut", dest, keep_last=2, compression="none")
+    tars = lambda: sorted(p.name for p in dest.iterdir() if p.name.endswith(".tar"))  # noqa: E731
+    run(j)
+    time.sleep(1.1)
+    script = Path(BM.backup_script_path("tar", "r11cut"))
+    lines = script.read_text().split("\n")
+    at = [i for i, ln in enumerate(lines) if ln.strip().startswith('bm_place "$TARGET.partial" "$TARGET" 2>>')]
+    assert len(at) == 1
+    lines.insert(at[0] + 1, "kill -9 $$")
+    script.write_text("\n".join(lines))
+    assert subprocess.run(["bash", str(script)], capture_output=True, timeout=100).returncode == -9
+    cut = tars()[-1]
+    assert len(tars()) == 2
+    for _ in range(2):
+        time.sleep(1.1)
+        out = run(j)
+    assert len(tars()) == 2 and cut not in tars() and "wasn't made by this computer" not in out
+
+
+def test_an_archive_is_on_tars_list_once(world):
+    """A copy that failed at its last step, then made from the folders: the same name twice would count as two to keep."""
+    tmp, _src, _pw, job = world
+    first, second = tmp / "t1", tmp / "t2"
+    j = job("tar", "r11two", first, keep_last=2, compression="none", extra_repos=[{"repo": str(second)}])
+    second.mkdir()
+    assert BM.generate_engine_backup_files(j, {"backup_jobs": [j]})[0]
+    script = Path(BM.backup_script_path("tar", "r11two"))
+    t = script.read_text()
+    a = 'bm_place "$TARGET.partial" "$TARGET"; }'
+    assert t.count(a) == 1
+    script.write_text(t.replace(a, "false; }"))        # (the second destination's copy fails right there, each time)
+    for _ in range(3):
+        r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=100)
+        assert r.returncode == 0 and "Copying failed" in r.stdout + r.stderr, r.stdout[-2000:]
+        time.sleep(1.1)
+    for d in (first, second):
+        assert len([p for p in d.iterdir() if p.name.endswith(".tar")]) == 2, d
+    for ml in BM.backup_logs_dir("tar").glob(".r11two.made.*"):
+        if not ml.name.endswith((".said", ".partial")):
+            names = ml.read_text().split()
+            assert len(names) == len(set(names))
+
+
 def test_borg_leaves_out_the_jobs_other_repositories(world):
     """engines-10: a repository inside the backed-up folder was saved whole into the job's other one, every run."""
     needs("borg")

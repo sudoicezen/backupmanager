@@ -23,7 +23,7 @@
   "scripts/restic-backup-fp-sample.excludes": "e3b0c44298fc1c14",
   "scripts/restic-backup-fp-sample.sh": "33c522fec542cef5",
   "scripts/restic-backup-fp-sample.sources": "4247c70bf2fb6796",
-  "scripts/tar-backup-fp-sample-tar.sh": "66f281ddcd553118",
+  "scripts/tar-backup-fp-sample-tar.sh": "730760c58f0ff4ef",
   "snapshot-btrfs": "b501be8e26310c00",
   "snapshot-zfs": "b26f21e7c2d3ba1e",
   "sync-cron-root": "856734bf728fd37d",

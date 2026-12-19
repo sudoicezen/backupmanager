@@ -634,10 +634,13 @@ export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
 AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
-{SFTP_KEEPALIVE_BASH}{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
+{SFTP_KEEPALIVE_BASH}
+{RESTIC_CACHE_ROOM_BASH}
+{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
   esac
+  if [[ " ${{FLAGS[*]}} " != *" --cache-dir"* ]] && bm_cache_full; then FLAGS+=(--no-cache); fi
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
 {outbox_bash("backrest", job['name'], "Backrest plan")}
@@ -784,6 +787,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$BM_D"; GONE=(); LINKAWAY=(); LINKSAY=()
     WHERE="$PLAN → $(repo_show)"
+    [[ " ${{FLAGS[*]}} " == *" --no-cache "* ]] && echo "{RESTIC_NO_CACHE_SAY}"
     [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"

@@ -322,3 +322,48 @@ def test_copy_again_finds_a_host_with_an_ipv6_address(monkeypatch):
         app._handle_scp_button("btn-scp-again")
         assert went and not said
     _in_app(check)
+
+
+# ----- the computer's own disk is full -----
+@pytest.mark.parametrize("left,no_cache", [(1000, True), (900_000, False)])
+def test_restic_backs_up_when_this_computers_own_disk_is_full(monkeypatch, tmp_path, left, no_cache):
+    """Torture test 2026-12-19: no room for restic's cache, and backups to a drive with plenty of room failed, or hung for ever."""
+    import shutil
+    if not shutil.which("restic"):
+        pytest.skip("restic isn't installed")
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    src, repo, shim, pw = tmp_path / "data", tmp_path / "repo", tmp_path / "bin", tmp_path / "pw"
+    src.mkdir()
+    shim.mkdir()
+    (src / "a.txt").write_text("hello")
+    assert BM.ensure_sync_marker(str(src))[0]
+    pw.write_text("test-password\n")
+    pw.chmod(0o600)
+    asked = tmp_path / "asked"
+    for name, body in (("df", f'case "$*" in "-Pk -- "*) echo H; echo "x 1 1 {left} 99% /" ;; *) exec {shutil.which("df")} "$@" ;; esac'),
+                       ("restic", f'echo "$*" >> {asked}; exec {shutil.which("restic")} "$@"')):
+        (shim / name).write_text(f"#!/bin/bash\n{body}\n")
+        (shim / name).chmod(0o755)
+    job = {"name": f"fulldisk{left}", "source": str(src), "sources": [str(src)], "password_file": str(pw), "repo": str(repo),
+           "keep_daily": 7, "keep_weekly": 4, "keep_monthly": 6, "schedule": "daily"}
+    ok, msg = BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
+    assert ok, msg
+    r = subprocess.run(["bash", str(BM.SCRIPTS_DIR / f"restic-backup-fulldisk{left}.sh")], capture_output=True, text=True, timeout=300,
+                       env={**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"})
+    assert r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+    runs = [ln for ln in asked.read_text().splitlines() if " backup " in f" {ln} " and "--files-from-verbatim" in ln]
+    assert runs and all(("--no-cache" in ln) is no_cache for ln in runs), runs
+    log = "".join(p.read_text(errors="replace") for p in BM.RESTIC_LOGS_DIR.glob(f"fulldisk{left}*.log"))
+    assert ("works without its cache" in log) is no_cache, log[-1500:]
+
+
+@pytest.mark.parametrize("flags,left,want", [([], 1000, True), ([], 900_000, False), (["--cache-dir", "/big"], 1000, False)])
+def test_a_backrest_plan_works_without_the_cache_too(flags, left, want):
+    job = {"name": "p", "plan_id": "p", "schedule": "daily", "paths": ["/data"], "uri": "/mnt/b", "host": "h", "tags": ["plan:p"],
+           "repo_flags": flags}
+    s = BM.br_script(job)
+    fn = s[s.index("bm_sftp_ka() {"):]
+    fn = fn[:fn.index("\n:   # (rclone configs")]
+    r = subprocess.run(["bash", "-c", f'df() {{ echo H; echo "x 1 1 {left} 99% /"; }}\n{fn}\nuse_dest 0; echo "FLAGS ${{FLAGS[*]}}"'],
+                       capture_output=True, text=True)
+    assert ("--no-cache" in r.stdout) is want, r.stdout + r.stderr

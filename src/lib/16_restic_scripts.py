@@ -1157,10 +1157,12 @@ use_repo() {{
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
     BM_KA=()
     if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
+    if bm_cache_full; then BM_KA+=(--no-cache); fi
 }}
 {SFTP_KEEPALIVE_BASH}
+{RESTIC_CACHE_ROOM_BASH}
 BM_KA=(); BM_BKHOST=()
-restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
+restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: what use_repo chose above)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
 # or the "does not exist" message on older versions). Any other failure (wrong password,
@@ -1395,6 +1397,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     use_repo "$i"
+    [[ " ${{BM_KA[*]}} " == *" --no-cache "* && -z "${{NC_SAID:-}}" ]] && {{ NC_SAID=1; log_line "{RESTIC_NO_CACHE_SAY}"; }}
     # the first repository's real address (a login file's can hold the login): copies read from it
     (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then

@@ -4623,10 +4623,13 @@ export RESTIC_CACHE_DIR={q(BR_CACHE_DIR)}
 export RESTIC_PROGRESS_FPS="${{RESTIC_PROGRESS_FPS:-0.1}}"   # progress lines in the log for the app
 NDEST={len(dests)}
 AWAY_DAYS={adv_value(job, "away_days")}   # a folder is away or empty: old snapshots stay until it's back (0), for this many days, or are cleaned up all the same (-1)
-{SFTP_KEEPALIVE_BASH}{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
+{SFTP_KEEPALIVE_BASH}
+{RESTIC_CACHE_ROOM_BASH}
+{DEST_THERE_BASH}use_dest() {{   # the repository, password and settings of destination N
   case "$1" in
 {chr(10).join(cases)}
   esac
+  if [[ " ${{FLAGS[*]}} " != *" --cache-dir"* ]] && bm_cache_full; then FLAGS+=(--no-cache); fi
 }}
 :   # (rclone configs in your home folder are used through root's own copies — nothing of yours is changed)
 {outbox_bash("backrest", job['name'], "Backrest plan")}
@@ -4773,6 +4776,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
   (   # each destination in its own subshell: one repository's settings never leak into the next
     use_dest "$BM_D"; GONE=(); LINKAWAY=(); LINKSAY=()
     WHERE="$PLAN → $(repo_show)"
+    [[ " ${{FLAGS[*]}} " == *" --no-cache "* ]] && echo "{RESTIC_NO_CACHE_SAY}"
     [ "$NDEST" -gt 1 ] && echo "--- destination $((BM_D + 1))/$NDEST: $WHERE"
     if [ "$ON" != 1 ]; then
         echo "    switched off in backupmanager (✏️ Edit) — skipped"
@@ -19177,10 +19181,12 @@ use_repo() {{
     # restic over SFTP: ssh keepalive, so a dropped network is noticed in about 3 minutes, not ~15
     BM_KA=()
     if [[ "$RESTIC_REPOSITORY" == sftp:* ]] && bm_sftp_ka; then BM_KA=(-o {shlex.quote(SFTP_KEEPALIVE_OPT)}); fi
+    if bm_cache_full; then BM_KA+=(--no-cache); fi
 }}
 {SFTP_KEEPALIVE_BASH}
+{RESTIC_CACHE_ROOM_BASH}
 BM_KA=(); BM_BKHOST=()
-restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: the keepalive above, if any)
+restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of this run: what use_repo chose above)
 
 # Only initialise when restic says the repository doesn't exist (exit 10 on restic >= 0.17,
 # or the "does not exist" message on older versions). Any other failure (wrong password,
@@ -19415,6 +19421,7 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         continue
     fi
     use_repo "$i"
+    [[ " ${{BM_KA[*]}} " == *" --no-cache "* && -z "${{NC_SAID:-}}" ]] && {{ NC_SAID=1; log_line "{RESTIC_NO_CACHE_SAY}"; }}
     # the first repository's real address (a login file's can hold the login): copies read from it
     (( i == 0 )) && FROM_REPO="$RESTIC_REPOSITORY"
     if ! crumb_guard destination "${{CRUMB_DST_PATHS[$i]:-}}" "${{CRUMB_DST_IDS[$i]:-}}"; then
@@ -40693,6 +40700,16 @@ SFTP_KEEPALIVE_BASH = """bm_sftp_ka() {   # does this restic know sftp.args? (as
     [ -n "${BM_SFTP_KA_OK:-}" ] || { if command restic options 2>/dev/null | grep -q 'sftp[.]args'; then BM_SFTP_KA_OK=1; else BM_SFTP_KA_OK=0; fi; }
     [ "$BM_SFTP_KA_OK" = 1 ]
 }"""
+# restic keeps a cache on this computer's own disk. With no room there a backup failed although its repository had plenty, and one in
+# six waited for itself for ever (restic 0.18.1, torture test 2026-12-19). Without the cache it's slower, and it's made.
+RESTIC_CACHE_ROOM_BASH = """bm_cache_full() {   # less than 200 MB left where restic keeps its cache?
+    local C="${RESTIC_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/restic}" F
+    while [[ "$C" == /*/* && ! -d "$C" ]]; do C="${C%/*}"; done
+    [[ -d "$C" ]] || C=/
+    F=$(df -Pk -- "$C" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [[ "$F" =~ ^[0-9]+$ ]] && (( F < 204800 ))
+}"""
+RESTIC_NO_CACHE_SAY = "Note: this computer's own disk is almost full, so restic works without its cache (slower) - free some space there"
 
 
 def sftp_keepalive_wanted(uri: str, flags: list[str] | None = None) -> bool:

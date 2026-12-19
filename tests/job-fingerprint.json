@@ -1,6 +1,6 @@
 {
  "files": {
-  "backrest": "57d4dcde83ab804a",
+  "backrest": "b327afe4046e7896",
   "backrest-drill": "1b6c0430d462e64b",
   "check-borg": "e24d6f7b46a3b8af",
   "check-kopia": "83eb5006ef52a8c5",
@@ -21,7 +21,7 @@
   "scripts/borg-backup-fp-sample-borg.sources": "4247c70bf2fb6796",
   "scripts/kopia-backup-fp-sample-kopia.sh": "f6a5c2dd34d5c4fd",
   "scripts/restic-backup-fp-sample.excludes": "e3b0c44298fc1c14",
-  "scripts/restic-backup-fp-sample.sh": "d3a1db2a03c3e9c3",
+  "scripts/restic-backup-fp-sample.sh": "bb0dc4172b8b7557",
   "scripts/restic-backup-fp-sample.sources": "4247c70bf2fb6796",
   "scripts/tar-backup-fp-sample-tar.sh": "84fa87331da9207d",
   "snapshot-btrfs": "b501be8e26310c00",

@@ -365,6 +365,16 @@ SFTP_KEEPALIVE_BASH = """bm_sftp_ka() {   # does this restic know sftp.args? (as
     [ -n "${BM_SFTP_KA_OK:-}" ] || { if command restic options 2>/dev/null | grep -q 'sftp[.]args'; then BM_SFTP_KA_OK=1; else BM_SFTP_KA_OK=0; fi; }
     [ "$BM_SFTP_KA_OK" = 1 ]
 }"""
+# restic keeps a cache on this computer's own disk. With no room there a backup failed although its repository had plenty, and one in
+# six waited for itself for ever (restic 0.18.1, torture test 2026-12-19). Without the cache it's slower, and it's made.
+RESTIC_CACHE_ROOM_BASH = """bm_cache_full() {   # less than 200 MB left where restic keeps its cache?
+    local C="${RESTIC_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME:-/root}/.cache}/restic}" F
+    while [[ "$C" == /*/* && ! -d "$C" ]]; do C="${C%/*}"; done
+    [[ -d "$C" ]] || C=/
+    F=$(df -Pk -- "$C" 2>/dev/null | awk 'NR == 2 { print $4 }')
+    [[ "$F" =~ ^[0-9]+$ ]] && (( F < 204800 ))
+}"""
+RESTIC_NO_CACHE_SAY = "Note: this computer's own disk is almost full, so restic works without its cache (slower) - free some space there"
 
 
 def sftp_keepalive_wanted(uri: str, flags: list[str] | None = None) -> bool:

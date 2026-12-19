@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)](#restic-works-without-its-cache-when-this-computers-own-disk-is-almost-full-decided-2026-12-19)
 - [Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)](#borg-keeps-64-mb-free-on-a-drive-of-this-computer-decided-2026-12-19)
 - [A Kopia backup counts only when it's in the repository (decided 2026-12-19)](#a-kopia-backup-counts-only-when-its-in-the-repository-decided-2026-12-19)
 - [A backup waits for a clean-up that was cut off, and then removes its lock (decided 2026-12-19)](#a-backup-waits-for-a-clean-up-that-was-cut-off-and-then-removes-its-lock-decided-2026-12-19)
@@ -127,6 +128,17 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)
+
+restic keeps a cache on the computer's own disk. With no room there (torture test), 5 of 6 backups failed although the backup drive had
+plenty, and one waited for itself for ever (restic 0.18.1). With `--no-cache`, 6 of 6 worked. So a job looks at the free space each time it
+turns to a repository: under 200 MB, restic runs without the cache, and the log says so.
+
+**Given up:** speed. Without the cache restic reads the repository's lists again; on a slow line that takes longer and downloads more. A
+backup that's slow is better than none, and the cache is used again as soon as there's room. A plan with its own `--cache-dir` is left alone.
+**Not covered:** a disk that fills up in the middle of a run can still make that run fail or hang.
+**Existing users:** the job files are written again with this update (settings format 44), so every restic job and Backrest plan gets it.
 
 ## Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)
 

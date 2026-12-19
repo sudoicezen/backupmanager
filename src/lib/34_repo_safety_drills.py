@@ -184,6 +184,9 @@ def unlock_flag_path(kind: str, job: dict) -> Path:
 # not stuck. Then only those stuck steps are stopped (TERM, KILL a minute later if still the same process) and the
 # script goes on to its usual failure alert — every tool here copes with being stopped (power-cut test, 2026-12-13); for a two-way sync and a Btrfs
 # replication (not proven yet) it only says so in the log and the alert. The script itself is never killed.
+# restic is the exception to "nothing at all": waiting for itself for ever (0.18.1, the computer's own disk filled up in the middle
+# of a backup — torture test 2026-12-19) it still wakes for its progress line: about 3 bytes a second read, 1 second computed in 30
+# minutes. Under 64 KB read, 128 KB written (a slow upload may have read it all before) and 5 seconds in all that time is stuck: asked to end (INT: it takes its lock away), KILL a minute later.
 WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
     local min="${BM_WATCHDOG_MIN:-30}" logf="$1" soft="${2:-}" main=$$ tick="${BM_WATCHDOG_TICK:-60}" limit
     [[ "$min" =~ ^[0-9]+$ && "$tick" =~ ^[0-9]+$ ]] && (( min > 0 && tick > 0 )) && command -v ps >/dev/null 2>&1 || return 0
@@ -191,7 +194,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
     (
         set +e +u; trap - EXIT INT TERM
         me=$BASHPID last="" idle=0 told=0
-        slow0="" slowr=0 slowc=0 slowt=0 slowsaid=0 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+        slow0="" slowr=0 slowc=0 sloww=0 slowt=0 slowsaid=0 hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
         # the job's WORK steps: descendants with no children of their own that aren't its own plumbing (the shell
         # and its subshells, the log's tee, waiting on a lock or a timer — the 📸 view holder is a sleep)
         # every descendant that isn't the job's own plumbing (the shell and its subshells, the log's tee, waiting on
@@ -204,35 +207,50 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
                       if (q == r && p != r && comm[p] !~ /^(bash|sh|tee|flock|sleep|inotifywait|logger)$/)
                           print p, (p in kid) ? 0 : 1, comm[p] } }'
         }
+        tell() {   # TITLE TEXT: an alert, the way this job sends its own
+            if declare -F bm_warn >/dev/null; then bm_warn "$1" "${JOB_ID:+Sync $JOB_ID: }$2"
+            elif declare -F notify_discord >/dev/null; then notify_discord "$1" 15105570 "$2"
+            elif declare -F bm_outbox >/dev/null; then bm_outbox "$1" 15105570 "$2"; fi
+        }
         started() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null; }   # (since boot, in ticks)
         while kill -0 "$main" 2>/dev/null; do
             sleep "$tick" & wait $!
             steps=$(work)
             [[ -n "$steps" ]] && grep -q ' 1 ' <<<"$steps" || { idle=0; last=""; continue; }   # (only waiting)
-            sig="" run="" sumr=0 sumc=0
+            sig="" run="" sumr=0 sumc=0 sumw=0
             # progress = reading (files, network replies) or computing, by ANY of them (a busy parent counts); a hung
             # tool may still WRITE (progress lines, keepalives), so writes don't count
             while read -r p leaf c; do
                 io=$(awk '/^rchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null)
+                sent=$(awk '/^wchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null); sumw=$(( sumw + ${sent:-0} ))
                 cpu=$(awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$p/stat" 2>/dev/null)
                 sig+="$p:$(started "$p"):${io:-?}:${cpu:-?} "
                 run+="$p:$(started "$p") "; sumr=$(( sumr + ${io:-0} )); sumc=$(( sumc + ${cpu:-0} ))
             done <<<"$steps"
             # almost stopped: the same programs, and less than 5 MB read and 10 seconds computed in all that time. Told once, never stopped
-            if [[ "$run" != "$slow0" ]]; then slow0="$run"; slowr=$sumr; slowc=$sumc; slowt=0
+            if [[ "$run" != "$slow0" ]]; then slow0="$run"; slowr=$sumr; slowc=$sumc; sloww=$sumw; slowt=0
             else
                 slowt=$((slowt + tick))
                 if (( slowt >= limit )); then
+                    rs=$(awk '$3 == "restic" { print $1 }' <<<"$steps")
+                    if [[ -z "$soft" && -n "$rs" ]] && (( sumr > 0 && sumr - slowr < 65536 && sumw - sloww < 131072 && sumc - slowc < 5 * hz )); then
+                        txt="restic was stuck: in $min minutes it did nothing. It was stopped, so that backup wasn't made; the next run starts afresh. Is this computer's own disk full? Free some space there."
+                        "$logf" "ERROR: no progress for $min minutes in restic - $txt"
+                        tell "⚠️ A stuck backup was stopped" "$txt"
+                        ids=""; for p in $rs; do ids+="$p:$(started "$p") "; done
+                        kill -INT $rs 2>/dev/null
+                        sleep "$tick" & wait $!
+                        for x in $ids; do [[ "$(started "${x%%:*}")" == "${x#*:}" ]] && kill -KILL "${x%%:*}" 2>/dev/null; done
+                        slow0=""; idle=0; last=""; continue
+                    fi
                     if (( ! slowsaid && sumr > slowr && sumr - slowr < 5242880 && sumc - slowc < 10 * hz )); then
                         slowsaid=1
                         names=$(awk '$2 == 1 { print $3 }' <<<"$steps" | sort -u | tr '\n' ' ')
                         txt="It's still running, but in the last $min minutes it moved almost nothing (${names% }: $(( (sumr - slowr) / 1024 )) KB read). A very slow server, network or disk? It isn't stopped."
                         "$logf" "WARNING: almost no progress for $min minutes - $txt"
-                        if declare -F bm_warn >/dev/null; then bm_warn "🐢 A job has almost stopped moving" "${JOB_ID:+Sync $JOB_ID: }$txt"
-                        elif declare -F notify_discord >/dev/null; then notify_discord "🐢 A job has almost stopped moving" 15105570 "$txt"
-                        elif declare -F bm_outbox >/dev/null; then bm_outbox "🐢 A job has almost stopped moving" 15105570 "$txt"; fi
+                        tell "🐢 A job has almost stopped moving" "$txt"
                     fi
-                    slowr=$sumr; slowc=$sumc; slowt=0
+                    slowr=$sumr; slowc=$sumc; sloww=$sumw; slowt=0
                 fi
             fi
             if [[ "$sig" != "$last" ]]; then last="$sig"; idle=0; told=0; continue; fi

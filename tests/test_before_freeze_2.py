@@ -367,3 +367,34 @@ def test_a_backrest_plan_works_without_the_cache_too(flags, left, want):
     r = subprocess.run(["bash", "-c", f'df() {{ echo H; echo "x 1 1 {left} 99% /"; }}\n{fn}\nuse_dest 0; echo "FLAGS ${{FLAGS[*]}}"'],
                        capture_output=True, text=True)
     assert ("--no-cache" in r.stdout) is want, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("name,does,stopped", [
+    ("restic", "s.read(3)", True),                                  # (waits for itself, wakes for its progress line)
+    ("restic", "s.read(3); o.write(b'x' * 60000)", False),          # (a slow upload: all read before, still sending)
+    ("restic", "s.read(30000)", False),                             # (slow, but reading)
+    ("borg", "s.read(3)", False),                                   # (another tool: told about, never stopped)
+])
+def test_a_restic_that_waits_for_itself_is_stopped(tmp_path, name, does, stopped):
+    """Torture test 2026-12-19: the disk filled up in the middle of a backup and restic 0.18.1 hung for ever. Its progress line kept
+    it from looking stuck, so the job never ended and no later run could start."""
+    import shutil
+    import sys
+    tool = tmp_path / name      # (its own name in the process list: python, copied under the tool's name)
+    shutil.copy(Path(sys.executable).resolve(), tool)
+    ended = tmp_path / "ended"
+    (tmp_path / "t.py").write_text(
+        "import signal, sys, time\n"
+        f"def bye(*a):\n    open({str(ended)!r}, 'w').write('INT')\n    sys.exit(130)\n"
+        "signal.signal(signal.SIGINT, bye)\n"
+        "s = open('/dev/zero', 'rb', buffering=0); o = open('/dev/null', 'wb', buffering=0)\n"
+        f"for _ in range(28):\n    {does}\n    time.sleep(0.5)\n")
+    sc = tmp_path / "job.sh"
+    sc.write_text(f'log() {{ echo "LOG $*" >> {tmp_path}/log; }}\nnotify_discord() {{ echo "ALERT $1" >> {tmp_path}/log; }}\n{BM.WATCHDOG_BASH}\n'
+                  f'bm_watchdog log\n{tool} {tmp_path}/t.py\necho "END $?"\n')
+    r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=120,
+                       env={**os.environ, "BM_WATCHDOG_TICK": "1", "BM_WATCHDOG_SECS": "5", "PYTHONHOME": sys.base_prefix})
+    log = (tmp_path / "log").read_text() if (tmp_path / "log").exists() else ""
+    assert ended.exists() is stopped, (r.stdout, r.stderr, log)
+    assert ("END 130" if stopped else "END 0") in r.stdout, (r.stdout, r.stderr, log)
+    assert ("ALERT ⚠️ A stuck backup was stopped" in log) is stopped, log

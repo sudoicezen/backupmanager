@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A restic that waits for itself is stopped (decided 2026-12-19)](#a-restic-that-waits-for-itself-is-stopped-decided-2026-12-19)
 - [restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)](#restic-works-without-its-cache-when-this-computers-own-disk-is-almost-full-decided-2026-12-19)
 - [Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)](#borg-keeps-64-mb-free-on-a-drive-of-this-computer-decided-2026-12-19)
 - [A Kopia backup counts only when it's in the repository (decided 2026-12-19)](#a-kopia-backup-counts-only-when-its-in-the-repository-decided-2026-12-19)
@@ -129,6 +130,19 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
 
+## A restic that waits for itself is stopped (decided 2026-12-19)
+
+When the computer's own disk fills up in the middle of a backup, restic 0.18.1 can wait for itself for ever (torture test: 1 of 4 rounds).
+The job then never ends, and every later run finds it "still going". The watchdog for stuck steps didn't stop it: it acts when nothing at
+all moves, and restic still woke for its progress line. It only warned that the job had "almost stopped".
+
+So restic has its own limit: under 64 KB read, under 128 KB written and under 5 seconds computed in 30 minutes (`BM_WATCHDOG_MIN`) is stuck.
+It is asked to end (it then removes its own lock), killed a minute later if it doesn't, and an alert says so.
+
+**Given up:** a backup over a line that moves less than about 100 bytes a second is stopped too; it would never have finished.
+**Only restic:** the other tools weren't seen doing this, and rclone gives up by itself. They are still told about, never stopped for it.
+**Existing users:** the job files are written again with this update (settings format 44), so every restic job and Backrest plan gets it.
+
 ## restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)
 
 restic keeps a cache on the computer's own disk. With no room there (torture test), 5 of 6 backups failed although the backup drive had
@@ -137,7 +151,7 @@ turns to a repository: under 200 MB, restic runs without the cache, and the log 
 
 **Given up:** speed. Without the cache restic reads the repository's lists again; on a slow line that takes longer and downloads more. A
 backup that's slow is better than none, and the cache is used again as soon as there's room. A plan with its own `--cache-dir` is left alone.
-**Not covered:** a disk that fills up in the middle of a run can still make that run fail or hang.
+**A disk that fills up in the middle of a run** can still make that run fail; one that hangs is stopped (the entry above).
 **Existing users:** the job files are written again with this update (settings format 44), so every restic job and Backrest plan gets it.
 
 ## Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)

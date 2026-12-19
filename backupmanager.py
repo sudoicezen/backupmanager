@@ -806,9 +806,9 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
     "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
                   **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
     "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
-                   **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
+                   **{v: "🩺 Health & logs" for v in ("view-doctor", "view-logs", "view-activity",
                                                      "view-debug")},
-                   **{v: "⬆ Updates" for v in ("view-updates", "view-toolupdates")}},
+                   **{v: "⬆ Updates" for v in ("view-syscheck", "view-updates")}},
 }
 
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
@@ -881,12 +881,11 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🚨 OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("🚦 Uptime Monitor: Containers, VMs, Services & Sites", "view-uptime"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
-        ("System Check: Packages & Warnings", "view-syscheck"),
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🐞 Debug Report & Debug Mode (send me what went wrong)", "view-debug"),
-        ("Check for Updates (and Uninstall)", "view-updates"),
-        ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
+        ("📦 Programs This App Uses: Install & Update", "view-syscheck"),
+        ("Update or Uninstall This App", "view-updates"),
     ],
 }
 
@@ -1130,7 +1129,6 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     # sudo (system files) are added per action / per chosen location.
     "view-cfgbak": ["systemd"],
     "view-updates": [],  # pure Python (urllib); nothing to install
-    "view-toolupdates": [],  # read-only package queries; updates go through the package manager
     "view-syscheck": [],     # it's the page that installs everything else
     "view-rsync": ["rsync", "flock", "coreutils", "systemd"],
     "view-osalerts": ["curl", "systemd", "coreutils"],
@@ -1165,9 +1163,9 @@ DEPENDENCIES = [
         # worker were added in rclone v1.66. Debian 12 / Ubuntu 24.04 ship v1.60.
         "min_version": (1, 66, 0),
         "version_cmd": ["rclone", "version"],
-        # (never a downloaded installer piped into a root shell: the Tool Updates page installs rclone.org's own
+        # (never a downloaded installer piped into a root shell: the Programs page installs rclone.org's own
         # package — after checking it against the release's published checksums)
-        "upgrade_hint": "System › Tool Updates — it installs rclone.org's own package, checked against its "
+        "upgrade_hint": "System › Programs This App Uses — it installs rclone.org's own package, checked against its "
                         "published checksums",
         "packages": {
             "apt": "rclone",
@@ -2438,7 +2436,7 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
 
 def tool_update_report(state: dict, remotes: list[dict] | None = None,
                        progress=None) -> dict:
-    """Everything the Tool Updates page shows. Read-only: no sudo, no installs."""
+    """The versions the Programs page shows. Read-only: no sudo, no installs."""
     family = distro_family()
     pm, _ = detect_package_manager()
     cache = state.setdefault("upstream_versions", {})
@@ -2595,6 +2593,65 @@ def tool_update_plan(rows: list[dict], family: str, pm: str | None,
     return steps, notes
 
 
+def program_rows(scan: list[dict], report: dict | None, needed: set[str], users: dict[str, list[str]]) -> list[dict]:
+    """The Programs page: one row per program, what needs you first. SCAN: what's installed; REPORT: the versions (None: not looked up
+    yet); NEEDED: the ones your own jobs use. do: "install" / "update" / "" — what the one button would do with it. tick: safe to be
+    ticked for you (needed and missing, or an update without a warning) — never one that has something to read first."""
+    vers = {r["id"]: r for r in (report or {}).get("rows", [])}
+    out = []
+    for d in scan:
+        r, need = vers.get(d["id"]), d["id"] in needed
+        notes = [f"{'⛔' if sev == 'block' else '⚠️' if sev == 'warn' else 'ℹ️'} {t}" for sev, t in (r or {}).get("notes", [])]
+        warned = any(sev in ("warn", "block") for sev, _ in (r or {}).get("notes", []))
+        do = ""
+        # (a distro whose rclone is too old for the app: rclone.org's own package instead)
+        theirs = bool(r and r["id"] == "rclone" and r["kind"] == "pkg" and r["severity"] >= 2 and "upstream" in r["status"]
+                      and rclone_upstream_package_steps((report or {}).get("family", "")))
+        if not d["installed"]:
+            rank, status, do = (0, "❌ Not installed", "install") if need else (3, "➖ Not installed", "install")
+        elif r and r.get("blocked"):
+            rank, status = 1, "⛔ Don't update yet"
+        elif d["outdated"] or (r and r["severity"] >= 2):
+            rank, status, do = 0 if need else 1, "⚠️ Read this first", "update" if theirs or r and r.get("update") else ""
+        elif r and r.get("update"):
+            rank, status, do = 1, "⚠️ Read this first" if warned else "⬆ Update ready", "update"
+        else:
+            rank, status = 2, "✅ Up to date" if r else "✅ Installed"
+        version = ((r or {}).get("installed") or d.get("version") or "") if d["installed"] else ""
+        new = ((r or {}).get("repo") if (r or {}).get("update") in ("pkg", "aur") else (r or {}).get("upstream")) or ""
+        out.append({"id": d["id"], "label": TOOL_LABELS.get(d["id"], d["id"]), "rank": rank, "status": status, "do": do, "needed": need,
+                    "version": f"{version} → {new}" if do == "update" and new else version,
+                    "for": ", ".join([u for u in users.get(d["id"], []) if not u.startswith("view-")][:2]) or DEPENDENCY_BY_ID.get(d["id"], {}).get("purpose", ""),
+                    "tick": do == "install" and need or do == "update" and not warned and status == "⬆ Update ready",
+                    "notes": notes, "dep": d, "tool": r, "theirs": theirs})
+    return sorted(out, key=lambda x: (x["rank"], x["label"].lower()))
+
+
+def program_plan(rows: list[dict], report: dict | None, family: str, pm: str | None) -> tuple[list[list[str]], list[str]]:
+    """The commands for all of ROWS at once (missing ones installed, old ones updated), and notes."""
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    missing = [r["dep"] for r in rows if r["do"] == "install"]
+    tools = [r["tool"] for r in rows if r["do"] == "update" and r["tool"]]
+    if missing:
+        steps, notes = install_plan(missing, family)
+    if tools:
+        held = [t for t in (report or {}).get("rows", []) if t.get("blocked") and t not in tools] if pm == "pacman" else []
+        more, said = tool_update_plan(tools + held, family, pm, any(r["theirs"] for r in rows))
+        # (Arch: the install brings the whole system up to date already — one run with both, what must be held back still held)
+        whole = next((c for c in steps if c[:3] == ["sudo", "pacman", "-Syu"]), None)
+        for c in more:
+            if whole and c[:3] == whole[:3]:
+                whole += c[3:]
+            elif c not in steps:
+                steps.append(c)
+        notes += [n for n in said if n not in notes]
+    elif pm == "pacman" and (held := [t["pkg"] for t in (report or {}).get("rows", []) if t.get("blocked") and t.get("pkg")]):
+        whole = next((c for c in steps if c[:3] == ["sudo", "pacman", "-Syu"]), None)
+        if whole:
+            whole += ["--ignore", ",".join(held)]
+            notes.append(f"{', '.join(held)} is skipped: its new version would break your jobs.")
+    return steps, notes
 # =============================================================================================
 # --- NETWORK SHARES: fstab editing, SMB/NFS client mounts, Samba shares, NFS exports ---
 # =============================================================================================
@@ -15822,13 +15879,13 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
             root_rb = root_rclone_bin()
             if rb and not root_rb:
                 return False, (f"rclone is in {Path(rb).parent}, a folder your user can change — root won't run "
-                               "programs from there. Install rclone system-wide first (⚙️ System › Tool Updates), "
+                               "programs from there. Install rclone system-wide first (⚙️ System › Programs This App Uses), "
                                "or run this job as you instead of as root.")
             ver = rclone_bin_version(root_rb) if root_rb else None
             if ver and job.get("mode") == "bisync" and ver < (1, 66):
                 return False, (f"Root would use {root_rb} (rclone {'.'.join(map(str, ver))}), which is too old for "
                                "two-way syncs (they need 1.66 or newer). Update the system's rclone first "
-                               "(⚙️ System › Tool Updates), or run this job as you.")
+                               "(⚙️ System › Programs This App Uses), or run this job as you.")
             if root_rb and rb and root_rb != rb:
                 notes.append(f"root runs {root_rb}" + (f" (rclone {'.'.join(map(str, ver))})" if ver else "") +
                              f", not your {rb}")
@@ -31414,6 +31471,23 @@ def install_update(expected_version: str, signers: list[str] | None = None) -> t
 
 
 # --- MODALS ---
+class TickTable(DataTable):
+    """A list with a box in its first column: Space, or a click on the box, ticks the row."""
+    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False)]
+
+    def action_tick(self) -> None:
+        self.app._prog_tick()
+
+    async def _on_click(self, event: events.Click) -> None:
+        if self.hover_coordinate.column == 0 and event.style.meta.get("row", -1) >= 0 and event.style.meta.get("column") == 0:
+            self.move_cursor(row=event.style.meta["row"])
+            event.stop()
+            event.prevent_default()
+            self.app._prog_tick()
+            return
+        await super()._on_click(event)
+
+
 class EscModal(ModalScreen):
     """A window that Esc closes like its Cancel button — asking once when something in it was changed."""
     BINDINGS = [Binding("escape", "esc_cancel", "Cancel", show=False)]
@@ -32765,16 +32839,18 @@ the operating system reports a problem.
 - Real-time rsync watches Path 1, so Path 1 must be on this computer.
 """ + RCLONE_VS_RSYNC,
     "view-syscheck": """
-**System Check** lists every tool backupmanager can use, so you can see at a glance what's missing.
+**Programs This App Uses**: backupmanager doesn't do the copying itself. It works with well-known programs like restic and
+rclone. This page shows which ones you have, and installs or updates them.
 
-- **Status:** ✅ installed, ❌ missing, ⚠️ installed but a version backupmanager can't use.
-- **Package on this distro** is what your package manager installs (it differs between Debian/Ubuntu,
-  Fedora/RHEL and Arch); "see note" means it needs an extra repository or the AUR.
-- **Used for / Needed by** say what each tool does and which pages need it. Nothing is required for pages you
-  don't use.
-- **Install All Missing…** / **Install Selected…** show the exact commands first and run them in the terminal.
-- System warnings (no systemd user session, no desktop clipboard, …) are listed at the top.
-- The ⚠️ button in the top bar opens this page.
+- **What needs you is at the top.** ❌ a program your jobs need isn't installed. ⬆ a newer version is ready. ⚠️ something to
+  read first: press **Enter** on it.
+- **Tick one or more** (Space, or click the box), then press **Install / Update Ticked**. You see every command before it runs.
+- **Tick What's Safe** ticks what's missing and the updates without a warning. One with ⚠️ is never ticked for you.
+- ⛔ **Don't update yet**: the new version would break your jobs. It's left alone.
+- Programs none of your jobs use are hidden. **Show programs I don't need** shows them too.
+- **Enter** on a program: install or update only that one, or read what it's for.
+- A version can be older than the newest one and still be fine: Debian and Ubuntu repair the version they have.
+- **On Arch** one program can't be updated by itself, so the whole system is brought up to date. You're told before it starts.
 """,
     "view-fstab": """
 **fstab** lists what your computer mounts at boot (`/etc/fstab`) and lets you add network drives safely.
@@ -32932,23 +33008,6 @@ temperature of the hosts you choose — refreshed automatically while this page 
 - **Your firewall is never changed unless you opt in** (an unticked option with a warning, shown when firewalld
   or ufw is running).
 - On the other machine, use **fstab → Add Mount → NFS** to mount it.
-""",
-    "view-toolupdates": """
-**Tool Updates** compares each tool backupmanager uses (rclone, restic, Borg, Kopia, ZFS, btrfs-progs, …) with
-what your distro offers and with the newest upstream release.
-
-- **Installed** is what you have; **Distro has** is the newest version in your distro's repositories (that's
-  the normal, supported choice); **Upstream** is the project's newest release.
-- Debian/Ubuntu and RHEL keep versions fixed for a whole release and back-port security fixes, so being
-  behind upstream there is normal (ℹ️). Fedora and Arch follow upstream closely.
-- ⚠️ means a version is too old for backupmanager (or ZFS tools and kernel module differ); ⛔ means an
-  available update would break your jobs (for example Borg 2), so it's held back.
-- **Details & Warnings** shows what to watch out for before updating — like never running `zpool upgrade`
-  on a pool GRUB boots from.
-- **Update Selected / Update All** run your package manager in the terminal so you see everything it does.
-  On Arch that's a full `pacman -Syu`, because Arch doesn't support updating single packages.
-  Afterwards backupmanager offers to restart rclone mounts and real-time sync jobs.
-- **Refresh Package Lists** runs `apt-get update` / `dnf makecache` so "Distro has" is current.
 """,
     "view-home": """
 # Welcome to Backup Manager
@@ -33140,7 +33199,7 @@ Opens a normal interactive SSH session in this terminal.
 ## Managing another machine
 
 **🛰️ Manage Remote System** runs backupmanager *on the selected host*, so everything in this app —
-SMB/NFS shares, fstab, rclone remotes and mounts, sync jobs, restic/Borg/Kopia, Tool Updates — works on
+SMB/NFS shares, fstab, rclone remotes and mounts, sync jobs, restic/Borg/Kopia, the Programs page — works on
 that machine, with its own distro detected there.
 
 - It checks the host's Python (3.10+ needed) and backupmanager version, then installs or updates this
@@ -44369,7 +44428,7 @@ def job_tool_problem(kind: str, job: dict) -> str | None:
             have = tool_version(tool)
             if have and have < need:
                 return (f"{tool} {'.'.join(map(str, have))} is older than {'.'.join(map(str, need))}, which {what} "
-                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Tool Updates), then "
+                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Programs This App Uses), then "
                         "run it.")
     if kind == "borg" and (tool_version("borg") or (0,)) >= (2,):
         # (Borg 2 changed its commands and repository format: these scripts are written for Borg 1.x)
@@ -50887,6 +50946,10 @@ def doctor_checks(state: dict) -> list[dict]:
     if pi:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
+    for w in dict.fromkeys(check_runtime_environment(None)):      # (they were on the packages page, where nobody looked for them)
+        # (no systemd: said above, whole; lingering: said below, where a job of yours needs it)
+        if not (pi and pi[0] == "nosystemd") and "lingering is off" not in w:
+            out.append({"sev": "⚠️", "job": "This system", "kind": "all", "ref": {}, "action": "", "problem": w, "fix": ""})
     out.extend(doctor_rclone_rows(state))
     if any(m.get("enabled", True) for m in state.get("monitors", [])) or (state.get("status_web") or {}).get("enabled"):
         _ok, _why = uptime_timer_file_ok()
@@ -53527,13 +53590,9 @@ class BackupManagerApp(App):
         min-width: 10;
         margin-left: 1;
     }
-    #tu-table {
+    #prog-table {
         height: 1fr;
         min-height: 8;
-    }
-    #tu-notes {
-        height: 12;
-        border: solid $primary;
     }
     #upd-changelog {
         height: 1fr;
@@ -54238,7 +54297,6 @@ class BackupManagerApp(App):
             yield from self._compose_extra_panes()
             yield from self._compose_cfgbak_pane()
             yield from self._compose_updates_pane()
-            yield from self._compose_toolupdates_pane()
             yield from self._compose_shares_panes()
             yield from self._compose_syscheck_pane()
             yield from self._compose_rsync_pane()
@@ -54562,6 +54620,7 @@ class BackupManagerApp(App):
             self.sub_title = session_summary(self.bm_session)
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
+        self.module_row_menus["prog-table"] = self._prog_row_menu
         self.module_row_menus["mods-table"] = self._mods_row_menu   # (a plugin: install / turn on / off / remove it)
         self.module_row_menus["addon-table"] = self._addon_row_menu   # (an add-on page's row: what the add-on offers)
         self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
@@ -54768,6 +54827,8 @@ class BackupManagerApp(App):
         if view_id.startswith("addon:"):     # (an add-on from the menu: its page or its actions)
             self._addon_open(view_id[6:])
             return
+        if view_id == "view-toolupdates":      # (a ⭐ from before the two pages became one)
+            view_id = "view-syscheck"
         if view_id not in VIEW_TO_CATEGORY:
             return
         if view_id in HIDDEN_VIEWS and view_id in PLUGIN_OF_VIEW:
@@ -57370,7 +57431,7 @@ class BackupManagerApp(App):
                     self.restart_log_stream()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        if event.checkbox.id == "sc-only-missing":
+        if event.checkbox.id == "prog-all":
             self.refresh_syscheck_page()
             return
         if event.checkbox.id == "tu-auto":
@@ -57900,8 +57961,7 @@ class BackupManagerApp(App):
         self.sync_marker_cache: dict = {}
         self.cfgbak_archives: list[dict] = []
         cols = {
-            "tu-table": ("Tool", "Installed", "From", "Distro has", "Upstream", "Status"),
-            "sc-table": ("Status", "Tool", "Package on this distro", "Used for", "Needed by"),
+            "prog-table": ("☑", "Program", "Status", "Version", "Needed for"),
             "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
@@ -57990,6 +58050,8 @@ class BackupManagerApp(App):
             self.refresh_fstab_page()
         elif view_id == "view-syscheck":
             self.refresh_syscheck_page()
+            if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):
+                self._start_tool_check(False)
         elif view_id == "view-rsync":
             self.refresh_rsync_page()
         elif view_id == "view-osalerts":
@@ -58000,10 +58062,6 @@ class BackupManagerApp(App):
         elif view_id == "view-nfsexports":
             if self._ns_page_ready(view_id):
                 self.refresh_nfsexports_page()
-        elif view_id == "view-toolupdates":
-            self.refresh_toolupdates_page()
-            if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):
-                self._start_tool_check(False)
         elif view_id == "view-syncs":
             self._check_sync_markers()
         elif view_id == "view-ssh-connect":
@@ -59940,19 +59998,23 @@ class BackupManagerApp(App):
         return True
 
     # =========================================================================================
-    # --- SYSTEM CHECK: every package backupmanager uses, what it's for, what's missing ---
+    # --- PROGRAMS: everything backupmanager uses — missing, old or fine; tick some, one button ---
     # =========================================================================================
     def _compose_syscheck_pane(self) -> ComposeResult:
         with LazyPane(id="view-syscheck", classes="view-pane"):
-            yield Label("Everything backupmanager can use on this computer: what's installed, what's missing, which "
-                        "package provides it on your distro and which pages need it.", classes="hint")
-            yield Label("", id="sc-env")
+            yield Label("The programs backupmanager works with. What needs you is at the top. Tick one or more (Space, or click the box), "
+                        "then press the green button: missing ones are installed, old ones updated. You see every command first.",
+                        classes="hint")
+            yield Label("", id="prog-status")
             with Horizontal(classes="toolbar"):
-                yield Button("⬇ Install All Missing…", variant="success", id="btn-sc-install-all")
-                yield Button("⬇ Install Selected…", variant="primary", id="btn-sc-install-one")
-                yield Button("🔄 Re-check", id="btn-sc-refresh")
-                yield Checkbox("Only show missing / problems", value=True, id="sc-only-missing")
-            yield DataTable(id="sc-table")
+                yield Button("⬇ Install / Update Ticked…", variant="success", id="btn-prog-go")
+                yield Button("☑ Tick What's Safe", id="btn-prog-safe")
+                yield Button("☐ Untick All", id="btn-prog-none")
+                yield Button("🔄 Check Again", id="btn-prog-check")
+                yield Checkbox("Show programs I don't need", value=False, id="prog-all")
+            yield TickTable(id="prog-table")
+            yield Checkbox("Look for new versions when backupmanager starts (at most once a day)",
+                           value=bool(self.state.get("tool_update_check", True)), id="tu-auto")
 
     def _dep_users(self) -> dict[str, list[str]]:
         users: dict[str, list[str]] = {}
@@ -59968,58 +60030,159 @@ class BackupManagerApp(App):
             users.setdefault(d, []).append(what)
         return users
 
+    def _programs_needed(self) -> set[str]:
+        """The programs your own jobs, mounts and turned-on pages use (and what the app itself can't do without)."""
+        st, need = self.state, set(STARTUP_DEPS)
+        syncs = st.get("syncs", [])
+        for used, view in ((syncs, "view-syncs"), (st.get("mounts"), "view-mounts"), (st.get("restic_jobs"), "view-restic"),
+                           (st.get("backrest_jobs"), "view-restic"), (st.get("cfgbak_jobs"), "view-cfgbak")):
+            if used:
+                need.update(self._deps_for_view(view))
+        if syncs and all(j.get("tool") == "rsync" for j in syncs) and not st.get("mounts"):
+            need.discard("rclone")
+        for j in st.get("backup_jobs", []):
+            need.update(self._deps_for_view(f"view-{j.get('engine')}"))
+        return need
+
     def refresh_syscheck_page(self) -> None:
-        self._core_env_problems = None
-        env = list(dict.fromkeys((self._core_env_problems or []) + check_runtime_environment(None)))
-        self.query_one("#sc-env", Label).update(
-            ("[bold yellow]System warnings:[/bold yellow]\n" + "\n".join(f"  ⚠️ {e}" for e in env)) if env else
-            "[green]No system warnings.[/green]")
         scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
-        only_bad = self.query_one("#sc-only-missing", Checkbox).value
-        users = self._dep_users()
-        self.sc_rows = []
-        t = self.query_one("#sc-table", DataTable)
+        rep = getattr(self, "tool_report", None)
+        rows = program_rows(scan, rep, self._programs_needed(), self._dep_users())
+        if not hasattr(self, "prog_ticked"):
+            self.prog_ticked = set()
+        self.prog_ticked &= {r["id"] for r in rows if r["do"]}      # (what's done meanwhile isn't ticked any more)
+        show_all = self.query_one("#prog-all", Checkbox).value
+        self.prog_rows = [r for r in rows if show_all or r["rank"] < 3 or r["id"] in self.prog_ticked]
+        t = self.query_one("#prog-table", DataTable)
+        at = t.cursor_row
         t.clear()
-        family = DISTRO_FAMILY_LABELS.get(distro_family(), "")
-        for d in sorted(scan, key=lambda x: (x["installed"] and not x["outdated"], x["id"])):
-            bad = not d["installed"] or d["outdated"]
-            if only_bad and not bad:
-                continue
-            status = "❌ missing" if not d["installed"] else ("⚠️ unsupported version" if d["outdated"] else "✅ installed")
-            dep = DEPENDENCY_BY_ID.get(d["id"], {})
-            pkg = d.get("package") or "—"
-            if d.get("pm_note"):
-                pkg += "  (see note)"
-            t.add_row(status, d["id"], pkg, dep.get("purpose", ""), ", ".join(users.get(d["id"], [])) or "optional")
-            self.sc_rows.append(d)
-        if not self.sc_rows:
-            t.add_row("✅", "Nothing missing", "", f"Everything backupmanager can use is installed ({family}).", "")
-        missing = [d for d in scan if not d["installed"]]
-        self.set_status(f"System Check: {len(missing)} missing, "
-                        f"{sum(1 for d in scan if d['outdated'])} unsupported version(s), {len(env)} warning(s).")
+        for r in self.prog_rows:
+            t.add_row("☑" if r["id"] in self.prog_ticked else "☐" if r["do"] else " ", r["label"], r["status"], r["version"], r["for"])
+        if at is not None and 0 <= at < t.row_count:
+            t.move_cursor(row=at)
+        todo = [r for r in rows if r["rank"] < 2 and r["status"][0] != "⛔"]
+        busy = getattr(self, "tool_checking", False)
+        line = (f"⏳ {getattr(self, 'tool_progress', 'Looking for new versions…')}" if busy else
+                "Versions not looked up yet: press 🔄 Check Again." if not rep else
+                f"Checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(rep['checked']))}.")
+        line = (f"[bold]{len(todo)} program(s) need you.[/bold] " if todo else "[green]✅ Everything you use is here.[/green] ") + line
+        hidden = sum(1 for r in rows if r["rank"] == 3) if not show_all else 0
+        if hidden:
+            line += f" {hidden} more you don't need are hidden."
+        self._core_env_problems = None
+        if env := list(dict.fromkeys(check_runtime_environment(None))):
+            line += f"\n[yellow]⚠️ {len(env)} warning(s) about this computer: see 🩺 Setup Doctor.[/yellow]"
+        age = (rep or {}).get("lists_age")
+        if age is not None and age > 3 * 86400 and rep["pm"] in ("apt", "dnf"):
+            line += f"\n[yellow]Your system's package lists are {int(age // 86400)} days old. 🔄 Check Again can refresh them.[/yellow]"
+        self.query_one("#prog-status", Label).update(line)
+        self._prog_button()
+        self.query_one("#btn-prog-check", Button).disabled = busy
+
+    def _prog_button(self) -> None:
+        n = len(getattr(self, "prog_ticked", ()))
+        b = self.query_one("#btn-prog-go", Button)
+        b.label, b.disabled = (f"⬇ Install / Update Ticked ({n})…" if n else "⬇ Install / Update Ticked…"), not n
+
+    def _prog_row(self) -> dict | None:
+        rows, at = getattr(self, "prog_rows", []), self.query_one("#prog-table", DataTable).cursor_row
+        return rows[at] if at is not None and 0 <= at < len(rows) else None
+
+    def _prog_tick(self) -> None:
+        r = self._prog_row()
+        if not r:
+            return
+        if not r["do"]:
+            self.set_status(f"Nothing to do for {r['label']}: {r['status']}")
+            return
+        self.prog_ticked ^= {r["id"]}
+        t = self.query_one("#prog-table", DataTable)
+        t.update_cell_at(Coordinate(t.cursor_row, 0), "☑" if r["id"] in self.prog_ticked else "☐")
+        self._prog_button()
+
+    def _prog_details(self, r: dict) -> None:
+        d, users = r["dep"], self._dep_users().get(r["id"], [])
+        dep = DEPENDENCY_BY_ID.get(r["id"], {})
+        L = [f"{r['label']}: {r['status']}", "", dep.get("purpose", ""), "",
+             "Your own jobs use it." if r["needed"] else "None of your jobs use it."]
+        if users:
+            L.append(f"Used by: {', '.join(users)}")
+        L += [f"Package: {d.get('package') or '—'}", *([d["pm_note"]] if d.get("pm_note") else [])]
+        if r["tool"]:
+            L += ["", self._tu_notes_text(r["tool"])]
+        self._show_text(f"📦 {r['label']}", "\n".join(L))
+
+    def _prog_row_menu(self) -> list:
+        r = self._prog_row()
+        if not r:
+            return []
+        items = [("📋 Details & warnings", lambda: self._prog_details(r))]
+        if r["do"]:
+            items.insert(0, (f"⬇ {'Install' if r['do'] == 'install' else 'Update'} only {r['label']}…", lambda: self._prog_go([r])))
+            items.insert(1, ("☐ Untick" if r["id"] in self.prog_ticked else "☑ Tick", self._prog_tick))
+        return items
+
+    def _prog_go(self, rows: list[dict]) -> None:
+        """Install what's missing and update what's old among ROWS: every command is shown first."""
+        rep = getattr(self, "tool_report", None)
+        pm, _ = detect_package_manager()
+        steps, notes = program_plan(rows, rep, distro_family(), pm)
+        if not steps:
+            self._show_text("Nothing can be installed from here", "\n\n".join(notes) or "There's nothing to do for these.")
+            return
+        new, old = [r["label"] for r in rows if r["do"] == "install"], [r["label"] for r in rows if r["do"] == "update"]
+        # (on Arch the whole system goes along, so every program's warnings count)
+        whole = any(c[:3] == ["sudo", "pacman", "-Syu"] for c in steps)
+        warn = [f"{'⛔' if sev == 'block' else '⚠️'} [bold]{escape_markup(t['label'])}:[/bold] {escape_markup(text)}"
+                for t in ((rep or {}).get("rows", []) if whole else [r["tool"] for r in rows if r["tool"] and r["do"] == "update"])
+                for sev, text in t["notes"] if sev in ("block", "warn")]
+        body = ("[bold]Install:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
+        body += "\nThese commands run in the terminal, in this order:\n\n[cyan]" + escape_markup(describe_install_plan(steps)) + "[/cyan]"
+        if notes:
+            body += "\n\n" + "\n".join(f"• {escape_markup(n)}" for n in notes)
+        if warn:
+            body += "\n\n[bold]Read this first:[/bold]\n" + "\n".join(warn)
+
+        def go() -> None:
+            with self.suspend():
+                ok = run_admin_steps(steps)
+                press_enter()
+            have = {d["id"]: d["installed"] for d in scan_dependencies([r["id"] for r in rows])}
+            left = [r["label"] for r in rows if not have.get(r["id"])]
+            self.prog_ticked -= {r["id"] for r in rows if have.get(r["id"])}
+            self.refresh_all()
+            self.update_dependency_indicator()
+            self.set_status(f"⚠️ Still not installed: {', '.join(left)}" if left else
+                            "✅ Done. Looking at the versions again…" if ok else "⚠️ It stopped early: see what it said in the terminal.")
+            done = {r["id"] for r in rows if r["do"] == "update"}
+            self._start_tool_check(False)
+            if ok and done & {"rclone", "fuse"}:
+                self._tu_offer_restarts()
+            if ok and "zfs" in done:
+                self.notify("ZFS was updated: restart the computer, so its two halves match again. Don't run `zpool upgrade` on a pool the "
+                            "computer starts from.", title="Programs", severity="warning", timeout=20)
+
+        self._confirm("⬇ Install / update these programs?", body, "Go Ahead", go, variant="warning" if warn else "primary")
 
     def _handle_syscheck_button(self, bid: str) -> bool:
-        if not bid.startswith("btn-sc-"):
+        if not bid.startswith("btn-prog-"):
             return False
-        if bid == "btn-sc-refresh":
+        rows = getattr(self, "prog_rows", [])
+        if bid == "btn-prog-go":
+            self._prog_go([r for r in rows if r["id"] in self.prog_ticked])
+        elif bid == "btn-prog-safe":
+            self.prog_ticked |= {r["id"] for r in rows if r["tick"]}
             self.refresh_syscheck_page()
-        elif bid in ("btn-sc-install-all", "btn-sc-install-one"):
-            scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
-            if bid == "btn-sc-install-one":
-                t = self.query_one("#sc-table", DataTable)
-                rows = getattr(self, "sc_rows", [])
-                if not rows or t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
-                    self.set_status("Select a missing package first.")
-                    return True
-                pick = rows[t.cursor_row]["id"]
-                scan = [d for d in scan if d["id"] == pick]
-            missing = [d for d in scan if not d["installed"]]
-            outdated = [d for d in scan if d["installed"] and d["outdated"]]
-            if not missing and not outdated:
-                self.set_status("Nothing to install there.")
-                return True
-            self._open_dependency_modal([d["id"] for d in scan], "System Check", missing, outdated,
-                                        check_runtime_environment(None))
+            self.set_status(f"{len(self.prog_ticked)} program(s) ticked. One that says ⚠️ is never ticked for you: press Enter on it first.")
+        elif bid == "btn-prog-none":
+            self.prog_ticked = set()
+            self.refresh_syscheck_page()
+        elif bid == "btn-prog-check":
+            age = (getattr(self, "tool_report", None) or {}).get("lists_age")
+            if age is not None and age > 3 * 86400 and detect_package_manager()[0] in ("apt", "dnf"):
+                self._tu_refresh_lists()
+            else:
+                self._start_tool_check(True)
         return True
 
     # =========================================================================================
@@ -72155,68 +72318,6 @@ class BackupManagerApp(App):
     # =========================================================================================
     # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
     # =========================================================================================
-    def _compose_toolupdates_pane(self) -> ComposeResult:
-        with LazyPane(id="view-toolupdates", classes="view-pane"):
-            yield Label("Checks the tools backupmanager relies on against your distro's repositories and the newest "
-                        "upstream releases, and warns about updates that need care. Nothing is installed without "
-                        "asking.", classes="hint")
-            yield Label("Not checked yet — press Check Now.", id="tu-status")
-            with Horizontal(classes="toolbar"):
-                yield Button("🔄 Check Now", variant="primary", id="btn-tu-check")
-                yield Button("📋 Details & Warnings", id="btn-tu-details")
-                yield Button("⬆ Update Selected…", variant="success", id="btn-tu-update")
-                yield Button("⬆ Update All…", variant="warning", id="btn-tu-update-all")
-                yield Button("🗂 Refresh Package Lists", id="btn-tu-refresh")
-            yield Checkbox("Check tool versions when backupmanager starts (at most once a day)",
-                           value=bool(self.state.get("tool_update_check", True)), id="tu-auto")
-            yield DataTable(id="tu-table")
-            yield Label("Notes for the highlighted tool:", classes="section-header")
-            yield TextArea("", read_only=True, soft_wrap=True, show_line_numbers=False, id="tu-notes")
-
-    def _tu_rows(self) -> list[dict]:
-        return (getattr(self, "tool_report", None) or {}).get("rows", [])
-
-    def _tu_selected(self) -> dict | None:
-        rows = self._tu_rows()
-        t = self.query_one("#tu-table", DataTable)
-        if rows and t.cursor_row is not None and 0 <= t.cursor_row < len(rows):
-            return rows[t.cursor_row]
-        return None
-
-    def refresh_toolupdates_page(self) -> None:
-        rep = getattr(self, "tool_report", None)
-        t = self.query_one("#tu-table", DataTable)
-        prev = t.cursor_row
-        t.clear()
-        if getattr(self, "tool_checking", False):
-            self.query_one("#tu-status", Label).update(f"⏳ {getattr(self, 'tool_progress', 'Checking…')}")
-        elif not rep:
-            self.query_one("#tu-status", Label).update("Not checked yet — press 🔄 Check Now.")
-        else:
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rep["checked"]))
-            n_up = sum(1 for r in rep["rows"] if r.get("update") and not r.get("blocked"))
-            n_warn = sum(1 for r in rep["rows"] if r["severity"] >= 2)
-            line = (f"{rep['distro']} · {DISTRO_FAMILY_LABELS.get(rep['family'], rep['family'])} · "
-                    f"{rep['pm'] or 'no package manager'} · checked {when} · "
-                    f"[bold]{n_up}[/bold] update(s), [bold]{n_warn}[/bold] warning(s)")
-            age = rep.get("lists_age")
-            if age is not None and age > 3 * 86400 and rep["pm"] in ("apt", "dnf"):
-                line += (f"\n[yellow]Package lists are {int(age // 86400)} days old — press 🗂 Refresh Package Lists "
-                         "for current 'Distro has' versions.[/yellow]")
-            if rep["pm"] == "pacman" and not shutil.which("checkupdates"):
-                line += ("\n[dim]Tip: install pacman-contrib — its `checkupdates` gives current versions without "
-                         "touching your system's package databases.[/dim]")
-            self.query_one("#tu-status", Label).update(line)
-        for r in self._tu_rows():
-            t.add_row(r["label"], r["installed"] or "?", r["source"], r["repo"] or "—", r["upstream"] or "—",
-                      r["status"])
-        if prev is not None and 0 <= prev < t.row_count:
-            t.move_cursor(row=prev)
-        self._tu_show_notes()
-        busy = getattr(self, "tool_checking", False)
-        self.query_one("#btn-tu-check", Button).disabled = busy
-        self.query_one("#btn-tu-check", Button).label = "⏳ Checking…" if busy else "🔄 Check Now"
-
     def _tu_notes_text(self, r: dict) -> str:
         icon = {"block": "⛔", "warn": "⚠️", "info": "ℹ️"}
         lines = [f"{r['label']} — installed {r['installed'] or '?'} ({r['source']})"]
@@ -72227,16 +72328,10 @@ class BackupManagerApp(App):
         lines += [f"{icon[sev]} {text}" for sev, text in r["notes"]] or ["No known upgrade issues."]
         return "\n".join(lines)
 
-    def _tu_show_notes(self) -> None:
-        r = self._tu_selected()
-        self.query_one("#tu-notes", TextArea).load_text(self._tu_notes_text(r) if r else "")
-
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if not self.screen_stack:      # (the app is closing: a late highlight has nothing left to show in)
             return
-        if event.data_table.id == "tu-table":
-            self._tu_show_notes()
-        elif event.data_table.id == "remotes-table":
+        if event.data_table.id == "remotes-table":
             self._show_remote_usage()
         elif event.data_table.id == "health-table" and "remotehealth" in NS_LOADED:
             self._health_detail()
@@ -72731,19 +72826,19 @@ class BackupManagerApp(App):
     def _start_tool_check(self, manual: bool) -> None:
         self.tool_checking = True
         self.tool_progress = "Checking…"
-        if self.current_view == "view-toolupdates":
-            self.refresh_toolupdates_page()
+        if self.current_view == "view-syscheck":
+            self.refresh_syscheck_page()
         if manual:
             self.notify("Checking tool versions… this can take a minute (package manager + GitHub).",
-                        title="Tool Updates", timeout=5)
+                        title="Programs", timeout=5)
         self._tool_check_worker(manual)
 
     @work(thread=True, exclusive=True, group="tool-check")
     def _tool_check_worker(self, manual: bool) -> None:
         def progress(msg: str) -> None:
             self.tool_progress = msg
-            if self.current_view == "view-toolupdates":
-                self.call_from_thread(self.refresh_toolupdates_page)
+            if self.current_view == "view-syscheck":
+                self.call_from_thread(self.refresh_syscheck_page)
 
         try:
             report = tool_update_report(self.state, getattr(self, "remotes_list", []), progress)
@@ -72757,45 +72852,19 @@ class BackupManagerApp(App):
         self.tool_report = report
         self.state["last_tool_check"] = report["checked"]
         save_state(self.state)
-        if self.current_view == "view-toolupdates":
-            self.refresh_toolupdates_page()
+        if self.current_view == "view-syscheck":
+            self.refresh_syscheck_page()
         if report.get("error"):
             self.set_status(f"⚠️ Tool check failed: {report['error']}")
             return
         ups = [r["label"] for r in report["rows"] if r.get("update") and not r.get("blocked")]
         warns = [r["label"] for r in report["rows"] if r["severity"] >= 2]
-        msg = (f"Tool Updates: {len(ups)} update(s)" + (f" ({', '.join(ups)})" if ups else "")
+        msg = (f"Programs: {len(ups)} update(s)" + (f" ({', '.join(ups)})" if ups else "")
                + (f", ⚠️ needs attention: {', '.join(warns)}" if warns else ""))
         self.set_status(("⬆️ " if ups or warns else "✅ ") + msg + ("" if ups or warns else " — all current."))
         if manual or ups or warns:
-            self.notify(msg + ("" if manual else " — System → Tool Updates."), title="Tool Updates",
+            self.notify(msg + ("" if manual else " — System → Programs This App Uses."), title="Programs",
                         severity="warning" if warns else "information", timeout=8 if manual else 12)
-
-    def _handle_toolupdates_button(self, bid: str) -> bool:
-        if not bid.startswith("btn-tu-"):
-            return False
-        if bid == "btn-tu-check":
-            self._start_tool_check(True)
-        elif bid == "btn-tu-details":
-            r = self._tu_selected()
-            if not r:
-                self.set_status("Press 🔄 Check Now first, then pick a tool.")
-            else:
-                self.push_screen(ResticSnapshotsModal(f"{r['label']}: details & warnings", self._tu_notes_text(r)))
-        elif bid == "btn-tu-refresh":
-            self._tu_refresh_lists()
-        elif bid in ("btn-tu-update", "btn-tu-update-all"):
-            rep = getattr(self, "tool_report", None)
-            if not rep:
-                self.set_status("Press 🔄 Check Now first.")
-                return True
-            if bid == "btn-tu-update":
-                r = self._tu_selected()
-                rows = [r] if r else []
-            else:
-                rows = [r for r in rep["rows"] if r.get("update")]
-            self._tu_confirm_update(rows, rep)
-        return True
 
     def _tu_refresh_lists(self) -> None:
         pm, _ = detect_package_manager()
@@ -72804,7 +72873,7 @@ class BackupManagerApp(App):
         if pm == "pacman":
             self.notify("On Arch, refreshing the databases on their own (pacman -Sy) leads to partial upgrades. "
                         "Install pacman-contrib: its `checkupdates` gives current versions safely.",
-                        title="Tool Updates", severity="warning", timeout=12)
+                        title="Programs", severity="warning", timeout=12)
             return
         if not cmd:
             self.set_status("No supported package manager found.")
@@ -72816,57 +72885,6 @@ class BackupManagerApp(App):
             except EOFError:
                 pass
         self._start_tool_check(True)
-
-    def _tu_confirm_update(self, rows: list[dict], rep: dict) -> None:
-        upstream_rclone = False
-        actionable = [r for r in rows if r.get("update")]
-        rc_row = next((r for r in rows if r["id"] == "rclone"), None)
-        if rc_row and rc_row["kind"] == "pkg" and rc_row["severity"] >= 2 and "upstream" in rc_row["status"]:
-            upstream_rclone = bool(rclone_upstream_package_steps(rep["family"]))
-        if not actionable and not upstream_rclone:
-            r = rows[0] if len(rows) == 1 else None
-            self.set_status(f"Nothing to update for {r['label']}: {r['status']}" if r
-                            else "Nothing to update — everything is current for your distro.")
-            return
-        plan_rows = actionable + ([r for r in rep["rows"] if r.get("blocked") and r not in actionable]
-                                  if rep["pm"] == "pacman" else [])
-        steps, notes = tool_update_plan(plan_rows, rep["family"], rep["pm"], upstream_rclone)
-        if not steps:
-            self.notify(" ".join(notes) or "Nothing can be updated automatically here.", title="Tool Updates",
-                        severity="warning", timeout=12)
-            return
-        warn_lines = []
-        # pacman -Syu updates everything (kernel and ZFS included), so every tool's warnings apply.
-        for r in (rep["rows"] if rep["pm"] == "pacman" and any(c[:3] == ["sudo", "pacman", "-Syu"] for c in steps)
-                  else rows):
-            for sev, text in r["notes"]:
-                if sev in ("block", "warn"):
-                    warn_lines.append(f"{'⛔' if sev == 'block' else '⚠️'} [bold]{r['label']}:[/bold] {text}")
-        body = ("These commands run in the terminal, in this order:\n\n[cyan]"
-                + "\n".join(shlex.join(c) for c in steps) + "[/cyan]")
-        if notes:
-            body += "\n\n" + "\n".join(f"• {n}" for n in notes)
-        if warn_lines:
-            body += "\n\n[bold]Before you go ahead:[/bold]\n" + "\n".join(warn_lines)
-        names = ", ".join(r["label"] for r in actionable if not r.get("blocked")) or "rclone"
-
-        def go() -> None:
-            with self.suspend():
-                ok = run_admin_steps(steps)
-                try:
-                    input("\nPress Enter to return to backupmanager… ")
-                except EOFError:
-                    pass
-            self.set_status(("✅ Update finished" if ok else "⚠️ Update stopped early") + " — re-checking versions…")
-            touched = {r["id"] for r in actionable} | ({"rclone"} if upstream_rclone else set())
-            self._start_tool_check(False)
-            if ok and touched & {"rclone", "fuse"}:
-                self._tu_offer_restarts()
-            if ok and "zfs" in touched:
-                self.notify("ZFS was updated: reboot so the kernel module matches the tools. Don't run "
-                            "`zpool upgrade` on boot pools.", title="Tool Updates", severity="warning", timeout=20)
-
-        self._confirm(f"⬆ Update {names}?", body, "Run Update", go, variant="warning")
 
     def _tu_offer_restarts(self) -> None:
         mounts = [m["unit_name"] for m in self.state.get("mounts", []) if m.get("unit_name")]
@@ -73417,8 +73435,6 @@ class BackupManagerApp(App):
             self._switch_to_view(bid[len("btn-home-go-"):])
             return True
         if self._handle_update_button(bid):
-            return True
-        if self._handle_toolupdates_button(bid):
             return True
         if self._handle_fstab_button(bid) or self._handle_share_button_or_offer(bid):
             return True

@@ -294,19 +294,23 @@
         return True
 
     # =========================================================================================
-    # --- SYSTEM CHECK: every package backupmanager uses, what it's for, what's missing ---
+    # --- PROGRAMS: everything backupmanager uses — missing, old or fine; tick some, one button ---
     # =========================================================================================
     def _compose_syscheck_pane(self) -> ComposeResult:
         with LazyPane(id="view-syscheck", classes="view-pane"):
-            yield Label("Everything backupmanager can use on this computer: what's installed, what's missing, which "
-                        "package provides it on your distro and which pages need it.", classes="hint")
-            yield Label("", id="sc-env")
+            yield Label("The programs backupmanager works with. What needs you is at the top. Tick one or more (Space, or click the box), "
+                        "then press the green button: missing ones are installed, old ones updated. You see every command first.",
+                        classes="hint")
+            yield Label("", id="prog-status")
             with Horizontal(classes="toolbar"):
-                yield Button("⬇ Install All Missing…", variant="success", id="btn-sc-install-all")
-                yield Button("⬇ Install Selected…", variant="primary", id="btn-sc-install-one")
-                yield Button("🔄 Re-check", id="btn-sc-refresh")
-                yield Checkbox("Only show missing / problems", value=True, id="sc-only-missing")
-            yield DataTable(id="sc-table")
+                yield Button("⬇ Install / Update Ticked…", variant="success", id="btn-prog-go")
+                yield Button("☑ Tick What's Safe", id="btn-prog-safe")
+                yield Button("☐ Untick All", id="btn-prog-none")
+                yield Button("🔄 Check Again", id="btn-prog-check")
+                yield Checkbox("Show programs I don't need", value=False, id="prog-all")
+            yield TickTable(id="prog-table")
+            yield Checkbox("Look for new versions when backupmanager starts (at most once a day)",
+                           value=bool(self.state.get("tool_update_check", True)), id="tu-auto")
 
     def _dep_users(self) -> dict[str, list[str]]:
         users: dict[str, list[str]] = {}
@@ -322,57 +326,158 @@
             users.setdefault(d, []).append(what)
         return users
 
+    def _programs_needed(self) -> set[str]:
+        """The programs your own jobs, mounts and turned-on pages use (and what the app itself can't do without)."""
+        st, need = self.state, set(STARTUP_DEPS)
+        syncs = st.get("syncs", [])
+        for used, view in ((syncs, "view-syncs"), (st.get("mounts"), "view-mounts"), (st.get("restic_jobs"), "view-restic"),
+                           (st.get("backrest_jobs"), "view-restic"), (st.get("cfgbak_jobs"), "view-cfgbak")):
+            if used:
+                need.update(self._deps_for_view(view))
+        if syncs and all(j.get("tool") == "rsync" for j in syncs) and not st.get("mounts"):
+            need.discard("rclone")
+        for j in st.get("backup_jobs", []):
+            need.update(self._deps_for_view(f"view-{j.get('engine')}"))
+        return need
+
     def refresh_syscheck_page(self) -> None:
-        self._core_env_problems = None
-        env = list(dict.fromkeys((self._core_env_problems or []) + check_runtime_environment(None)))
-        self.query_one("#sc-env", Label).update(
-            ("[bold yellow]System warnings:[/bold yellow]\n" + "\n".join(f"  ⚠️ {e}" for e in env)) if env else
-            "[green]No system warnings.[/green]")
         scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
-        only_bad = self.query_one("#sc-only-missing", Checkbox).value
-        users = self._dep_users()
-        self.sc_rows = []
-        t = self.query_one("#sc-table", DataTable)
+        rep = getattr(self, "tool_report", None)
+        rows = program_rows(scan, rep, self._programs_needed(), self._dep_users())
+        if not hasattr(self, "prog_ticked"):
+            self.prog_ticked = set()
+        self.prog_ticked &= {r["id"] for r in rows if r["do"]}      # (what's done meanwhile isn't ticked any more)
+        show_all = self.query_one("#prog-all", Checkbox).value
+        self.prog_rows = [r for r in rows if show_all or r["rank"] < 3 or r["id"] in self.prog_ticked]
+        t = self.query_one("#prog-table", DataTable)
+        at = t.cursor_row
         t.clear()
-        family = DISTRO_FAMILY_LABELS.get(distro_family(), "")
-        for d in sorted(scan, key=lambda x: (x["installed"] and not x["outdated"], x["id"])):
-            bad = not d["installed"] or d["outdated"]
-            if only_bad and not bad:
-                continue
-            status = "❌ missing" if not d["installed"] else ("⚠️ unsupported version" if d["outdated"] else "✅ installed")
-            dep = DEPENDENCY_BY_ID.get(d["id"], {})
-            pkg = d.get("package") or "—"
-            if d.get("pm_note"):
-                pkg += "  (see note)"
-            t.add_row(status, d["id"], pkg, dep.get("purpose", ""), ", ".join(users.get(d["id"], [])) or "optional")
-            self.sc_rows.append(d)
-        if not self.sc_rows:
-            t.add_row("✅", "Nothing missing", "", f"Everything backupmanager can use is installed ({family}).", "")
-        missing = [d for d in scan if not d["installed"]]
-        self.set_status(f"System Check: {len(missing)} missing, "
-                        f"{sum(1 for d in scan if d['outdated'])} unsupported version(s), {len(env)} warning(s).")
+        for r in self.prog_rows:
+            t.add_row("☑" if r["id"] in self.prog_ticked else "☐" if r["do"] else " ", r["label"], r["status"], r["version"], r["for"])
+        if at is not None and 0 <= at < t.row_count:
+            t.move_cursor(row=at)
+        todo = [r for r in rows if r["rank"] < 2 and r["status"][0] != "⛔"]
+        busy = getattr(self, "tool_checking", False)
+        line = (f"⏳ {getattr(self, 'tool_progress', 'Looking for new versions…')}" if busy else
+                "Versions not looked up yet: press 🔄 Check Again." if not rep else
+                f"Checked {time.strftime('%Y-%m-%d %H:%M', time.localtime(rep['checked']))}.")
+        line = (f"[bold]{len(todo)} program(s) need you.[/bold] " if todo else "[green]✅ Everything you use is here.[/green] ") + line
+        hidden = sum(1 for r in rows if r["rank"] == 3) if not show_all else 0
+        if hidden:
+            line += f" {hidden} more you don't need are hidden."
+        self._core_env_problems = None
+        if env := list(dict.fromkeys(check_runtime_environment(None))):
+            line += f"\n[yellow]⚠️ {len(env)} warning(s) about this computer: see 🩺 Setup Doctor.[/yellow]"
+        age = (rep or {}).get("lists_age")
+        if age is not None and age > 3 * 86400 and rep["pm"] in ("apt", "dnf"):
+            line += f"\n[yellow]Your system's package lists are {int(age // 86400)} days old. 🔄 Check Again can refresh them.[/yellow]"
+        self.query_one("#prog-status", Label).update(line)
+        self._prog_button()
+        self.query_one("#btn-prog-check", Button).disabled = busy
+
+    def _prog_button(self) -> None:
+        n = len(getattr(self, "prog_ticked", ()))
+        b = self.query_one("#btn-prog-go", Button)
+        b.label, b.disabled = (f"⬇ Install / Update Ticked ({n})…" if n else "⬇ Install / Update Ticked…"), not n
+
+    def _prog_row(self) -> dict | None:
+        rows, at = getattr(self, "prog_rows", []), self.query_one("#prog-table", DataTable).cursor_row
+        return rows[at] if at is not None and 0 <= at < len(rows) else None
+
+    def _prog_tick(self) -> None:
+        r = self._prog_row()
+        if not r:
+            return
+        if not r["do"]:
+            self.set_status(f"Nothing to do for {r['label']}: {r['status']}")
+            return
+        self.prog_ticked ^= {r["id"]}
+        t = self.query_one("#prog-table", DataTable)
+        t.update_cell_at(Coordinate(t.cursor_row, 0), "☑" if r["id"] in self.prog_ticked else "☐")
+        self._prog_button()
+
+    def _prog_details(self, r: dict) -> None:
+        d, users = r["dep"], self._dep_users().get(r["id"], [])
+        dep = DEPENDENCY_BY_ID.get(r["id"], {})
+        L = [f"{r['label']}: {r['status']}", "", dep.get("purpose", ""), "",
+             "Your own jobs use it." if r["needed"] else "None of your jobs use it."]
+        if users:
+            L.append(f"Used by: {', '.join(users)}")
+        L += [f"Package: {d.get('package') or '—'}", *([d["pm_note"]] if d.get("pm_note") else [])]
+        if r["tool"]:
+            L += ["", self._tu_notes_text(r["tool"])]
+        self._show_text(f"📦 {r['label']}", "\n".join(L))
+
+    def _prog_row_menu(self) -> list:
+        r = self._prog_row()
+        if not r:
+            return []
+        items = [("📋 Details & warnings", lambda: self._prog_details(r))]
+        if r["do"]:
+            items.insert(0, (f"⬇ {'Install' if r['do'] == 'install' else 'Update'} only {r['label']}…", lambda: self._prog_go([r])))
+            items.insert(1, ("☐ Untick" if r["id"] in self.prog_ticked else "☑ Tick", self._prog_tick))
+        return items
+
+    def _prog_go(self, rows: list[dict]) -> None:
+        """Install what's missing and update what's old among ROWS: every command is shown first."""
+        rep = getattr(self, "tool_report", None)
+        pm, _ = detect_package_manager()
+        steps, notes = program_plan(rows, rep, distro_family(), pm)
+        if not steps:
+            self._show_text("Nothing can be installed from here", "\n\n".join(notes) or "There's nothing to do for these.")
+            return
+        new, old = [r["label"] for r in rows if r["do"] == "install"], [r["label"] for r in rows if r["do"] == "update"]
+        # (on Arch the whole system goes along, so every program's warnings count)
+        whole = any(c[:3] == ["sudo", "pacman", "-Syu"] for c in steps)
+        warn = [f"{'⛔' if sev == 'block' else '⚠️'} [bold]{escape_markup(t['label'])}:[/bold] {escape_markup(text)}"
+                for t in ((rep or {}).get("rows", []) if whole else [r["tool"] for r in rows if r["tool"] and r["do"] == "update"])
+                for sev, text in t["notes"] if sev in ("block", "warn")]
+        body = ("[bold]Install:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
+        body += "\nThese commands run in the terminal, in this order:\n\n[cyan]" + escape_markup(describe_install_plan(steps)) + "[/cyan]"
+        if notes:
+            body += "\n\n" + "\n".join(f"• {escape_markup(n)}" for n in notes)
+        if warn:
+            body += "\n\n[bold]Read this first:[/bold]\n" + "\n".join(warn)
+
+        def go() -> None:
+            with self.suspend():
+                ok = run_admin_steps(steps)
+                press_enter()
+            have = {d["id"]: d["installed"] for d in scan_dependencies([r["id"] for r in rows])}
+            left = [r["label"] for r in rows if not have.get(r["id"])]
+            self.prog_ticked -= {r["id"] for r in rows if have.get(r["id"])}
+            self.refresh_all()
+            self.update_dependency_indicator()
+            self.set_status(f"⚠️ Still not installed: {', '.join(left)}" if left else
+                            "✅ Done. Looking at the versions again…" if ok else "⚠️ It stopped early: see what it said in the terminal.")
+            done = {r["id"] for r in rows if r["do"] == "update"}
+            self._start_tool_check(False)
+            if ok and done & {"rclone", "fuse"}:
+                self._tu_offer_restarts()
+            if ok and "zfs" in done:
+                self.notify("ZFS was updated: restart the computer, so its two halves match again. Don't run `zpool upgrade` on a pool the "
+                            "computer starts from.", title="Programs", severity="warning", timeout=20)
+
+        self._confirm("⬇ Install / update these programs?", body, "Go Ahead", go, variant="warning" if warn else "primary")
 
     def _handle_syscheck_button(self, bid: str) -> bool:
-        if not bid.startswith("btn-sc-"):
+        if not bid.startswith("btn-prog-"):
             return False
-        if bid == "btn-sc-refresh":
+        rows = getattr(self, "prog_rows", [])
+        if bid == "btn-prog-go":
+            self._prog_go([r for r in rows if r["id"] in self.prog_ticked])
+        elif bid == "btn-prog-safe":
+            self.prog_ticked |= {r["id"] for r in rows if r["tick"]}
             self.refresh_syscheck_page()
-        elif bid in ("btn-sc-install-all", "btn-sc-install-one"):
-            scan = scan_dependencies([d["id"] for d in DEPENDENCIES])
-            if bid == "btn-sc-install-one":
-                t = self.query_one("#sc-table", DataTable)
-                rows = getattr(self, "sc_rows", [])
-                if not rows or t.cursor_row is None or not (0 <= t.cursor_row < len(rows)):
-                    self.set_status("Select a missing package first.")
-                    return True
-                pick = rows[t.cursor_row]["id"]
-                scan = [d for d in scan if d["id"] == pick]
-            missing = [d for d in scan if not d["installed"]]
-            outdated = [d for d in scan if d["installed"] and d["outdated"]]
-            if not missing and not outdated:
-                self.set_status("Nothing to install there.")
-                return True
-            self._open_dependency_modal([d["id"] for d in scan], "System Check", missing, outdated,
-                                        check_runtime_environment(None))
+            self.set_status(f"{len(self.prog_ticked)} program(s) ticked. One that says ⚠️ is never ticked for you: press Enter on it first.")
+        elif bid == "btn-prog-none":
+            self.prog_ticked = set()
+            self.refresh_syscheck_page()
+        elif bid == "btn-prog-check":
+            age = (getattr(self, "tool_report", None) or {}).get("lists_age")
+            if age is not None and age > 3 * 86400 and detect_package_manager()[0] in ("apt", "dnf"):
+                self._tu_refresh_lists()
+            else:
+                self._start_tool_check(True)
         return True
 

@@ -1,68 +1,6 @@
     # =========================================================================================
     # --- TOOL UPDATES (rclone, restic, ZFS, …) ---
     # =========================================================================================
-    def _compose_toolupdates_pane(self) -> ComposeResult:
-        with LazyPane(id="view-toolupdates", classes="view-pane"):
-            yield Label("Checks the tools backupmanager relies on against your distro's repositories and the newest "
-                        "upstream releases, and warns about updates that need care. Nothing is installed without "
-                        "asking.", classes="hint")
-            yield Label("Not checked yet — press Check Now.", id="tu-status")
-            with Horizontal(classes="toolbar"):
-                yield Button("🔄 Check Now", variant="primary", id="btn-tu-check")
-                yield Button("📋 Details & Warnings", id="btn-tu-details")
-                yield Button("⬆ Update Selected…", variant="success", id="btn-tu-update")
-                yield Button("⬆ Update All…", variant="warning", id="btn-tu-update-all")
-                yield Button("🗂 Refresh Package Lists", id="btn-tu-refresh")
-            yield Checkbox("Check tool versions when backupmanager starts (at most once a day)",
-                           value=bool(self.state.get("tool_update_check", True)), id="tu-auto")
-            yield DataTable(id="tu-table")
-            yield Label("Notes for the highlighted tool:", classes="section-header")
-            yield TextArea("", read_only=True, soft_wrap=True, show_line_numbers=False, id="tu-notes")
-
-    def _tu_rows(self) -> list[dict]:
-        return (getattr(self, "tool_report", None) or {}).get("rows", [])
-
-    def _tu_selected(self) -> dict | None:
-        rows = self._tu_rows()
-        t = self.query_one("#tu-table", DataTable)
-        if rows and t.cursor_row is not None and 0 <= t.cursor_row < len(rows):
-            return rows[t.cursor_row]
-        return None
-
-    def refresh_toolupdates_page(self) -> None:
-        rep = getattr(self, "tool_report", None)
-        t = self.query_one("#tu-table", DataTable)
-        prev = t.cursor_row
-        t.clear()
-        if getattr(self, "tool_checking", False):
-            self.query_one("#tu-status", Label).update(f"⏳ {getattr(self, 'tool_progress', 'Checking…')}")
-        elif not rep:
-            self.query_one("#tu-status", Label).update("Not checked yet — press 🔄 Check Now.")
-        else:
-            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(rep["checked"]))
-            n_up = sum(1 for r in rep["rows"] if r.get("update") and not r.get("blocked"))
-            n_warn = sum(1 for r in rep["rows"] if r["severity"] >= 2)
-            line = (f"{rep['distro']} · {DISTRO_FAMILY_LABELS.get(rep['family'], rep['family'])} · "
-                    f"{rep['pm'] or 'no package manager'} · checked {when} · "
-                    f"[bold]{n_up}[/bold] update(s), [bold]{n_warn}[/bold] warning(s)")
-            age = rep.get("lists_age")
-            if age is not None and age > 3 * 86400 and rep["pm"] in ("apt", "dnf"):
-                line += (f"\n[yellow]Package lists are {int(age // 86400)} days old — press 🗂 Refresh Package Lists "
-                         "for current 'Distro has' versions.[/yellow]")
-            if rep["pm"] == "pacman" and not shutil.which("checkupdates"):
-                line += ("\n[dim]Tip: install pacman-contrib — its `checkupdates` gives current versions without "
-                         "touching your system's package databases.[/dim]")
-            self.query_one("#tu-status", Label).update(line)
-        for r in self._tu_rows():
-            t.add_row(r["label"], r["installed"] or "?", r["source"], r["repo"] or "—", r["upstream"] or "—",
-                      r["status"])
-        if prev is not None and 0 <= prev < t.row_count:
-            t.move_cursor(row=prev)
-        self._tu_show_notes()
-        busy = getattr(self, "tool_checking", False)
-        self.query_one("#btn-tu-check", Button).disabled = busy
-        self.query_one("#btn-tu-check", Button).label = "⏳ Checking…" if busy else "🔄 Check Now"
-
     def _tu_notes_text(self, r: dict) -> str:
         icon = {"block": "⛔", "warn": "⚠️", "info": "ℹ️"}
         lines = [f"{r['label']} — installed {r['installed'] or '?'} ({r['source']})"]
@@ -73,16 +11,10 @@
         lines += [f"{icon[sev]} {text}" for sev, text in r["notes"]] or ["No known upgrade issues."]
         return "\n".join(lines)
 
-    def _tu_show_notes(self) -> None:
-        r = self._tu_selected()
-        self.query_one("#tu-notes", TextArea).load_text(self._tu_notes_text(r) if r else "")
-
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
         if not self.screen_stack:      # (the app is closing: a late highlight has nothing left to show in)
             return
-        if event.data_table.id == "tu-table":
-            self._tu_show_notes()
-        elif event.data_table.id == "remotes-table":
+        if event.data_table.id == "remotes-table":
             self._show_remote_usage()
         elif event.data_table.id == "health-table" and "remotehealth" in NS_LOADED:
             self._health_detail()
@@ -577,19 +509,19 @@
     def _start_tool_check(self, manual: bool) -> None:
         self.tool_checking = True
         self.tool_progress = "Checking…"
-        if self.current_view == "view-toolupdates":
-            self.refresh_toolupdates_page()
+        if self.current_view == "view-syscheck":
+            self.refresh_syscheck_page()
         if manual:
             self.notify("Checking tool versions… this can take a minute (package manager + GitHub).",
-                        title="Tool Updates", timeout=5)
+                        title="Programs", timeout=5)
         self._tool_check_worker(manual)
 
     @work(thread=True, exclusive=True, group="tool-check")
     def _tool_check_worker(self, manual: bool) -> None:
         def progress(msg: str) -> None:
             self.tool_progress = msg
-            if self.current_view == "view-toolupdates":
-                self.call_from_thread(self.refresh_toolupdates_page)
+            if self.current_view == "view-syscheck":
+                self.call_from_thread(self.refresh_syscheck_page)
 
         try:
             report = tool_update_report(self.state, getattr(self, "remotes_list", []), progress)
@@ -603,45 +535,19 @@
         self.tool_report = report
         self.state["last_tool_check"] = report["checked"]
         save_state(self.state)
-        if self.current_view == "view-toolupdates":
-            self.refresh_toolupdates_page()
+        if self.current_view == "view-syscheck":
+            self.refresh_syscheck_page()
         if report.get("error"):
             self.set_status(f"⚠️ Tool check failed: {report['error']}")
             return
         ups = [r["label"] for r in report["rows"] if r.get("update") and not r.get("blocked")]
         warns = [r["label"] for r in report["rows"] if r["severity"] >= 2]
-        msg = (f"Tool Updates: {len(ups)} update(s)" + (f" ({', '.join(ups)})" if ups else "")
+        msg = (f"Programs: {len(ups)} update(s)" + (f" ({', '.join(ups)})" if ups else "")
                + (f", ⚠️ needs attention: {', '.join(warns)}" if warns else ""))
         self.set_status(("⬆️ " if ups or warns else "✅ ") + msg + ("" if ups or warns else " — all current."))
         if manual or ups or warns:
-            self.notify(msg + ("" if manual else " — System → Tool Updates."), title="Tool Updates",
+            self.notify(msg + ("" if manual else " — System → Programs This App Uses."), title="Programs",
                         severity="warning" if warns else "information", timeout=8 if manual else 12)
-
-    def _handle_toolupdates_button(self, bid: str) -> bool:
-        if not bid.startswith("btn-tu-"):
-            return False
-        if bid == "btn-tu-check":
-            self._start_tool_check(True)
-        elif bid == "btn-tu-details":
-            r = self._tu_selected()
-            if not r:
-                self.set_status("Press 🔄 Check Now first, then pick a tool.")
-            else:
-                self.push_screen(ResticSnapshotsModal(f"{r['label']}: details & warnings", self._tu_notes_text(r)))
-        elif bid == "btn-tu-refresh":
-            self._tu_refresh_lists()
-        elif bid in ("btn-tu-update", "btn-tu-update-all"):
-            rep = getattr(self, "tool_report", None)
-            if not rep:
-                self.set_status("Press 🔄 Check Now first.")
-                return True
-            if bid == "btn-tu-update":
-                r = self._tu_selected()
-                rows = [r] if r else []
-            else:
-                rows = [r for r in rep["rows"] if r.get("update")]
-            self._tu_confirm_update(rows, rep)
-        return True
 
     def _tu_refresh_lists(self) -> None:
         pm, _ = detect_package_manager()
@@ -650,7 +556,7 @@
         if pm == "pacman":
             self.notify("On Arch, refreshing the databases on their own (pacman -Sy) leads to partial upgrades. "
                         "Install pacman-contrib: its `checkupdates` gives current versions safely.",
-                        title="Tool Updates", severity="warning", timeout=12)
+                        title="Programs", severity="warning", timeout=12)
             return
         if not cmd:
             self.set_status("No supported package manager found.")
@@ -662,57 +568,6 @@
             except EOFError:
                 pass
         self._start_tool_check(True)
-
-    def _tu_confirm_update(self, rows: list[dict], rep: dict) -> None:
-        upstream_rclone = False
-        actionable = [r for r in rows if r.get("update")]
-        rc_row = next((r for r in rows if r["id"] == "rclone"), None)
-        if rc_row and rc_row["kind"] == "pkg" and rc_row["severity"] >= 2 and "upstream" in rc_row["status"]:
-            upstream_rclone = bool(rclone_upstream_package_steps(rep["family"]))
-        if not actionable and not upstream_rclone:
-            r = rows[0] if len(rows) == 1 else None
-            self.set_status(f"Nothing to update for {r['label']}: {r['status']}" if r
-                            else "Nothing to update — everything is current for your distro.")
-            return
-        plan_rows = actionable + ([r for r in rep["rows"] if r.get("blocked") and r not in actionable]
-                                  if rep["pm"] == "pacman" else [])
-        steps, notes = tool_update_plan(plan_rows, rep["family"], rep["pm"], upstream_rclone)
-        if not steps:
-            self.notify(" ".join(notes) or "Nothing can be updated automatically here.", title="Tool Updates",
-                        severity="warning", timeout=12)
-            return
-        warn_lines = []
-        # pacman -Syu updates everything (kernel and ZFS included), so every tool's warnings apply.
-        for r in (rep["rows"] if rep["pm"] == "pacman" and any(c[:3] == ["sudo", "pacman", "-Syu"] for c in steps)
-                  else rows):
-            for sev, text in r["notes"]:
-                if sev in ("block", "warn"):
-                    warn_lines.append(f"{'⛔' if sev == 'block' else '⚠️'} [bold]{r['label']}:[/bold] {text}")
-        body = ("These commands run in the terminal, in this order:\n\n[cyan]"
-                + "\n".join(shlex.join(c) for c in steps) + "[/cyan]")
-        if notes:
-            body += "\n\n" + "\n".join(f"• {n}" for n in notes)
-        if warn_lines:
-            body += "\n\n[bold]Before you go ahead:[/bold]\n" + "\n".join(warn_lines)
-        names = ", ".join(r["label"] for r in actionable if not r.get("blocked")) or "rclone"
-
-        def go() -> None:
-            with self.suspend():
-                ok = run_admin_steps(steps)
-                try:
-                    input("\nPress Enter to return to backupmanager… ")
-                except EOFError:
-                    pass
-            self.set_status(("✅ Update finished" if ok else "⚠️ Update stopped early") + " — re-checking versions…")
-            touched = {r["id"] for r in actionable} | ({"rclone"} if upstream_rclone else set())
-            self._start_tool_check(False)
-            if ok and touched & {"rclone", "fuse"}:
-                self._tu_offer_restarts()
-            if ok and "zfs" in touched:
-                self.notify("ZFS was updated: reboot so the kernel module matches the tools. Don't run "
-                            "`zpool upgrade` on boot pools.", title="Tool Updates", severity="warning", timeout=20)
-
-        self._confirm(f"⬆ Update {names}?", body, "Run Update", go, variant="warning")
 
     def _tu_offer_restarts(self) -> None:
         mounts = [m["unit_name"] for m in self.state.get("mounts", []) if m.get("unit_name")]

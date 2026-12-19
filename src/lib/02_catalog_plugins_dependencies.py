@@ -29,9 +29,9 @@ MENU_GROUPS: dict[str, dict[str, str]] = {
     "cat-cloud": {**{v: "☁ Rclone" for v in ("view-remotes", "view-syncs", "view-mounts", "view-settings")},
                   **{v: "🔄 Other ways to sync" for v in ("view-rsync", "view-syncthing")}},
     "cat-system": {**{v: "🔔 Alerts & monitoring" for v in ("view-notify", "view-osalerts", "view-uptime")},
-                   **{v: "🩺 Health & logs" for v in ("view-doctor", "view-syscheck", "view-logs", "view-activity",
+                   **{v: "🩺 Health & logs" for v in ("view-doctor", "view-logs", "view-activity",
                                                      "view-debug")},
-                   **{v: "⬆ Updates" for v in ("view-updates", "view-toolupdates")}},
+                   **{v: "⬆ Updates" for v in ("view-syscheck", "view-updates")}},
 }
 
 CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
@@ -104,12 +104,11 @@ CATEGORY_UTILITIES: dict[str, list[tuple[str, str]]] = {
         ("🚨 OS Error Alerts: Disks, Pools, Services", "view-osalerts"),
         ("🚦 Uptime Monitor: Containers, VMs, Services & Sites", "view-uptime"),
         ("🩺 Setup Doctor: Is Everything Still Wired Up?", "view-doctor"),
-        ("System Check: Packages & Warnings", "view-syscheck"),
         ("Live Service & Sync Logs", "view-logs"),
         ("🕘 Activity Log: What Changed (and Undo)", "view-activity"),
         ("🐞 Debug Report & Debug Mode (send me what went wrong)", "view-debug"),
-        ("Check for Updates (and Uninstall)", "view-updates"),
-        ("Tool Updates (rclone, restic, ZFS…)", "view-toolupdates"),
+        ("📦 Programs This App Uses: Install & Update", "view-syscheck"),
+        ("Update or Uninstall This App", "view-updates"),
     ],
 }
 
@@ -353,7 +352,6 @@ VIEW_TO_DEPS: dict[str, list[str]] = {
     # sudo (system files) are added per action / per chosen location.
     "view-cfgbak": ["systemd"],
     "view-updates": [],  # pure Python (urllib); nothing to install
-    "view-toolupdates": [],  # read-only package queries; updates go through the package manager
     "view-syscheck": [],     # it's the page that installs everything else
     "view-rsync": ["rsync", "flock", "coreutils", "systemd"],
     "view-osalerts": ["curl", "systemd", "coreutils"],
@@ -388,9 +386,9 @@ DEPENDENCIES = [
         # worker were added in rclone v1.66. Debian 12 / Ubuntu 24.04 ship v1.60.
         "min_version": (1, 66, 0),
         "version_cmd": ["rclone", "version"],
-        # (never a downloaded installer piped into a root shell: the Tool Updates page installs rclone.org's own
+        # (never a downloaded installer piped into a root shell: the Programs page installs rclone.org's own
         # package — after checking it against the release's published checksums)
-        "upgrade_hint": "System › Tool Updates — it installs rclone.org's own package, checked against its "
+        "upgrade_hint": "System › Programs This App Uses — it installs rclone.org's own package, checked against its "
                         "published checksums",
         "packages": {
             "apt": "rclone",

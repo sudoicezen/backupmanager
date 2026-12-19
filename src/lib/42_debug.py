@@ -1662,6 +1662,10 @@ def doctor_checks(state: dict) -> list[dict]:
     if pi:
         out.append({"sev": "⚠️" if pi[0] == "immutable" else "❌", "job": "This system", "kind": "all", "ref": {},
                     "action": "", "problem": pi[1], "fix": "See the README › Requirements › Compatibility"})
+    for w in dict.fromkeys(check_runtime_environment(None)):      # (they were on the packages page, where nobody looked for them)
+        # (no systemd: said above, whole; lingering: said below, where a job of yours needs it)
+        if not (pi and pi[0] == "nosystemd") and "lingering is off" not in w:
+            out.append({"sev": "⚠️", "job": "This system", "kind": "all", "ref": {}, "action": "", "problem": w, "fix": ""})
     out.extend(doctor_rclone_rows(state))
     if any(m.get("enabled", True) for m in state.get("monitors", [])) or (state.get("status_web") or {}).get("enabled"):
         _ok, _why = uptime_timer_file_ok()

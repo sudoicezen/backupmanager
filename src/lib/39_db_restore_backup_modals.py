@@ -419,7 +419,7 @@ def job_tool_problem(kind: str, job: dict) -> str | None:
             have = tool_version(tool)
             if have and have < need:
                 return (f"{tool} {'.'.join(map(str, have))} is older than {'.'.join(map(str, need))}, which {what} "
-                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Tool Updates), then "
+                        f"needs — this job would fail at every run. Update {tool} (⚙️ System › Programs This App Uses), then "
                         "run it.")
     if kind == "borg" and (tool_version("borg") or (0,)) >= (2,):
         # (Borg 2 changed its commands and repository format: these scripts are written for Borg 1.x)

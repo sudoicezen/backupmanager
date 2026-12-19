@@ -202,7 +202,7 @@
                     self.restart_log_stream()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
-        if event.checkbox.id == "sc-only-missing":
+        if event.checkbox.id == "prog-all":
             self.refresh_syscheck_page()
             return
         if event.checkbox.id == "tu-auto":

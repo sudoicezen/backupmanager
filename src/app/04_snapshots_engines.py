@@ -185,8 +185,7 @@
         self.sync_marker_cache: dict = {}
         self.cfgbak_archives: list[dict] = []
         cols = {
-            "tu-table": ("Tool", "Installed", "From", "Distro has", "Upstream", "Status"),
-            "sc-table": ("Status", "Tool", "Package on this distro", "Used for", "Needed by"),
+            "prog-table": ("☑", "Program", "Status", "Version", "Needed for"),
             "rs-table": ("Job", "Mode", "From", "To", "Runs", "Status", "Last Run", ".sync Markers (1 · 2)"),
             "fs-table": ("Status", "What", "Mount point", "Type", "Options"),
             "home-running": ("Job", "Started by", "Running for", "Progress", "Latest"),
@@ -275,6 +274,8 @@
             self.refresh_fstab_page()
         elif view_id == "view-syscheck":
             self.refresh_syscheck_page()
+            if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):
+                self._start_tool_check(False)
         elif view_id == "view-rsync":
             self.refresh_rsync_page()
         elif view_id == "view-osalerts":
@@ -285,10 +286,6 @@
         elif view_id == "view-nfsexports":
             if self._ns_page_ready(view_id):
                 self.refresh_nfsexports_page()
-        elif view_id == "view-toolupdates":
-            self.refresh_toolupdates_page()
-            if not getattr(self, "tool_report", None) and not getattr(self, "tool_checking", False):
-                self._start_tool_check(False)
         elif view_id == "view-syncs":
             self._check_sync_markers()
         elif view_id == "view-ssh-connect":

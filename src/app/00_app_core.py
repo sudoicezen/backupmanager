@@ -626,13 +626,9 @@ class BackupManagerApp(App):
         min-width: 10;
         margin-left: 1;
     }
-    #tu-table {
+    #prog-table {
         height: 1fr;
         min-height: 8;
-    }
-    #tu-notes {
-        height: 12;
-        border: solid $primary;
     }
     #upd-changelog {
         height: 1fr;
@@ -1337,7 +1333,6 @@ class BackupManagerApp(App):
             yield from self._compose_extra_panes()
             yield from self._compose_cfgbak_pane()
             yield from self._compose_updates_pane()
-            yield from self._compose_toolupdates_pane()
             yield from self._compose_shares_panes()
             yield from self._compose_syscheck_pane()
             yield from self._compose_rsync_pane()
@@ -1661,6 +1656,7 @@ class BackupManagerApp(App):
             self.sub_title = session_summary(self.bm_session)
         self.module_row_menus = getattr(self, "module_row_menus", {})
         self.module_row_menus["disks-table"] = self._disk_row_menu
+        self.module_row_menus["prog-table"] = self._prog_row_menu
         self.module_row_menus["mods-table"] = self._mods_row_menu   # (a plugin: install / turn on / off / remove it)
         self.module_row_menus["addon-table"] = self._addon_row_menu   # (an add-on page's row: what the add-on offers)
         self.module_row_menus["fw-table"] = lambda: self._fw_row_menu() if self._ns_offer("firewall") else []
@@ -1867,6 +1863,8 @@ class BackupManagerApp(App):
         if view_id.startswith("addon:"):     # (an add-on from the menu: its page or its actions)
             self._addon_open(view_id[6:])
             return
+        if view_id == "view-toolupdates":      # (a ⭐ from before the two pages became one)
+            view_id = "view-syscheck"
         if view_id not in VIEW_TO_CATEGORY:
             return
         if view_id in HIDDEN_VIEWS and view_id in PLUGIN_OF_VIEW:

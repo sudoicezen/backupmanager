@@ -411,7 +411,7 @@ def tool_notes(tool: str, row: dict, family: str, ctx: dict) -> list[tuple[str, 
 
 def tool_update_report(state: dict, remotes: list[dict] | None = None,
                        progress=None) -> dict:
-    """Everything the Tool Updates page shows. Read-only: no sudo, no installs."""
+    """The versions the Programs page shows. Read-only: no sudo, no installs."""
     family = distro_family()
     pm, _ = detect_package_manager()
     cache = state.setdefault("upstream_versions", {})
@@ -568,3 +568,62 @@ def tool_update_plan(rows: list[dict], family: str, pm: str | None,
     return steps, notes
 
 
+def program_rows(scan: list[dict], report: dict | None, needed: set[str], users: dict[str, list[str]]) -> list[dict]:
+    """The Programs page: one row per program, what needs you first. SCAN: what's installed; REPORT: the versions (None: not looked up
+    yet); NEEDED: the ones your own jobs use. do: "install" / "update" / "" — what the one button would do with it. tick: safe to be
+    ticked for you (needed and missing, or an update without a warning) — never one that has something to read first."""
+    vers = {r["id"]: r for r in (report or {}).get("rows", [])}
+    out = []
+    for d in scan:
+        r, need = vers.get(d["id"]), d["id"] in needed
+        notes = [f"{'⛔' if sev == 'block' else '⚠️' if sev == 'warn' else 'ℹ️'} {t}" for sev, t in (r or {}).get("notes", [])]
+        warned = any(sev in ("warn", "block") for sev, _ in (r or {}).get("notes", []))
+        do = ""
+        # (a distro whose rclone is too old for the app: rclone.org's own package instead)
+        theirs = bool(r and r["id"] == "rclone" and r["kind"] == "pkg" and r["severity"] >= 2 and "upstream" in r["status"]
+                      and rclone_upstream_package_steps((report or {}).get("family", "")))
+        if not d["installed"]:
+            rank, status, do = (0, "❌ Not installed", "install") if need else (3, "➖ Not installed", "install")
+        elif r and r.get("blocked"):
+            rank, status = 1, "⛔ Don't update yet"
+        elif d["outdated"] or (r and r["severity"] >= 2):
+            rank, status, do = 0 if need else 1, "⚠️ Read this first", "update" if theirs or r and r.get("update") else ""
+        elif r and r.get("update"):
+            rank, status, do = 1, "⚠️ Read this first" if warned else "⬆ Update ready", "update"
+        else:
+            rank, status = 2, "✅ Up to date" if r else "✅ Installed"
+        version = ((r or {}).get("installed") or d.get("version") or "") if d["installed"] else ""
+        new = ((r or {}).get("repo") if (r or {}).get("update") in ("pkg", "aur") else (r or {}).get("upstream")) or ""
+        out.append({"id": d["id"], "label": TOOL_LABELS.get(d["id"], d["id"]), "rank": rank, "status": status, "do": do, "needed": need,
+                    "version": f"{version} → {new}" if do == "update" and new else version,
+                    "for": ", ".join([u for u in users.get(d["id"], []) if not u.startswith("view-")][:2]) or DEPENDENCY_BY_ID.get(d["id"], {}).get("purpose", ""),
+                    "tick": do == "install" and need or do == "update" and not warned and status == "⬆ Update ready",
+                    "notes": notes, "dep": d, "tool": r, "theirs": theirs})
+    return sorted(out, key=lambda x: (x["rank"], x["label"].lower()))
+
+
+def program_plan(rows: list[dict], report: dict | None, family: str, pm: str | None) -> tuple[list[list[str]], list[str]]:
+    """The commands for all of ROWS at once (missing ones installed, old ones updated), and notes."""
+    steps: list[list[str]] = []
+    notes: list[str] = []
+    missing = [r["dep"] for r in rows if r["do"] == "install"]
+    tools = [r["tool"] for r in rows if r["do"] == "update" and r["tool"]]
+    if missing:
+        steps, notes = install_plan(missing, family)
+    if tools:
+        held = [t for t in (report or {}).get("rows", []) if t.get("blocked") and t not in tools] if pm == "pacman" else []
+        more, said = tool_update_plan(tools + held, family, pm, any(r["theirs"] for r in rows))
+        # (Arch: the install brings the whole system up to date already — one run with both, what must be held back still held)
+        whole = next((c for c in steps if c[:3] == ["sudo", "pacman", "-Syu"]), None)
+        for c in more:
+            if whole and c[:3] == whole[:3]:
+                whole += c[3:]
+            elif c not in steps:
+                steps.append(c)
+        notes += [n for n in said if n not in notes]
+    elif pm == "pacman" and (held := [t["pkg"] for t in (report or {}).get("rows", []) if t.get("blocked") and t.get("pkg")]):
+        whole = next((c for c in steps if c[:3] == ["sudo", "pacman", "-Syu"]), None)
+        if whole:
+            whole += ["--ignore", ",".join(held)]
+            notes.append(f"{', '.join(held)} is skipped: its new version would break your jobs.")
+    return steps, notes

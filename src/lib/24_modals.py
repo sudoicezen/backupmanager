@@ -1,4 +1,21 @@
 # --- MODALS ---
+class TickTable(DataTable):
+    """A list with a box in its first column: Space, or a click on the box, ticks the row."""
+    BINDINGS = [Binding("space", "tick", "Tick / untick", show=False)]
+
+    def action_tick(self) -> None:
+        self.app._prog_tick()
+
+    async def _on_click(self, event: events.Click) -> None:
+        if self.hover_coordinate.column == 0 and event.style.meta.get("row", -1) >= 0 and event.style.meta.get("column") == 0:
+            self.move_cursor(row=event.style.meta["row"])
+            event.stop()
+            event.prevent_default()
+            self.app._prog_tick()
+            return
+        await super()._on_click(event)
+
+
 class EscModal(ModalScreen):
     """A window that Esc closes like its Cancel button — asking once when something in it was changed."""
     BINDINGS = [Binding("escape", "esc_cancel", "Cancel", show=False)]

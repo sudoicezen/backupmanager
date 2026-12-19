@@ -529,8 +529,6 @@
             return True
         if self._handle_update_button(bid):
             return True
-        if self._handle_toolupdates_button(bid):
-            return True
         if self._handle_fstab_button(bid) or self._handle_share_button_or_offer(bid):
             return True
         if self._handle_syscheck_button(bid) or self._handle_rsync_button(bid) or self._handle_osalerts_button(bid):

@@ -390,16 +390,18 @@ the operating system reports a problem.
 - Real-time rsync watches Path 1, so Path 1 must be on this computer.
 """ + RCLONE_VS_RSYNC,
     "view-syscheck": """
-**System Check** lists every tool backupmanager can use, so you can see at a glance what's missing.
+**Programs This App Uses**: backupmanager doesn't do the copying itself. It works with well-known programs like restic and
+rclone. This page shows which ones you have, and installs or updates them.
 
-- **Status:** ✅ installed, ❌ missing, ⚠️ installed but a version backupmanager can't use.
-- **Package on this distro** is what your package manager installs (it differs between Debian/Ubuntu,
-  Fedora/RHEL and Arch); "see note" means it needs an extra repository or the AUR.
-- **Used for / Needed by** say what each tool does and which pages need it. Nothing is required for pages you
-  don't use.
-- **Install All Missing…** / **Install Selected…** show the exact commands first and run them in the terminal.
-- System warnings (no systemd user session, no desktop clipboard, …) are listed at the top.
-- The ⚠️ button in the top bar opens this page.
+- **What needs you is at the top.** ❌ a program your jobs need isn't installed. ⬆ a newer version is ready. ⚠️ something to
+  read first: press **Enter** on it.
+- **Tick one or more** (Space, or click the box), then press **Install / Update Ticked**. You see every command before it runs.
+- **Tick What's Safe** ticks what's missing and the updates without a warning. One with ⚠️ is never ticked for you.
+- ⛔ **Don't update yet**: the new version would break your jobs. It's left alone.
+- Programs none of your jobs use are hidden. **Show programs I don't need** shows them too.
+- **Enter** on a program: install or update only that one, or read what it's for.
+- A version can be older than the newest one and still be fine: Debian and Ubuntu repair the version they have.
+- **On Arch** one program can't be updated by itself, so the whole system is brought up to date. You're told before it starts.
 """,
     "view-fstab": """
 **fstab** lists what your computer mounts at boot (`/etc/fstab`) and lets you add network drives safely.
@@ -557,23 +559,6 @@ temperature of the hosts you choose — refreshed automatically while this page 
 - **Your firewall is never changed unless you opt in** (an unticked option with a warning, shown when firewalld
   or ufw is running).
 - On the other machine, use **fstab → Add Mount → NFS** to mount it.
-""",
-    "view-toolupdates": """
-**Tool Updates** compares each tool backupmanager uses (rclone, restic, Borg, Kopia, ZFS, btrfs-progs, …) with
-what your distro offers and with the newest upstream release.
-
-- **Installed** is what you have; **Distro has** is the newest version in your distro's repositories (that's
-  the normal, supported choice); **Upstream** is the project's newest release.
-- Debian/Ubuntu and RHEL keep versions fixed for a whole release and back-port security fixes, so being
-  behind upstream there is normal (ℹ️). Fedora and Arch follow upstream closely.
-- ⚠️ means a version is too old for backupmanager (or ZFS tools and kernel module differ); ⛔ means an
-  available update would break your jobs (for example Borg 2), so it's held back.
-- **Details & Warnings** shows what to watch out for before updating — like never running `zpool upgrade`
-  on a pool GRUB boots from.
-- **Update Selected / Update All** run your package manager in the terminal so you see everything it does.
-  On Arch that's a full `pacman -Syu`, because Arch doesn't support updating single packages.
-  Afterwards backupmanager offers to restart rclone mounts and real-time sync jobs.
-- **Refresh Package Lists** runs `apt-get update` / `dnf makecache` so "Distro has" is current.
 """,
     "view-home": """
 # Welcome to Backup Manager
@@ -765,7 +750,7 @@ Opens a normal interactive SSH session in this terminal.
 ## Managing another machine
 
 **🛰️ Manage Remote System** runs backupmanager *on the selected host*, so everything in this app —
-SMB/NFS shares, fstab, rclone remotes and mounts, sync jobs, restic/Borg/Kopia, Tool Updates — works on
+SMB/NFS shares, fstab, rclone remotes and mounts, sync jobs, restic/Borg/Kopia, the Programs page — works on
 that machine, with its own distro detected there.
 
 - It checks the host's Python (3.10+ needed) and backupmanager version, then installs or updates this

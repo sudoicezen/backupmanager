@@ -21483,6 +21483,13 @@ repo_ready() {{
     return 1
 }}
 
+kopia_saved() {{   # LINE → every snapshot Kopia said it created, from that line of the log on, is in the repository
+    local IDS ID HAVE
+    tail -n +"$1" "$RUN_LOG" | grep -qE "^(flush error|error flushing)" && return 1
+    IDS=$(tail -n +"$1" "$RUN_LOG" | sed -nE 's/.*Created snapshot with root [^ ]+ and ID ([0-9a-f]+).*/\\1/p')
+    HAVE=$(kopia snapshot list --all --show-identical --json 2>/dev/null) && [[ -n "$IDS" ]] || return 1
+    for ID in $IDS; do grep -qF -- "\"$ID\"" <<< "$HAVE" || return 1; done
+}}
 backup_current() {{
     local S M R OLD EVER WAS FIRST FOREIGN NOW
     local -a NETS=()
@@ -21556,8 +21563,13 @@ print(", ".join(repr(x) for x in have if x not in ours))' "$NOW" 2>/dev/null)
     kopia snapshot create "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1; KRC=$?
     # Kopia says "failed" when a file couldn't be read — after saving the snapshot (and thinning old ones): every
     # folder's snapshot made → a backup with a warning, like restic's unreadable files (an "incomplete" one isn't)
-    # (the "Created snapshot with root" line: from Kopia's source, not yet seen in a real run here)
+    # (Kopia says "Created snapshot" before its last pieces are written: on a full disk that fails, and nothing was saved. So each one is
+    # looked up in the repository)
     if (( KRC != 0 )) && (( $(tail -n +"$KSEG" "$RUN_LOG" | grep -c "Created snapshot with root") >= ${{#SOURCE_DIRS[@]}} )); then
+        if ! kopia_saved "$KSEG"; then
+            log_line "ERROR: Kopia couldn't write the new snapshots away in $TARGET_NAME: they aren't in the repository"
+            return $KRC
+        fi
         BACKUP_NOTE="⚠️ saved, but some files couldn't be read - see the log"
         return 0
     fi

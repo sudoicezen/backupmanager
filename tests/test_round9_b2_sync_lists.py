@@ -329,7 +329,7 @@ def test_the_rewrite_says_what_works_differently_now(monkeypatch):
         {"id": "d", "label": "rooted", "trigger": "cron-root", "source": "al:", "dest": "/b", "mode": "oneway"}],
         "backup_jobs": [{"name": "t1", "engine": "tar", "repo": "/t", "excludes": "node_modules/, *.iso"}, {"name": "k1", "engine": "kopia", "repo": "/k", "excludes": "x/"}]}
     notes = BM.rewrite_all_job_files(st, False)
-    said = "\n".join(notes)
+    said = "\n".join(n for n in notes if "These mirrors now stop" not in n)      # (that one names every mirror: its own test)
     assert "photos" in said and "2019*" in said and "cache" not in said and "quiet" not in said and "'rs'" not in said
     assert "t1" in said and "node_modules/" in said and "k1" not in said and "rooted" in said
     assert not any(n.startswith("⚠️") for n in notes), "never stamped as rewritten"
@@ -815,3 +815,43 @@ def test_the_name_rclone_goes_by_is_the_same_in_bash_and_python(locale):
         got = subprocess.run(["bash", "-c", fn + '\nbm_rclone_name "$1"', "_", name], capture_output=True,
                              env={"PATH": os.environ["PATH"], "LC_ALL": locale}, check=True).stdout.decode()
         assert got == BM.rclone_filter_name(name)
+
+
+def test_an_existing_mirror_is_told_about_the_new_stop(monkeypatch):
+    """The stop at half the files is on for mirrors from before too: said when they're rewritten, with where to change it."""
+    monkeypatch.setattr(BM, "regenerate_alert_scripts", lambda *a: [])
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    s = {"source": "/a", "dest": "/b"}
+    st = {"settings_format": 43, "syncs": [
+        {**s, "id": "a", "label": "dumps", "mode": "oneway"}, {**s, "id": "b", "label": "chosen", "mode": "oneway", "max_delete_pct": 25},
+        {**s, "id": "c", "label": "nolimit", "mode": "oneway", "max_delete": 0}, {**s, "id": "d", "label": "copying", "mode": "copy"},
+        {**s, "id": "e", "label": "both", "mode": "bisync"}]}
+    said = [n for n in BM.format_change_notes(st, 43) if "more than 50%" in n]
+    assert len(said) == 1 and "dumps" in said[0] and "Advanced" in said[0]
+    assert not any(x in said[0] for x in ("chosen", "nolimit", "copying", "both"))
+    assert not [n for n in BM.format_change_notes(st, BM.SETTINGS_FORMAT) if "50%" in n]
+
+
+@pytest.mark.parametrize("tool", ["rclone", "rsync"])
+def test_files_that_rotate_are_held_with_where_to_change_it(tmp_path, monkeypatch, tool):
+    """Every file replaced by a newer one, each day: held each time, and the message never said which setting does it."""
+    _needs(tool)
+    s = Sync(tmp_path, monkeypatch, "oneway", tool=tool, files=24)
+    def next_day(n):
+        for f in [p for p in s.a.rglob("*") if p.is_file() and p.name[0] != "."]:
+            f.unlink()
+        for i in range(24):
+            (s.a / f"dump-{n}-{i:02}").write_text(f"{n} {i}")
+    assert s.run() == 0, s.log()[-2000:]
+    next_day(1)
+    assert s.run() == 7 and "more than 50%" in s.log() and "Edit › Advanced" in s.log()
+    assert len([p for p in s.b.rglob("f*") if p.is_file()]) == 24       # (nothing deleted)
+    s.job["max_delete_pct"] = 0                                         # changed as it says: it runs by itself again
+    ok, err = BM.apply_sync_job({"syncs": [s.job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, s.job)
+    assert ok, err
+    for q in s.held():
+        q.unlink()
+    for n in (2, 3):
+        next_day(n)
+        assert s.run() == 0, s.log()[-2000:]
+        assert {p.name for p in s.b.glob("dump-*")} == {f"dump-{n}-{i:02}" for i in range(24)}

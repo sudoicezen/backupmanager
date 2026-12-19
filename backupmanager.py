@@ -12634,7 +12634,7 @@ sync_worker() {
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
-                hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+                hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager. (Does $SOURCE replace most of its files all the time, like dated dumps? Then change this stop for this sync: Edit › Advanced.)"
             elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
@@ -13075,7 +13075,7 @@ sync_worker() {
             elif (( ALLOWED == 0 && MAX_DELETE > 0 && NDEL > MAX_DELETE )); then
                 hold "deletes $NDEL$(chg_too)" "$NDEL files would be deleted in $DEST (more than the limit of $MAX_DELETE)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
             elif (( ALLOWED == 0 && MAX_PCT > 0 && NDF >= 20 && DT > 0 && NDF * 100 > DT * MAX_PCT )); then
-                hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager."
+                hold "deletes $NDEL$(chg_too)" "$NDF of the $DT files in $DEST would be deleted (more than $MAX_PCT%)$(chg_said) - nothing was deleted. Did files vanish from $SOURCE by mistake? If it's what you want, approve it in backupmanager. (Does $SOURCE replace most of its files all the time, like dated dumps? Then change this stop for this sync: Edit › Advanced.)"
             elif [[ "$CHG_MODE" == hold ]] && mostly "$DCH" "$DT" && (( DCH > CHG_OK )); then
                 hold "mirrorchanged $DCH $DT $NDEL" "$DCH of the $DT files in $DEST would be replaced: most of $SOURCE changed at once - nothing was copied. Ransomware looks like this: open a few files first. If it's right, approve it in backupmanager."
             else
@@ -42085,6 +42085,12 @@ def format_change_notes(state: dict, was: int) -> list[str]:
             if reads:
                 notes.append(f"🔐 Sync '{sync_name(j)}' is run by root and reads a folder you control through a remote: {', '.join(reads)}. It "
                              "doesn't run until you agree: ✏️ Edit it and Save, then answer the question (or let it run as you).")
+    stops = [sync_name(j) for j in state.get("syncs", []) if was < 44 and j.get("mode", "oneway") == "oneway"
+             and j.get("max_delete_pct") is None and adv_value(j, "max_delete_pct", state)]
+    if stops:
+        notes.append(f"ℹ️ These mirrors now stop and ask you when they would delete more than {adv_value({}, 'max_delete_pct')}% of the files on the "
+                     f"other side (20 files or more), in case files vanished by mistake: {', '.join(stops)}. Does one replace most of its files "
+                     "all the time, like dated database dumps? Then change it for that one: ✏️ Edit › Advanced.")
     for j in state.get("backup_jobs", []) if was < 44 else []:
         pats = [x for x in excl_list(j.get("excludes", "")) if x.endswith("/") and not x.startswith("/")] if j.get("engine") == "tar" else []
         if pats:

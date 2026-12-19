@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)](#the-stop-at-half-the-files-is-on-for-mirrors-from-before-too-and-says-so-decided-2026-12-18)
 - [A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)](#a-jobs-folders-live-in-plain-files-beside-its-script-never-in-its-text-decided-2026-12-18)
 - ["Copied" means arrived, also through a cloud mount (decided 2026-12-18)](#copied-means-arrived-also-through-a-cloud-mount-decided-2026-12-18)
 - [Disk health reads ext4's own error count (decided 2026-12-18)](#disk-health-reads-ext4s-own-error-count-decided-2026-12-18)
@@ -123,6 +124,16 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)
+
+A mirror stops and asks before it deletes more than half the files on the other side (20 files or more). That's on for mirrors made
+before this setting too, because a source that lost its files by mistake looks the same for an old job as for a new one.
+
+**Given up:** switching it off for existing mirrors. Nothing would have changed for them, but they'd have gone without the protection.
+
+**For existing users:** a mirror of files that are replaced all the time (dated database dumps) is held at every run. So the note after
+the update names the mirrors concerned, and the held sync's own message says where to change it: Edit › Advanced.
 
 ## A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)
 

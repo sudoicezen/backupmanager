@@ -69,7 +69,10 @@ if __name__ == "__main__":
     _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
                 ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else
                 ("uptime",) if {"--watch", "--status-web"} & set(sys.argv[1:]) else ())
-    for _p in load_namespace_modules(load_state(), _ns_also):
+    _ns_state = load_state()
+    if no_plugins_asked():      # (a way in when one goes wrong at start-up)
+        _ns_state = {**_ns_state, "modules_enabled": []}
+    for _p in load_namespace_modules(_ns_state, _ns_also):
         print(f"⚠️ {_p}", file=sys.stderr)
     if DEMO:
         BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too

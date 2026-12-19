@@ -140,7 +140,7 @@ def _move_official_copies() -> None:
 def load_local_plugins(state: dict) -> list[str]:
     """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems.
     BM_NO_PLUGINS=1 (or --no-plugins): none at all — a way in when one of them goes wrong at start-up."""
-    if os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv:
+    if no_plugins_asked():
         return ["Add-ons are off for this start (--no-plugins / BM_NO_PLUGINS=1)."]
     _move_official_copies()
     probs = []

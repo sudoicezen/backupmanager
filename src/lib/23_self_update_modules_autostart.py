@@ -335,6 +335,14 @@ def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
     the script) up to the fingerprints the NEW version expects. Returns notes for the update report. Beside the
     script only files known to be add-ons of this version: a docker.py in a modules/ folder of yours stays."""
     want = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', new_script))
+    m_base = re.search(r"MODULE_BASE_VERSIONS: dict\[str, int\] = (\{[^}]*\})", new_script)
+    try:
+        base = json.loads(m_base[1]) if m_base else {}
+    except ValueError:
+        base = {}
+    # (an add-on update you took that's newer than the one the new version brings: it stays, with its fix)
+    newer = {i["file"]: ADDON_ACCEPTED[m]["sha256"] for m, i in MODULE_INDEX.items()
+             if m in base and m in ADDON_ACCEPTED and ADDON_ACCEPTED[m]["version"] > base[m]}
     ours = {i["sha256"] for i in (*MODULE_INDEX.values(), *OFFICIAL_PLUGINS.values())}
     notes = []
     for folder in (MODULES_DIR, script_dir / "modules"):
@@ -343,7 +351,7 @@ def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
             if not f.is_file():
                 continue
             now = _sha256_bytes(f.read_bytes())
-            if now == sha or (folder != MODULES_DIR and now not in ours and not any(
+            if now == sha or newer.get(file) == now or (folder != MODULES_DIR and now not in ours and not any(
                     i["file"] == file and module_accepts(m, now, folder) for m, i in MODULE_INDEX.items())):
                 continue
             data, err = fetch_module_bytes(file, sha)
@@ -403,6 +411,11 @@ def load_namespace_module(mid: str) -> tuple[bool, str]:
 
 def ns_module_of_plugin(pid: str) -> str:
     return next((m for m, i in MODULE_INDEX.items() if pid in i.get("plugins", [])), "")
+
+
+def no_plugins_asked() -> bool:
+    """Started with --no-plugins (or BM_NO_PLUGINS=1): no add-on at all, the app's own ones neither."""
+    return os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv
 
 
 def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]:

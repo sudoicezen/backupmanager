@@ -248,7 +248,9 @@
     async def _snapshot_restore_run(self, title: str, cmd: list[str], left: list[str] | None = None) -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
                                                        f"{RESTORE_SLUG}-{restore_note_id(cmd)}", True)
-        restore_note_done(cmd, rc == 0, out != "busy")
+        restore_note_done(cmd, rc == 0, out not in ("busy", "refused"))
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if left:
             self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
@@ -328,7 +330,9 @@
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR,
                                                        f"{RESTORE_SLUG}-{restore_note_id(cmd)}", False)
-        restore_note_done(cmd, rc == 0, out != "busy")
+        restore_note_done(cmd, rc == 0, out not in ("busy", "refused"))
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if rc == 0:
             self._markers_after_restore(getattr(self, "_restored_whole", {}).pop(restore_note_id(cmd), []))
@@ -423,9 +427,12 @@
                     continue
             prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
             title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
-            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
+            rc, out = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                           backup_logs_dir(engine), job["name"], restic=False,
                                                           job_key=f"{engine}:{job['name']}")
+            if self._left_alone(out, job["name"]):
+                results.append(f"⏭ {job['name']} — not started, its repository was in use")
+                continue
             run = self._queue_run(title, f"{engine}:{job['name']}")
             cancelled = rc == 130      # (never from the list of runs: an older, cancelled one of the same name may be in it)
             results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +

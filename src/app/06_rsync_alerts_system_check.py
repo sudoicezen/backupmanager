@@ -149,11 +149,15 @@
             opts.append("-s")
         if job.get("mode", "oneway") == "oneway":
             opts.append("--delete")
+        if job.get("keep_extra"):
+            opts += ["-H", "-A", "-X"]
         with self.suspend():
             print(f"\n🧪 Dry run of '{job.get('label') or job['id']}' — nothing is changed.\n"
                   "   >f = file would be sent   cd = folder created   *deleting = would be DELETED at the destination\n")
             for d in sync_dests(job):
-                cmd = ["rsync", *opts, "-e", "ssh -o ConnectTimeout=15", job["source"].rstrip("/") + "/",
+                # (as its run does: a FAT / exFAT drive keeps times in 2-second steps, so every file looked changed here)
+                fat = _run_quiet(["stat", "-f", "-c", "%T", d], timeout=10)[1].strip() in ("msdos", "vfat", "exfat", "fat")
+                cmd = ["rsync", *opts, *(["--modify-window=1"] if fat else []), "-e", "ssh -o ConnectTimeout=15", job["source"].rstrip("/") + "/",
                        d.rstrip("/") + "/"]
                 print(f">>> {shlex.join(cmd)}\n", flush=True)
                 try:

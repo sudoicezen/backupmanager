@@ -59,6 +59,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Sharing (`sharing`)
 
+- **8** (not released yet) — a folder or description with the word "error" in it can be shared; what the firewall box does when no network is given is said as it is.
 - **7** (not released yet) — Samba's settings are copied for root to install in a file only you can read (it was readable by everyone); smb.conf keeps its own permissions (it was put back readable by everyone); a cancelled "Stop sharing?" leaves no copy behind (Samba and NFS).
 - **6** (not released yet) — a new shared folder belongs to the person who writes in it; a folder closed to you is never given another owner.
 - **5** (not released yet) — share and export files that are not plain text are read and kept as they are.
@@ -135,9 +136,11 @@ versions in backupmanager 2026.12.10.254.
 
 ## Remote health (`remotehealth`)
 
+- **3** (not released yet) — a mounted ISO image or DVD isn't a full disk.
 - **2** (not released yet) — a changed host key is said, not "needs a key login".
 
 ## Uptime monitor (`uptime`)
 
+- **5** (not released yet) — time asleep or switched off doesn't count as down; paused monitors aren't counted as down.
 - **4** (not released yet) — the status page's timer survives a power cut right after it was made.
 - **3** (not released yet) — checks and the status page: fixes from the review of 2026-12-16.

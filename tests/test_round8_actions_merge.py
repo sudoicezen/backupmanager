@@ -172,6 +172,7 @@ def test_ctrl_c_in_the_terminal_keeps_the_app(tmp_path):
             subprocess.run = run
             assert app._run_terminal_steps([["sleep", "5"]], "x") is False
             n = len(ran)
+            BM._run_quiet = lambda cmd, **k: (0, "ext2/ext3")     # (what kind of drive it is: asked before the terminal has anything to stop)
             app._rsync_preview({{"id": "a", "source": "/s", "dest": "/d", "dests": ["/d", "/e"]}})
             assert len(ran) == n + 1, "it went on with the next destination"
             subprocess.run = real

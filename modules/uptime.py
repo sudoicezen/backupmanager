@@ -210,9 +210,13 @@ def _save_watch_state(ws: dict) -> None:
 
 
 
-def watch_clock_fix(st: dict, now: float) -> None:
+def watch_clock_fix(st: dict, now: float, every: float = 60) -> None:
     """Times that lie ahead of now were noted while the computer's clock was wrong: until that date came, the monitor
     wasn't checked any more, or stayed 'pending' with no alert. Checked again now; up / down counts from now."""
+    # (nothing was checked for a while, as when the computer slept or was off: that time doesn't count as "down", or one
+    # failed check on either side of a night gave a "down for 8 h" at once)
+    if st.get("status") == "pending" and now - st.get("last_check", now) > max(300, 3 * every):
+        st["down_since"] = now
     for k in ("last_check", "cert_checked"):
         if st.get(k, 0) > now:
             st.pop(k)
@@ -238,8 +242,8 @@ def run_watch() -> int:
                     if (ws.get(m["id"]) or {}).get("back_pending")}
     for m in mons:
         st = ws.setdefault(m["id"], {})
-        watch_clock_fix(st, now)
         every = max(1, int(m.get("every_min", 1))) * 60
+        watch_clock_fix(st, now, every)
         if now - st.get("last_check", 0) < every - 5:
             continue
         due.append(m)
@@ -707,12 +711,15 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         t.clear()
         now = time.time()
-        down = 0
+        down = waiting = paused = 0
         for m in mons:
             st = ws.get(m["id"], {})
             s = st.get("status", "")
             icon = "⏸" if not m.get("enabled", True) else {"up": "🟢", "down": "🔴", "pending": "🟡"}.get(s, "⚪")
-            down += s == "down"
+            on = m.get("enabled", True)
+            paused += not on
+            down += on and s == "down"
+            waiting += on and s not in ("up", "down")
             since = st.get("up_since") or st.get("down_since")
             hist = st.get("hist", "")
             upt = f"{100 * hist.count('1') / len(hist):.1f}%" if hist else "—"
@@ -724,7 +731,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         tm = run_systemctl_user("is-active", f"{WATCH_UNIT}.timer")[1].strip() == "active"
         try:
             self.query_one("#up-summary", Label).update(
-                f"{len(mons)} monitor(s)" + (f" — 🔴 {down} down" if down else (" — all up" if mons else "")) +
+                f"{len(mons)} monitor(s)" + (f" — 🔴 {down} down" if down else " — all up" if len(mons) > waiting + paused and not waiting else "") +
+                (f" · {waiting} not sure yet" if waiting else "") + (f" · {paused} paused" if paused else "") +
                 ("   ·   checks every minute ✅" if tm else ("   ·   ⚠️ the background checks aren't running "
                                                             "(▶ Start Checking)" if mons else "")))
         except Exception:

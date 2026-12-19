@@ -932,10 +932,12 @@
             (generate_restic_backup_files if restic else generate_engine_backup_files)(job, self.state)
         logs = RESTIC_LOGS_DIR if restic else backup_logs_dir(engine)
         self.set_status(f"⏳ First backup of '{name}'…")
-        rc, _out = await self._run_backup_with_progress(
+        rc, out = await self._run_backup_with_progress(
             f"💾 First backup — {name}", [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
             logs, name, restic=restic, job_key=f"{engine}:{name}")
         self.refresh_all()
+        if self._left_alone(out, name):
+            return
         # (restic 3: some files couldn't be read — the backup is there, the ⚠️ report says which; borg 1: warnings)
         # (the generated Borg script already turns borg's own warnings into 0: its 1 is a failure)
         if rc not in ((0, 3) if restic else (0,)):

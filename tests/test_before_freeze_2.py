@@ -1,0 +1,266 @@
+"""Second batch of small findings put right before the release of 2026-12-22."""
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from conftest import load_bm
+from test_review_2026_12_15 import _in_app
+
+BM = load_bm()
+
+
+@pytest.mark.parametrize("out,left", [("busy", True), ("refused", True), ("Fatal: wrong password", False)])
+def test_a_backup_you_chose_not_to_start_is_no_failure(monkeypatch, out, left):
+    """r2-app-a-5: "❌ failed (exit 1)" after "✖ Don't start it"."""
+    async def check(app, pilot):
+        said = []
+
+        async def run(*a, **k):
+            return 1, out
+        monkeypatch.setattr(app, "_run_backup_with_progress", run)
+        monkeypatch.setattr(app, "set_status", lambda t: said.append(t))
+        monkeypatch.setattr(app, "_home_health_refresh", lambda: None)
+        app._check_run("Check", ["true"], Path("/tmp"), "x")
+        await pilot.pause(0.4)
+        app._engine_restore_run("Restore", ["true"], {})
+        await pilot.pause(0.4)
+        assert any("❌" in s for s in said) is not left, said
+    _in_app(check)
+
+
+def test_the_rsync_preview_compares_as_the_run_does(monkeypatch, tmp_path):
+    """r2-app-a-8: on a FAT stick every file looked changed; ACLs and hard links weren't looked at."""
+    async def check(app, pilot):
+        ran = []
+        monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (0, "msdos\n" if cmd[-1] == "/media/stick" else "ext2/ext3\n"))
+        monkeypatch.setattr(BM.subprocess, "run", lambda cmd, **k: ran.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+        monkeypatch.setattr(app, "_wait_enter", lambda: None)
+        import contextlib
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        job = {"id": "p", "source": str(tmp_path), "dest": "/media/stick", "dests": ["/media/stick", "/mnt/disk"], "tool": "rsync", "keep_extra": True}
+        monkeypatch.setattr(BM, "sync_dests", lambda j: j["dests"])
+        app._rsync_preview(job)
+        ran = [c for c in ran if c[0] == "rsync"]
+        assert ["--modify-window=1" in c for c in ran] == [True, False] and all({"-H", "-A", "-X"} <= set(c) for c in ran)
+    _in_app(check)
+
+
+def test_another_users_mount_is_not_stuck(monkeypatch):
+    """r2-sync-1-5: offered for a forced unmount, though it worked for whoever made it."""
+    def stat(p):
+        raise PermissionError(BM.errno.EACCES, "Permission denied")
+    with monkeypatch.context() as m:
+        m.setattr(BM.os, "stat", stat)
+        assert BM.check_mount_point_health("/mnt/cloud")[0] == "healthy"
+
+        def gone(p):
+            raise OSError(BM.errno.ENOTCONN, "not connected")
+        m.setattr(BM.os, "stat", gone)
+        assert BM.check_mount_point_health("/mnt/cloud")[0] == "stale"
+
+
+@pytest.mark.parametrize("sudo", [True, False])
+def test_checkins_count_what_was_updated(monkeypatch, sudo):
+    """r2-health-monitor-10: a plan that failed was taken off the syncs' count; a declined password went unsaid."""
+    async def check(app, pilot):
+        said = []
+        app.state["syncs"] = [{"id": "a"}, {"id": "b"}]
+        app.state["backrest_jobs"] = [{"name": "p", "plan_id": "p"}]
+        monkeypatch.setattr(BM, "apply_sync_job", lambda st, j: (True, ""))
+        monkeypatch.setattr(BM, "install_br_job", lambda j, x: (False, "no room"))
+        monkeypatch.setattr(BM, "save_state", lambda st: None)
+        monkeypatch.setattr(app, "_prime_sudo", lambda: sudo)
+        monkeypatch.setattr(app, "_result", lambda t, ok, text: said.append((ok, text)))
+        app._checkin_apply()
+        assert said[0][0] is False and "Updated 2 sync job(s) and 0 Backrest" in said[0][1]
+        assert ("no room" if sudo else "sudo password") in said[0][1]
+    _in_app(check)
+
+
+def test_a_night_asleep_is_no_night_down():
+    """r2-health-monitor-5: one failed check before and one after eight hours asleep alerted "down for 8 h" at once."""
+    m = {"id": "m", "name": "web", "type": "http", "target": "http://x", "grace_min": 2, "every_min": 1}
+    st, t = {}, 1_000_000.0
+    assert BM.watch_step(m, st, False, "no network", None, t) == []
+    t += 8 * 3600
+    BM.watch_clock_fix(st, t, 60)
+    assert BM.watch_step(m, st, False, "no network", None, t) == [] and st["status"] == "pending"
+    for _ in range(2):      # (really down: told after the usual time)
+        t += 60
+        BM.watch_clock_fix(st, t, 60)
+        said = BM.watch_step(m, st, False, "refused", None, t)
+    assert len(said) == 1 and "is down" in said[0][0]
+
+
+def test_a_missing_monitor_is_told_after_a_wrong_clock(monkeypatch, tmp_path):
+    """r2-health-monitor-6: noted while the clock was a year ahead, so nothing was said for a year."""
+    stamp = tmp_path / "missing.json"
+    now = BM.time.time()
+    sent = []
+    monkeypatch.setattr(BM, "WATCH_MISSING_STAMP", stamp)
+    monkeypatch.setattr(BM, "deliver_outbox", lambda *a, **k: None)
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: sent.append(a))
+    stamp.write_text(BM.json.dumps({"first": now - 10 * 86400, "alerted": now + 365 * 86400}))
+    BM.watch_module_missing({}, "the checks")
+    assert len(sent) == 1
+    stamp.write_text(BM.json.dumps({"first": now + 365 * 86400, "alerted": 0}))
+    BM.watch_module_missing({}, "the checks")
+    assert BM.json.loads(stamp.read_text())["first"] <= BM.time.time()
+
+
+@pytest.mark.parametrize("taken,stays", [(10, True), (9, False)])
+def test_an_app_update_never_puts_an_older_addon_back(monkeypatch, tmp_path, taken, stays):
+    """r2-state-updates-3: the add-on's fix was taken first, and the app update wrote its own older one over it."""
+    folder = tmp_path / "modules"
+    folder.mkdir()
+    f = folder / BM.MODULE_INDEX["sharing"]["file"]
+    f.write_bytes(b"# v10, with the fix\n")
+    monkeypatch.setattr(BM, "MODULES_DIR", folder)
+    monkeypatch.setattr(BM, "ADDON_ACCEPTED", {"sharing": {"version": taken, "sha256": BM._sha256_bytes(f.read_bytes())}})
+    monkeypatch.setattr(BM, "fetch_module_bytes", lambda file, sha: (b"# v9\n", ""))
+    new = ('MODULE_BASE_VERSIONS: dict[str, int] = {"sharing": 9}\n'
+           f'"file": "{f.name}", "sha256": "{BM._sha256_bytes(b"# v9" + bytes([10]))}"')
+    BM.update_installed_modules(new, tmp_path / "elsewhere")
+    assert (f.read_bytes() == b"# v10, with the fix\n") is stays
+
+
+def test_folders_deep_on_a_drive_are_found(monkeypatch, tmp_path):
+    """r2-shares-3: the drive was walked from the top folder down first, and its own turn then found everything "seen"."""
+    drive = tmp_path / "media" / "alex" / "Drive"
+    deep = drive / "Backups" / "2026" / "laptop" / "Documents" / "x"
+    deep.mkdir(parents=True)
+    (deep / BM.CRUMB_NAME).write_text("x")
+    monkeypatch.setattr(BM, "crumb_read", lambda d: {"id": "c1"})
+    assert list(BM.crumb_scan([str(tmp_path), str(drive)], depth=5)) == ["c1"]
+
+
+def test_a_shared_folder_may_have_error_in_its_name(monkeypatch):
+    """r2-shares-5: testparm's listing repeats the folder's own name."""
+    shares = "[logs]\n  path = /srv/error-reports\n  comment = Errors and logs\n  read olny = yes\n"
+    monkeypatch.setattr(BM.shutil, "which", lambda n: "/usr/bin/" + n)
+
+    def testparm(warn):
+        def run(cmd, timeout=60, warned=None, **k):
+            if warned is not None:
+                warned += warn
+            return 0, shares
+        return run
+    monkeypatch.setattr(BM, "_run_quiet", testparm(['Processing section "[logs]"', 'Unknown parameter encountered: "my old thing"']))
+    assert BM.smb_validate("[global]\n", shares)[0]
+    monkeypatch.setattr(BM, "_run_quiet", testparm(['Unknown parameter encountered: "read olny"']))
+    assert not BM.smb_validate("[global]\n", shares)[0]
+
+
+def test_no_rule_for_everyone_is_promised():
+    """r2-shares-6"""
+    assert "never opened to everyone" in BM.firewall_fields("ufw", "Samba", "TCP 445")[0]["value"]
+    assert "left empty" in BM.firewall_review_text("ufw", True, [], "Samba", "TCP 445")
+
+
+def test_no_plugins_means_no_builtin_addon_either(tmp_path):
+    """r2-state-updates-4: --no-plugins, the way in when an add-on goes wrong at start-up, still loaded the app's own add-ons."""
+    src = Path(BM.__file__).read_text()
+    start = src[src.index("    _ns_also = (tuple("):]
+    start = start[:start.index("    if DEMO:")]
+    import textwrap
+    for args, want in (([], ["sharing"]), (["--no-plugins"], [])):
+        seen = []
+        exec(textwrap.dedent(start), {"MODULE_INDEX": {}, "DEMO": False, "os": os, "load_state": lambda: {"modules_enabled": ["sharing"]},
+                                      "sys": type("S", (), {"argv": ["x", *args], "stderr": None}), "print": print,
+                                      "no_plugins_asked": lambda: "--no-plugins" in args,
+                                      "load_namespace_modules": lambda st, also: seen.append(st["modules_enabled"]) or []})
+        assert seen == [want]
+
+
+def test_a_full_dvd_is_no_full_disk():
+    """r2-alerts-core-5"""
+    src = Path(BM.__file__).read_text()
+    assert src.count("-x overlay -x efivarfs -x iso9660 -x udf -x erofs") >= 2
+    res = subprocess.run("df --output=pcent,target -x tmpfs -x efivarfs -x iso9660 -x udf -x erofs /", shell=True, capture_output=True, text=True)
+    assert res.returncode == 0 and "/" in res.stdout
+
+
+def test_zfs_errors_are_no_dataset_names(monkeypatch):
+    """r2-schedules-6: "The ZFS modules are not loaded" was offered word by word as datasets."""
+    async def check(app, pilot):
+        said, forms = [], []
+        app.state["ssh_hosts"] = [{"host": "nas", "user": "alex", "port": "22", "key_file": "/k"}]
+        monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (1, "\nThe ZFS modules are not loaded."))
+        monkeypatch.setattr(app, "_result", lambda t, ok, text: said.append((ok, text)))
+        monkeypatch.setattr(app, "push_screen", lambda *a, **k: forms.append(a))
+        app._rep_new("zfs")
+        assert not forms and said and not said[0][0] and "not loaded" in said[0][1]
+    _in_app(check)
+
+
+def test_a_failed_replication_shows_its_output(monkeypatch):
+    """r2-schedules-5: the log was the second step, and a failed first step ended the list."""
+    async def check(app, pilot):
+        steps = []
+        monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+        monkeypatch.setattr(app, "_run_terminal_steps", lambda s, intro="": steps.extend(s))
+        j = {"name": "r", "source": "a", "host": "nas", "target": "b", "fs": "zfs"}
+        dict(app._rep_items(j))["▶ Run it now (shows the output)"]()
+        assert len(steps) == 1
+        cmd = steps[0][1:]
+        fake = 'systemctl() { echo "start $*"; return 5; }; journalctl() { echo "log $*"; }; '
+        res = subprocess.run([*cmd[:2], fake + cmd[2], *cmd[3:]], capture_output=True, text=True)
+        assert res.returncode == 5 and "log -u " in res.stdout
+    _in_app(check)
+
+
+def test_paused_monitors_are_not_down(monkeypatch):
+    """r2-health-monitor-11"""
+    if "uptime" not in BM.NS_LOADED:
+        pytest.skip("uptime add-on not loaded")
+
+    async def check(app, pilot):
+        app._switch_to_view("view-uptime")
+        await pilot.pause(0.4)
+        app.state["monitors"] = [{"id": i, "name": i, "type": "http", "target": "x", "enabled": i != "a"} for i in "abc"]
+        monkeypatch.setattr(BM, "load_watch_state", lambda: {"a": {"status": "down"}, "b": {"status": "up"}, "c": {"status": "pending"}})
+        app._up_refresh()
+        said = str(app.query_one("#up-summary", BM.Label).render())
+        assert "down" not in said and "all up" not in said and "1 paused" in said and "1 not sure yet" in said
+    _in_app(check)
+
+
+def test_no_plugins_holds_once_the_app_is_open(monkeypatch):
+    """r2-state-updates-4: the app turned them on again itself, a moment after it opened."""
+    async def check(app, pilot):
+        on = []
+        monkeypatch.setattr(app, "_module_activate", lambda mid, quiet=False: on.append(mid))
+        monkeypatch.setattr(BM, "module_state", lambda st, d: "enabled")
+        app.state["modules_enabled"] = ["sharing"]
+        app._modules_startup()
+        assert on == ["sharing"]
+        monkeypatch.setenv("BM_NO_PLUGINS", "1")
+        app._modules_startup()
+        assert on == ["sharing"]
+    _in_app(check)
+
+
+@pytest.mark.parametrize("conf,removed", [("[other]\ntype = local\n", True), ("[gd]\ntype = drive\n", False), ("RCLONE_ENCRYPT_V0:\nxxxx\n", False)])
+def test_a_half_made_remote_goes_but_never_one_you_had(monkeypatch, tmp_path, conf, removed):
+    """r2-tools-doctor-7: "nothing was added", and the half-made remote was offered for jobs."""
+    async def check(app, pilot):
+        import contextlib
+        f = tmp_path / "rclone.conf"
+        f.write_text(conf)
+        ran = []
+        monkeypatch.setattr(BM, "rclone_config_path", lambda: f)
+        monkeypatch.setattr(BM, "fh_keep", lambda *a, **k: None)
+        monkeypatch.setattr(BM, "rclone_conf_put", lambda *a, **k: (True, ""))
+        monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: ran.append(cmd) or (0, ""))
+        monkeypatch.setattr(BM.subprocess, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 1))
+        monkeypatch.setattr("builtins.input", lambda *a: "")
+        monkeypatch.setattr(app, "suspend", contextlib.nullcontext)
+        monkeypatch.setattr(app, "_rclone_after_change", lambda *a, **k: None)
+        app.remotes_list = []
+        said = []
+        monkeypatch.setattr(app, "_result", lambda t, ok, text: said.append(text))
+        app._rclone_save("gd", {"Name": "drive", "Options": [{"Name": "client_secret", "Sensitive": True}]}, ["client_secret=x"], False, True, True)
+        assert (["rclone", "config", "delete", "gd"] in ran) is removed
+        assert ("nothing was added" in said[0]) is removed
+    _in_app(check)

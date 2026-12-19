@@ -98,7 +98,7 @@ fi
 
 if [[ "$DISK_PCT" -gt 0 ]]; then
     # (its own columns: a share with a space in its name moved them; a share that's gone never holds this up)
-    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
+    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x udf -x erofs 2>/dev/null | awk -v t="$DISK_PCT" \
         'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     NEW=""

@@ -235,6 +235,8 @@
         self.module_row_menus: dict = getattr(self, "module_row_menus", {})
         self.loaded_modules: dict = getattr(self, "loaded_modules", {})
         stale = []
+        if no_plugins_asked():
+            return
         for mid in list(self.state.get("modules_enabled", [])):
             if not MODULE_INDEX.get(mid, {}).get("view") and MODULE_INDEX.get(mid, {}).get("kind") != "namespace":
                 continue
@@ -783,6 +785,8 @@
             f"🛠 Repairing {name} — step {step}",
             (["sudo", "-n", "bash", "-c"] if as_root else ["bash", "-c"]) + ["\n".join(parts)], dict(os.environ),
             RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        if self._left_alone(out, name):
+            return
         if rc == 0:
             self.set_status(f"✅ {name}: repaired (step {step})" + (" and the check passed." if do_check else "."))
             if step == 3:
@@ -1081,6 +1085,8 @@
                          ok_text: str = "all repositories OK", repair_key: str = "") -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
                                                        repair_key=repair_key)
+        if self._left_alone(out, title):
+            return
         self.set_status(f"{title}: {check_outcome(out)}." if rc == 0 and check_outcome(out or "") else f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
         self._home_health_refresh()
 

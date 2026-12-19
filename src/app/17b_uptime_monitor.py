@@ -9,12 +9,15 @@
             return
         t.clear()
         now = time.time()
-        down = 0
+        down = waiting = paused = 0
         for m in mons:
             st = ws.get(m["id"], {})
             s = st.get("status", "")
             icon = "⏸" if not m.get("enabled", True) else {"up": "🟢", "down": "🔴", "pending": "🟡"}.get(s, "⚪")
-            down += s == "down"
+            on = m.get("enabled", True)
+            paused += not on
+            down += on and s == "down"
+            waiting += on and s not in ("up", "down")
             since = st.get("up_since") or st.get("down_since")
             hist = st.get("hist", "")
             upt = f"{100 * hist.count('1') / len(hist):.1f}%" if hist else "—"
@@ -26,7 +29,8 @@
         tm = run_systemctl_user("is-active", f"{WATCH_UNIT}.timer")[1].strip() == "active"
         try:
             self.query_one("#up-summary", Label).update(
-                f"{len(mons)} monitor(s)" + (f" — 🔴 {down} down" if down else (" — all up" if mons else "")) +
+                f"{len(mons)} monitor(s)" + (f" — 🔴 {down} down" if down else " — all up" if len(mons) > waiting + paused and not waiting else "") +
+                (f" · {waiting} not sure yet" if waiting else "") + (f" · {paused} paused" if paused else "") +
                 ("   ·   checks every minute ✅" if tm else ("   ·   ⚠️ the background checks aren't running "
                                                             "(▶ Start Checking)" if mons else "")))
         except Exception:

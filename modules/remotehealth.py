@@ -19,7 +19,7 @@ echo "CPU=$C1 $C2"
 awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{sub(":", "", $1); print "MEM_" $1 "=" $2}' /proc/meminfo
 T=""; timeout 8 true >/dev/null 2>&1 && T="timeout 8"      # (an old busybox's timeout wants -t: then without)
 # (busybox's df knows no -l and -x, and says nothing then: the plain one, real disks only. A squashfs system image is always 100% full)
-D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null)
+D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x udf -x erofs 2>/dev/null)
 [ -n "$D" ] || D=$($T df -P -k 2>/dev/null | awk 'm{if ($3 == "squashfs") sq[$2] = 1; next} FNR == 1 || $1 ~ /^\// && !($6 in sq)' m=1 /proc/mounts m=0 -)
 echo "$D" | awk 'NR>1{print "DISK=" $6 "|" $2 "|" $3}'
 echo "$N1" | sed 's/^/NET1=/'

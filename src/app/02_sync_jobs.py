@@ -1247,6 +1247,12 @@
             if after:
                 after(None)
 
+    def _left_alone(self, output: str, title: str) -> bool:
+        """You chose not to start it while its repository was busy (or it was refused, with its own message): that's no failed run."""
+        if output == "busy":
+            self.set_status(f"Not started: {title}. Its repository was in use.")
+        return output in ("busy", "refused")
+
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,
                                         attach_dir: str = "") -> tuple[int, str]:
@@ -1258,7 +1264,7 @@
         plan = next((j for j in self.state.get("backrest_jobs", []) if job_key == f"br:{j['name']}"), None) if not attach_dir else None
         if plan and any(restore_overlap(n["places"], [os.path.realpath(p) for d in br_dests(plan) for p in br_live_paths(d)]) for n in kit_restore_left()):
             self._result(title, False, KIT_LEFT_TEXT)
-            return 1, "busy"
+            return 1, "refused"
         if not attach_dir:
             # ⛔ Something is already using this repository? Starting would only hit its lock — and unlocking
             # to get past it would break the running one.
@@ -1646,6 +1652,8 @@
                     f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"},
                     RESTIC_LOGS_DIR, slug, restic=True, job_key=f"restic:{slug}")
                 self.refresh_all()
+                if self._left_alone(output, slug):
+                    return
                 self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
                                 f"❌ Restic backup failed for '{slug}' (exit {rc}) — see the progress window / Live Logs.")
                 return

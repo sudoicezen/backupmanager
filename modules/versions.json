@@ -32,9 +32,9 @@
       "notes": "the automatic undo's files are whole and on the disk before they count"
     },
     "sharing": {
-      "version": 7,
+      "version": 8,
       "core_min": "2026.12.10.254",
-      "notes": "Samba's settings are copied for root to install in a file only you can read (it was readable by everyone, and smb.conf left readable by everyone too); a cancelled Stop sharing leaves no copy behind."
+      "notes": "a folder or description with the word \"error\" in it can be shared; what the firewall box does when no network is given is said as it is"
     },
     "backrestimport": {
       "version": 14,
@@ -47,14 +47,14 @@
       "notes": "an extended partition shows what is inside it, and is protected like it"
     },
     "remotehealth": {
-      "version": 2,
+      "version": 3,
       "core_min": "2026.12.10.254",
-      "notes": "a changed host key is said, not \"needs a key login\""
+      "notes": "a mounted ISO image or DVD isn't a full disk"
     },
     "uptime": {
-      "version": 4,
+      "version": 5,
       "core_min": "2026.12.10.254",
-      "notes": "the status page's timer survives a power cut right after it was made"
+      "notes": "time asleep or switched off doesn't count as down; paused monitors aren't counted as down"
     }
   }
 }

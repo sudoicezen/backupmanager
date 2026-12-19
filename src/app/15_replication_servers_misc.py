@@ -16,8 +16,9 @@
 
         def run() -> None:
             if self._prime_sudo():
-                self._run_terminal_steps([["sudo", "systemctl", "start", f"{base}.service"],
-                                          ["sudo", "journalctl", "-u", f"{base}.service", "-n", "25", "--no-pager"]],
+                # (one step: what it said is shown above all when it failed)
+                self._run_terminal_steps([["sudo", "sh", "-c", 'systemctl start "$1"; rc=$?; journalctl -u "$1" -n 25 --no-pager; exit $rc',
+                                           "sh", f"{base}.service"]],
                                          f"🔁 Replicating {j['source']} → {j['host']}:{j['target']}")
 
         def remove() -> None:
@@ -46,8 +47,11 @@
                          "➕ Add Host) — then come back here.")
             return
         if fs == "zfs":
-            names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
-                                           timeout=20)[1].split() if x]
+            rc, out = _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"], timeout=20)
+            if rc != 0:
+                self._result("🔁 Replication", False, "ZFS can't list its datasets on this computer right now:\n\n" + out.strip()[-600:])
+                return
+            names = [x for x in out.splitlines() if x]
             first = source if source in names else (names[0] if names else "")
             src_field = {"kind": "select", "id": "source", "label": "Dataset to replicate:",
                          "options": [(n, n) for n in names] or [("(no datasets found)", "")], "value": first}

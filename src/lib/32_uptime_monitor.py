@@ -53,6 +53,7 @@ def watch_module_missing(state: dict, what: str, outbox: bool = True) -> int:
         st = {}
     now = time.time()
     first, alerted = float(st.get("first") or now), float(st.get("alerted") or 0)
+    first, alerted = min(first, now), alerted if alerted <= now else 0      # (noted while the clock was ahead)
     send = now - first >= WATCH_MISSING_GRACE and now - alerted > 86400
     with contextlib.suppress(OSError):
         WATCH_MISSING_STAMP.parent.mkdir(parents=True, exist_ok=True)

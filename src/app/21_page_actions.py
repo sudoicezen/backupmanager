@@ -172,11 +172,13 @@
         """Run the root job script with the in-app progress window (restic progress lines, live log)."""
         script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
         self.set_status(f"{title}…")
-        rc, _out = await self._run_backup_with_progress(
+        rc, out = await self._run_backup_with_progress(
             title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", "BM_UNLOCK=1", script, *args],
             dict(os.environ), BR_LOG_DIR,
             br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "", repair_key=f"br:{job['name']}")
         self.refresh_backrest_page()
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
     def _br_ask_places(self, jobs: list[dict], go) -> None:

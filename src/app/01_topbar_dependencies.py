@@ -81,6 +81,9 @@
             self.update_dependency_indicator()
             if not still_missing and ok:
                 self.set_status(f"✅ Installed all missing dependencies for {context_label}!")
+            elif not still_missing:
+                self.set_status(f"⚠️ Everything {context_label} needs is installed now, but a later step of the install didn't work: "
+                                "see what it said in the terminal.")
             else:
                 self.set_status(f"⚠️ Still missing for {context_label}: {', '.join(still_missing)}")
 
@@ -209,10 +212,12 @@
         sys_units = report.get("conflicting_system_units", [])
         issues = report.get("issues", [])
 
+        units_left = ""
         if sys_units:
             with self.suspend():
                 print(f"\n>>> Disabling conflicting system-level units: {', '.join(sys_units)}\n")
-                subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units])
+                if subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units]).returncode != 0:
+                    units_left = f"⚠️ Not turned off, so still in the way: {', '.join(sys_units)}. Run the fix again and give your sudo password."
                 press_enter("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
 
         unmount_targets = list(dict.fromkeys(iss["mount_point"] for iss in issues))
@@ -243,6 +248,7 @@
 
         prefix = "🔄 Startup auto-fix: " if quiet_startup else "✅ "
         also = f" ⚠️ {left} more mount(s) look stuck and weren't touched: ⚠️ Scan & Fix Stale Mounts shows them." if left else ""
+        also += " " + units_left if units_left else ""
         if not_started:
             self.set_status(f"⚠️ {len(not_started)} mount(s) didn't start again and aren't mounted now: {'; '.join(not_started)}. "
                             "Start them on the Mounts page." + (f" {failed_unmounts[0]}" if failed_unmounts else "") + also)
@@ -475,6 +481,9 @@
                     results.append((t, "ok"))
                 else:
                     why = (test_res.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+                    if priv_path.is_file() and subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", str(priv_path)], capture_output=True).returncode != 0:
+                        why = [f"the key has a passphrase and no ssh-agent holds it, so nothing here can use it yet. Run "
+                               f"`ssh-add {shlex.quote(str(priv_path))}` in a terminal, then this setup again with the same key"]
                     print(f"⚠️ Key copied, but the login test failed: {why[0]}")
                     results.append((t, f"verify-failed: {why[0]}"))
 

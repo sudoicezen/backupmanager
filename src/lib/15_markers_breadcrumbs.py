@@ -1176,7 +1176,9 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
     found: dict[str, list[dict]] = {}
     seen_dirs: set[str] = set()
     deadline = time.time() + budget
-    for root in roots or crumb_scan_roots():
+    roots = roots or crumb_scan_roots()
+    own = {r.rstrip("/") or "/" for r in roots}     # (each looked through by itself, to its full depth: not cut short from above)
+    for root in roots:
         if in_snapshot(root, snaps):
             continue
         base = root.rstrip("/").count("/")
@@ -1196,7 +1198,7 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
                 dirs[:] = []        # a restic / borg repository's insides, or deep enough
             else:
                 dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000", ".snapshots", ".zfs")
-                           and os.path.join(dirpath, d) not in snaps]
+                           and os.path.join(dirpath, d) not in snaps and os.path.join(dirpath, d) not in own]
     return found
 
 

@@ -459,6 +459,9 @@
             self.set_status("Your rclone config is encrypted: rclone adds the remote itself (its secret settings "
                             "are briefly on its command line).")
             args, secret = all_args, {}
+        conf = rclone_config_path().read_text(errors="replace") if rclone_config_path().is_file() else ""
+        # (only a remote this makes may be taken out again: never one that was there, nor when an encrypted config can't tell)
+        fresh = name not in before and not rclone_conf_encrypted(conf) and f"[{name}]" not in (ln.strip() for ln in conf.splitlines())
         if secret:
             ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
             if not ok:
@@ -492,8 +495,10 @@
             except EOFError:
                 pass
         if rc != 0:
-            self._result(f"New remote {name}:", False, f"rclone config create failed (exit {rc}) — see the terminal "
-                                                         "output; nothing was added.")
+            # (its first half is in the config by now: taken out again, so nothing half-made is offered for a job)
+            gone = fresh and _run_quiet(["rclone", "config", "delete", name], timeout=30)[0] == 0
+            self._result(f"New remote {name}:", False, f"rclone config create failed (exit {rc}) — see the terminal output; " +
+                         ("nothing was added." if gone else f"{name}: may be half made: remove it on this page before you try again."))
             self._rclone_after_change(before, scan=False)
             return
         self.notify(f"Remote {name}: created.", title="rclone", timeout=8)

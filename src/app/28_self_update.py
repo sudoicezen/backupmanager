@@ -362,7 +362,7 @@
         pubs = []
         for f in sorted((HOME / ".ssh").glob("*.pub")) if (HOME / ".ssh").is_dir() else []:
             try:
-                line = f.read_text().strip().splitlines()[0]
+                line = f.read_text(errors="replace").strip().splitlines()[0]
             except (OSError, IndexError):
                 continue
             if _SSH_PUBKEY_RE.match(line):

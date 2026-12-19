@@ -119,6 +119,8 @@ def check_mount_point_health(mount_point: str) -> tuple[str, str]:
     except OSError as e:
         if e.errno in (errno.ENOTCONN, errno.EIO, errno.ESTALE):
             return "stale", f"Stale FUSE endpoint ({os.strerror(e.errno)})"
+        if e.errno in (errno.EACCES, errno.EPERM):      # (root's or another user's, made without --allow-other: it works for them)
+            return "healthy", "Another user's mount: not open to you"
         return "stale", f"OS error ({os.strerror(e.errno)})"
 
 

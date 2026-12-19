@@ -192,13 +192,17 @@ def smb_validate(conf_text: str, shares_text: str) -> tuple[bool, str]:
     if not shutil.which("testparm"):
         return True, "testparm not available — skipped the check."
     shares_tmp = write_temp(shares_text, ".conf")
+    warned: list[str] = []
     conf_tmp = write_temp(conf_text.replace(SMB_INCLUDE_LINE, f"include = {shares_tmp}"), ".conf")
     try:
-        rc, out = _run_quiet(["testparm", "-s", "--suppress-prompt", conf_tmp], timeout=30)
+        rc, out = _run_quiet(["testparm", "-s", "--suppress-prompt", conf_tmp], timeout=30, warned=warned)
     finally:
         os.unlink(shares_tmp)
         os.unlink(conf_tmp)
-    bad = [ln for ln in out.splitlines() if re.search(r"Unknown parameter|ERROR|Error loading", ln, re.I)]
+    # (only what testparm says about a setting of these shares: its listing holds your own folder names and descriptions, and
+    # an "error" in one of those refused the share; an old setting of your own smb.conf it doesn't know stops nothing)
+    bad = [ln for ln in warned if (m := re.search(r'unknown parameter[^"]*"([^"]+)"', ln, re.I)) and
+           re.search(rf"^\s*{re.escape(m[1])}\s*=", shares_text, re.M | re.I)]
     return rc == 0 and not bad, "\n".join(bad) or out.strip()[-600:]
 
 
@@ -304,8 +308,8 @@ def firewall_fields(fw: str, what: str, ports: str) -> list[dict]:
     return [
         {"kind": "note", "value": f"[bold yellow]⚠️ Firewall:[/bold yellow] {fw} is running on this computer and may "
                                   f"block {what} ({ports}). backupmanager leaves your firewall alone unless you tick "
-                                  "the box below. If you do, a permanent rule is added for the network you allowed (or "
-                                  "for everyone if you left that empty), and it is [bold]not removed[/bold] when you "
+                                  "the box below. If you do, a permanent rule is added for the network you allowed (none "
+                                  "if you left that empty: it's never opened to everyone), and it is [bold]not removed[/bold] when you "
                                   "stop sharing — remove it yourself if you no longer need it."},
         {"kind": "checkbox", "id": "fw", "label": f"Add a firewall rule for {what} ({fw}) — optional",
          "value": False},
@@ -321,7 +325,7 @@ def firewall_review_text(fw: str, open_fw: bool, steps: list[list[str]], what: s
         if not rules and said:
             return "\n\nFirewall: not changed." + said
         if not rules:
-            return (f"\n\nFirewall: not changed — the allowed clients aren't networks or addresses (a name or '*'), "
+            return (f"\n\nFirewall: not changed — no network or address was given as allowed (left empty, a name or '*'), "
                     f"and opening {ports} to everyone isn't done for you. Allow it from your network yourself.")
         return ("\n\n⚠️ FIREWALL WILL BE CHANGED (you opted in): " + "; ".join(rules)
                 + ". This rule stays after you stop sharing; remove it yourself if you no longer need it." + said)

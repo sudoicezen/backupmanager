@@ -3693,7 +3693,7 @@ done
 # (busybox's df knows no -l and -x, and says nothing then: the plain one, real disks only. A squashfs system image is always 100% full)
 # (a share that doesn't answer makes the plain df wait for ever; an old busybox's timeout wants -t: then without)
 T=""; timeout 8 true >/dev/null 2>&1 && T="timeout 8"
-D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null)
+D=$($T df -P -k -l -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x udf -x erofs 2>/dev/null)
 [ -n "$D" ] || D=$($T df -P -k 2>/dev/null | awk 'm{if ($3 == "squashfs") sq[$2] = 1; next} FNR == 1 || $1 ~ /^\// && !($6 in sq)' m=1 /proc/mounts m=0 -)
 echo "$D" | awk 'NR>1 && $2>0{print "DISK=" $6 "|" int(100*$3/$2)}'
 """
@@ -9065,6 +9065,8 @@ def check_mount_point_health(mount_point: str) -> tuple[str, str]:
     except OSError as e:
         if e.errno in (errno.ENOTCONN, errno.EIO, errno.ESTALE):
             return "stale", f"Stale FUSE endpoint ({os.strerror(e.errno)})"
+        if e.errno in (errno.EACCES, errno.EPERM):      # (root's or another user's, made without --allow-other: it works for them)
+            return "healthy", "Another user's mount: not open to you"
         return "stale", f"OS error ({os.strerror(e.errno)})"
 
 
@@ -17844,7 +17846,9 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
     found: dict[str, list[dict]] = {}
     seen_dirs: set[str] = set()
     deadline = time.time() + budget
-    for root in roots or crumb_scan_roots():
+    roots = roots or crumb_scan_roots()
+    own = {r.rstrip("/") or "/" for r in roots}     # (each looked through by itself, to its full depth: not cut short from above)
+    for root in roots:
         if in_snapshot(root, snaps):
             continue
         base = root.rstrip("/").count("/")
@@ -17864,7 +17868,7 @@ def crumb_scan(roots: list[str] | None = None, depth: int = 6, budget: float = 9
                 dirs[:] = []        # a restic / borg repository's insides, or deep enough
             else:
                 dirs[:] = [d for d in dirs if d not in (".cache", "node_modules", ".git", ".Trash-1000", ".snapshots", ".zfs")
-                           and os.path.join(dirpath, d) not in snaps]
+                           and os.path.join(dirpath, d) not in snaps and os.path.join(dirpath, d) not in own]
     return found
 
 
@@ -30791,6 +30795,14 @@ def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
     the script) up to the fingerprints the NEW version expects. Returns notes for the update report. Beside the
     script only files known to be add-ons of this version: a docker.py in a modules/ folder of yours stays."""
     want = dict(re.findall(r'"file": "([A-Za-z0-9_.-]+\.py)",\s*"sha256": "([0-9a-f]{64})"', new_script))
+    m_base = re.search(r"MODULE_BASE_VERSIONS: dict\[str, int\] = (\{[^}]*\})", new_script)
+    try:
+        base = json.loads(m_base[1]) if m_base else {}
+    except ValueError:
+        base = {}
+    # (an add-on update you took that's newer than the one the new version brings: it stays, with its fix)
+    newer = {i["file"]: ADDON_ACCEPTED[m]["sha256"] for m, i in MODULE_INDEX.items()
+             if m in base and m in ADDON_ACCEPTED and ADDON_ACCEPTED[m]["version"] > base[m]}
     ours = {i["sha256"] for i in (*MODULE_INDEX.values(), *OFFICIAL_PLUGINS.values())}
     notes = []
     for folder in (MODULES_DIR, script_dir / "modules"):
@@ -30799,7 +30811,7 @@ def update_installed_modules(new_script: str, script_dir: Path) -> list[str]:
             if not f.is_file():
                 continue
             now = _sha256_bytes(f.read_bytes())
-            if now == sha or (folder != MODULES_DIR and now not in ours and not any(
+            if now == sha or newer.get(file) == now or (folder != MODULES_DIR and now not in ours and not any(
                     i["file"] == file and module_accepts(m, now, folder) for m, i in MODULE_INDEX.items())):
                 continue
             data, err = fetch_module_bytes(file, sha)
@@ -30859,6 +30871,11 @@ def load_namespace_module(mid: str) -> tuple[bool, str]:
 
 def ns_module_of_plugin(pid: str) -> str:
     return next((m for m, i in MODULE_INDEX.items() if pid in i.get("plugins", [])), "")
+
+
+def no_plugins_asked() -> bool:
+    """Started with --no-plugins (or BM_NO_PLUGINS=1): no add-on at all, the app's own ones neither."""
+    return os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv
 
 
 def load_namespace_modules(state: dict, also: tuple[str, ...] = ()) -> list[str]:
@@ -39075,6 +39092,7 @@ def watch_module_missing(state: dict, what: str, outbox: bool = True) -> int:
         st = {}
     now = time.time()
     first, alerted = float(st.get("first") or now), float(st.get("alerted") or 0)
+    first, alerted = min(first, now), alerted if alerted <= now else 0      # (noted while the clock was ahead)
     send = now - first >= WATCH_MISSING_GRACE and now - alerted > 86400
     with contextlib.suppress(OSError):
         WATCH_MISSING_STAMP.parent.mkdir(parents=True, exist_ok=True)
@@ -41709,7 +41727,7 @@ fi
 
 if [[ "$DISK_PCT" -gt 0 ]]; then
     # (its own columns: a share with a space in its name moved them; a share that's gone never holds this up)
-    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk -v t="$DISK_PCT" \
+    FULL=$(timeout 60 df --output=pcent,target -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs -x iso9660 -x udf -x erofs 2>/dev/null | awk -v t="$DISK_PCT" \
         'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     NEW=""
@@ -52649,7 +52667,7 @@ def _move_official_copies() -> None:
 def load_local_plugins(state: dict) -> list[str]:
     """At start-up: every approved plugin whose file is still exactly the one approved. Returns problems.
     BM_NO_PLUGINS=1 (or --no-plugins): none at all — a way in when one of them goes wrong at start-up."""
-    if os.environ.get("BM_NO_PLUGINS") == "1" or "--no-plugins" in sys.argv:
+    if no_plugins_asked():
         return ["Add-ons are off for this start (--no-plugins / BM_NO_PLUGINS=1)."]
     _move_official_copies()
     probs = []
@@ -54957,6 +54975,9 @@ class BackupManagerApp(App):
             self.update_dependency_indicator()
             if not still_missing and ok:
                 self.set_status(f"✅ Installed all missing dependencies for {context_label}!")
+            elif not still_missing:
+                self.set_status(f"⚠️ Everything {context_label} needs is installed now, but a later step of the install didn't work: "
+                                "see what it said in the terminal.")
             else:
                 self.set_status(f"⚠️ Still missing for {context_label}: {', '.join(still_missing)}")
 
@@ -55085,10 +55106,12 @@ class BackupManagerApp(App):
         sys_units = report.get("conflicting_system_units", [])
         issues = report.get("issues", [])
 
+        units_left = ""
         if sys_units:
             with self.suspend():
                 print(f"\n>>> Disabling conflicting system-level units: {', '.join(sys_units)}\n")
-                subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units])
+                if subprocess.run(["sudo", "systemctl", "disable", "--now", *sys_units]).returncode != 0:
+                    units_left = f"⚠️ Not turned off, so still in the way: {', '.join(sys_units)}. Run the fix again and give your sudo password."
                 press_enter("\nPress Enter to continue cleaning stale mounts in Backup Manager...")
 
         unmount_targets = list(dict.fromkeys(iss["mount_point"] for iss in issues))
@@ -55119,6 +55142,7 @@ class BackupManagerApp(App):
 
         prefix = "🔄 Startup auto-fix: " if quiet_startup else "✅ "
         also = f" ⚠️ {left} more mount(s) look stuck and weren't touched: ⚠️ Scan & Fix Stale Mounts shows them." if left else ""
+        also += " " + units_left if units_left else ""
         if not_started:
             self.set_status(f"⚠️ {len(not_started)} mount(s) didn't start again and aren't mounted now: {'; '.join(not_started)}. "
                             "Start them on the Mounts page." + (f" {failed_unmounts[0]}" if failed_unmounts else "") + also)
@@ -55351,6 +55375,9 @@ class BackupManagerApp(App):
                     results.append((t, "ok"))
                 else:
                     why = (test_res.stderr or "").strip().splitlines()[-1:] or ["unknown error"]
+                    if priv_path.is_file() and subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", str(priv_path)], capture_output=True).returncode != 0:
+                        why = [f"the key has a passphrase and no ssh-agent holds it, so nothing here can use it yet. Run "
+                               f"`ssh-add {shlex.quote(str(priv_path))}` in a terminal, then this setup again with the same key"]
                     print(f"⚠️ Key copied, but the login test failed: {why[0]}")
                     results.append((t, f"verify-failed: {why[0]}"))
 
@@ -56627,6 +56654,12 @@ class BackupManagerApp(App):
             if after:
                 after(None)
 
+    def _left_alone(self, output: str, title: str) -> bool:
+        """You chose not to start it while its repository was busy (or it was refused, with its own message): that's no failed run."""
+        if output == "busy":
+            self.set_status(f"Not started: {title}. Its repository was in use.")
+        return output in ("busy", "refused")
+
     async def _run_backup_with_progress(self, title: str, cmd: list[str], env: dict, log_dir: Path, slug: str,
                                         restic: bool, job_key: str = "", repair_key: str = "", detach: bool = True,
                                         attach_dir: str = "") -> tuple[int, str]:
@@ -56638,7 +56671,7 @@ class BackupManagerApp(App):
         plan = next((j for j in self.state.get("backrest_jobs", []) if job_key == f"br:{j['name']}"), None) if not attach_dir else None
         if plan and any(restore_overlap(n["places"], [os.path.realpath(p) for d in br_dests(plan) for p in br_live_paths(d)]) for n in kit_restore_left()):
             self._result(title, False, KIT_LEFT_TEXT)
-            return 1, "busy"
+            return 1, "refused"
         if not attach_dir:
             # ⛔ Something is already using this repository? Starting would only hit its lock — and unlocking
             # to get past it would break the running one.
@@ -57026,6 +57059,8 @@ class BackupManagerApp(App):
                     f"💾 Restic backup — {slug}", cmd, {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"},
                     RESTIC_LOGS_DIR, slug, restic=True, job_key=f"restic:{slug}")
                 self.refresh_all()
+                if self._left_alone(output, slug):
+                    return
                 self.set_status(f"✅ Restic backup completed for '{slug}'." if rc in (0, 3) else
                                 f"❌ Restic backup failed for '{slug}' (exit {rc}) — see the progress window / Live Logs.")
                 return
@@ -59681,11 +59716,15 @@ class BackupManagerApp(App):
             opts.append("-s")
         if job.get("mode", "oneway") == "oneway":
             opts.append("--delete")
+        if job.get("keep_extra"):
+            opts += ["-H", "-A", "-X"]
         with self.suspend():
             print(f"\n🧪 Dry run of '{job.get('label') or job['id']}' — nothing is changed.\n"
                   "   >f = file would be sent   cd = folder created   *deleting = would be DELETED at the destination\n")
             for d in sync_dests(job):
-                cmd = ["rsync", *opts, "-e", "ssh -o ConnectTimeout=15", job["source"].rstrip("/") + "/",
+                # (as its run does: a FAT / exFAT drive keeps times in 2-second steps, so every file looked changed here)
+                fat = _run_quiet(["stat", "-f", "-c", "%T", d], timeout=10)[1].strip() in ("msdos", "vfat", "exfat", "fat")
+                cmd = ["rsync", *opts, *(["--modify-window=1"] if fat else []), "-e", "ssh -o ConnectTimeout=15", job["source"].rstrip("/") + "/",
                        d.rstrip("/") + "/"]
                 print(f">>> {shlex.join(cmd)}\n", flush=True)
                 try:
@@ -61095,9 +61134,11 @@ class BackupManagerApp(App):
                 ok, m = False, str(e)
             if not ok:
                 notes.append(f"⚠️ sync {j.get('label') or j['id']}: {m}")
-        n_sync = len(self.state.get("syncs", []))
+        n_sync = len(self.state.get("syncs", [])) - len(notes)
         n_br = 0
-        if self.state.get("backrest_jobs") and self._prime_sudo():
+        if self.state.get("backrest_jobs") and not self._prime_sudo():
+            notes.append("⚠️ The Backrest plans weren't updated: that needs your sudo password. They don't report in yet.")
+        elif self.state.get("backrest_jobs"):
             for bj in self.state.get("backrest_jobs", []):    # (written again by today's generator)
                 ok_br, m_br = install_br_job(bj, None)
                 n_br += ok_br
@@ -61105,7 +61146,7 @@ class BackupManagerApp(App):
                     notes.append(f"⚠️ Backrest plan {bj.get('plan_id') or bj.get('name')}: {m_br}")
             save_state(self.state)      # (where its linked folders lead, noted as its script is written)
         self._result("📡 Check-ins", not notes,
-                     f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
+                     f"Updated {n_sync} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
 
     def _notify_advanced(self, adv: dict) -> None:
@@ -62108,7 +62149,9 @@ class BackupManagerApp(App):
     async def _snapshot_restore_run(self, title: str, cmd: list[str], left: list[str] | None = None) -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), RESTIC_LOGS_DIR,
                                                        f"{RESTORE_SLUG}-{restore_note_id(cmd)}", True)
-        restore_note_done(cmd, rc == 0, out != "busy")
+        restore_note_done(cmd, rc == 0, out not in ("busy", "refused"))
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if left:
             self._result("♻️ Restore", rc == 0, ("Done, but for:" if rc == 0 else f"The restore failed (exit {rc}). Also not put "
@@ -62188,7 +62231,9 @@ class BackupManagerApp(App):
     async def _engine_restore_run(self, title: str, cmd: list[str], env: dict) -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, env, RESTIC_LOGS_DIR,
                                                        f"{RESTORE_SLUG}-{restore_note_id(cmd)}", False)
-        restore_note_done(cmd, rc == 0, out != "busy")
+        restore_note_done(cmd, rc == 0, out not in ("busy", "refused"))
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc == 0 else f"❌ {title} — failed (exit {rc}).")
         if rc == 0:
             self._markers_after_restore(getattr(self, "_restored_whole", {}).pop(restore_note_id(cmd), []))
@@ -62283,9 +62328,12 @@ class BackupManagerApp(App):
                     continue
             prefix = f"[{n}/{len(queue)}] " if len(queue) > 1 else ""
             title = f"{prefix}💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}"
-            rc, _o = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
+            rc, out = await self._run_backup_with_progress(title, [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
                                                           backup_logs_dir(engine), job["name"], restic=False,
                                                           job_key=f"{engine}:{job['name']}")
+            if self._left_alone(out, job["name"]):
+                results.append(f"⏭ {job['name']} — not started, its repository was in use")
+                continue
             run = self._queue_run(title, f"{engine}:{job['name']}")
             cancelled = rc == 130      # (never from the list of runs: an older, cancelled one of the same name may be in it)
             results.append(("⏹ " if cancelled else "✅ " if rc == 0 else "❌ ") + job["name"] +
@@ -65526,8 +65574,9 @@ class BackupManagerApp(App):
 
         def run() -> None:
             if self._prime_sudo():
-                self._run_terminal_steps([["sudo", "systemctl", "start", f"{base}.service"],
-                                          ["sudo", "journalctl", "-u", f"{base}.service", "-n", "25", "--no-pager"]],
+                # (one step: what it said is shown above all when it failed)
+                self._run_terminal_steps([["sudo", "sh", "-c", 'systemctl start "$1"; rc=$?; journalctl -u "$1" -n 25 --no-pager; exit $rc',
+                                           "sh", f"{base}.service"]],
                                          f"🔁 Replicating {j['source']} → {j['host']}:{j['target']}")
 
         def remove() -> None:
@@ -65556,8 +65605,11 @@ class BackupManagerApp(App):
                          "➕ Add Host) — then come back here.")
             return
         if fs == "zfs":
-            names = [x for x in _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"],
-                                           timeout=20)[1].split() if x]
+            rc, out = _run_quiet(["zfs", "list", "-H", "-o", "name", "-t", "filesystem,volume"], timeout=20)
+            if rc != 0:
+                self._result("🔁 Replication", False, "ZFS can't list its datasets on this computer right now:\n\n" + out.strip()[-600:])
+                return
+            names = [x for x in out.splitlines() if x]
             first = source if source in names else (names[0] if names else "")
             src_field = {"kind": "select", "id": "source", "label": "Dataset to replicate:",
                          "options": [(n, n) for n in names] or [("(no datasets found)", "")], "value": first}
@@ -68251,6 +68303,8 @@ class BackupManagerApp(App):
         self.module_row_menus: dict = getattr(self, "module_row_menus", {})
         self.loaded_modules: dict = getattr(self, "loaded_modules", {})
         stale = []
+        if no_plugins_asked():
+            return
         for mid in list(self.state.get("modules_enabled", [])):
             if not MODULE_INDEX.get(mid, {}).get("view") and MODULE_INDEX.get(mid, {}).get("kind") != "namespace":
                 continue
@@ -68799,6 +68853,8 @@ class BackupManagerApp(App):
             f"🛠 Repairing {name} — step {step}",
             (["sudo", "-n", "bash", "-c"] if as_root else ["bash", "-c"]) + ["\n".join(parts)], dict(os.environ),
             RESTIC_LOGS_DIR, "no-log-for-restores", False)
+        if self._left_alone(out, name):
+            return
         if rc == 0:
             self.set_status(f"✅ {name}: repaired (step {step})" + (" and the check passed." if do_check else "."))
             if step == 3:
@@ -69097,6 +69153,8 @@ class BackupManagerApp(App):
                          ok_text: str = "all repositories OK", repair_key: str = "") -> None:
         rc, out = await self._run_backup_with_progress(title, cmd, dict(os.environ), log_dir, slug, False,
                                                        repair_key=repair_key)
+        if self._left_alone(out, title):
+            return
         self.set_status(f"{title}: {check_outcome(out)}." if rc == 0 and check_outcome(out or "") else f"✅ {title}: {ok_text}." if rc == 0 else f"❌ {title}: problems found — see the window.")
         self._home_health_refresh()
 
@@ -69394,11 +69452,13 @@ class BackupManagerApp(App):
         """Run the root job script with the in-app progress window (restic progress lines, live log)."""
         script = str(ROOT_LIB_DIR / f"{br_unit_base(job)}.sh")
         self.set_status(f"{title}…")
-        rc, _out = await self._run_backup_with_progress(
+        rc, out = await self._run_backup_with_progress(
             title, ["sudo", "-n", "env", "RESTIC_PROGRESS_FPS=0.5", "BM_MANUAL=1", "BM_UNLOCK=1", script, *args],
             dict(os.environ), BR_LOG_DIR,
             br_unit_base(job), True, job_key=f"br:{job['name']}" if not args else "", repair_key=f"br:{job['name']}")
         self.refresh_backrest_page()
+        if self._left_alone(out, title):
+            return
         self.set_status(f"✅ {title} — done." if rc in (0, 3) else f"❌ {title} — failed (exit {rc}); see the window / log.")
 
     def _br_ask_places(self, jobs: list[dict], go) -> None:
@@ -72473,6 +72533,9 @@ class BackupManagerApp(App):
             self.set_status("Your rclone config is encrypted: rclone adds the remote itself (its secret settings "
                             "are briefly on its command line).")
             args, secret = all_args, {}
+        conf = rclone_config_path().read_text(errors="replace") if rclone_config_path().is_file() else ""
+        # (only a remote this makes may be taken out again: never one that was there, nor when an encrypted config can't tell)
+        fresh = name not in before and not rclone_conf_encrypted(conf) and f"[{name}]" not in (ln.strip() for ln in conf.splitlines())
         if secret:
             ok, err = rclone_conf_put(name, secret, rtype=backend["Name"])
             if not ok:
@@ -72506,8 +72569,10 @@ class BackupManagerApp(App):
             except EOFError:
                 pass
         if rc != 0:
-            self._result(f"New remote {name}:", False, f"rclone config create failed (exit {rc}) — see the terminal "
-                                                         "output; nothing was added.")
+            # (its first half is in the config by now: taken out again, so nothing half-made is offered for a job)
+            gone = fresh and _run_quiet(["rclone", "config", "delete", name], timeout=30)[0] == 0
+            self._result(f"New remote {name}:", False, f"rclone config create failed (exit {rc}) — see the terminal output; " +
+                         ("nothing was added." if gone else f"{name}: may be half made: remove it on this page before you try again."))
             self._rclone_after_change(before, scan=False)
             return
         self.notify(f"Remote {name}: created.", title="rclone", timeout=8)
@@ -73106,7 +73171,7 @@ class BackupManagerApp(App):
         pubs = []
         for f in sorted((HOME / ".ssh").glob("*.pub")) if (HOME / ".ssh").is_dir() else []:
             try:
-                line = f.read_text().strip().splitlines()[0]
+                line = f.read_text(errors="replace").strip().splitlines()[0]
             except (OSError, IndexError):
                 continue
             if _SSH_PUBKEY_RE.match(line):
@@ -73722,11 +73787,13 @@ class BackupManagerApp(App):
         label = {"run": "backup", "list": "listing", "prune": "prune"}[action]
         self.set_status(f"⏳ Running {engine} {label} for '{job['name']}'...")
         if action == "run":
-            rc, _ = await self._run_backup_with_progress(
+            rc, out = await self._run_backup_with_progress(
                 f"💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}", [str(script)],
                 {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"}, backup_logs_dir(engine), job["name"],
                 restic=False)
             self.refresh_engine_tables()
+            if self._left_alone(out, job["name"]):
+                return
             self.set_status(f"✅ {engine} backup completed for '{job['name']}'." if rc == 0 else
                             f"❌ {engine} backup failed for '{job['name']}' (exit {rc}) — see the progress window.")
             return
@@ -80528,10 +80595,12 @@ class BackupManagerApp(App):
             (generate_restic_backup_files if restic else generate_engine_backup_files)(job, self.state)
         logs = RESTIC_LOGS_DIR if restic else backup_logs_dir(engine)
         self.set_status(f"⏳ First backup of '{name}'…")
-        rc, _out = await self._run_backup_with_progress(
+        rc, out = await self._run_backup_with_progress(
             f"💾 First backup — {name}", [str(script)], {**os.environ, "REPO_INDEX": "1", "BM_MANUAL": "1"},
             logs, name, restic=restic, job_key=f"{engine}:{name}")
         self.refresh_all()
+        if self._left_alone(out, name):
+            return
         # (restic 3: some files couldn't be read — the backup is there, the ⚠️ report says which; borg 1: warnings)
         # (the generated Borg script already turns borg's own warnings into 0: its 1 is a failure)
         if rc not in ((0, 3) if restic else (0,)):
@@ -81068,7 +81137,10 @@ if __name__ == "__main__":
     _ns_also = (tuple(m for m, i in MODULE_INDEX.items() if i.get("kind") == "namespace") if DEMO else
                 ("vmlab",) if any(a.startswith("--dr-") for a in sys.argv[1:]) else
                 ("uptime",) if {"--watch", "--status-web"} & set(sys.argv[1:]) else ())
-    for _p in load_namespace_modules(load_state(), _ns_also):
+    _ns_state = load_state()
+    if no_plugins_asked():      # (a way in when one goes wrong at start-up)
+        _ns_state = {**_ns_state, "modules_enabled": []}
+    for _p in load_namespace_modules(_ns_state, _ns_also):
         print(f"⚠️ {_p}", file=sys.stderr)
     if DEMO:
         BR_LOG_DIR = HOME / "var-log-backupmanager"       # root folders: inside the demo home too

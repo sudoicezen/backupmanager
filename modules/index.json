@@ -46,24 +46,24 @@
   },
   "remotehealth.py": {
    "id": "remotehealth",
-   "version": 2,
-   "sha256": "b537c820ad80bc20d9d21b1efb8f63844c253aec7b4bf5fb2168bad3d19a5240",
+   "version": 3,
+   "sha256": "b3be02bbf94dedc3513eb6788baf7e0f8b60822a5c50e5cf5d1455fc5d6ab9b3",
    "core_min": "2026.12.10.254",
-   "notes": "a changed host key is said, not \"needs a key login\""
+   "notes": "a mounted ISO image or DVD isn't a full disk"
   },
   "sharing.py": {
    "id": "sharing",
-   "version": 7,
-   "sha256": "6856622b5853451bdfd272c8487d1134823f6dc40bcba44ecee1dc63aebd9844",
+   "version": 8,
+   "sha256": "c796fb53ff98941734677a814f9f9946da71089b3feb81d32d397417d25b5d45",
    "core_min": "2026.12.16.1",
-   "notes": "Samba's settings are copied for root to install in a file only you can read (it was readable by everyone, and smb.conf left readable by everyone too); a cancelled Stop sharing leaves no copy behind."
+   "notes": "a folder or description with the word \"error\" in it can be shared; what the firewall box does when no network is given is said as it is"
   },
   "uptime.py": {
    "id": "uptime",
-   "version": 4,
-   "sha256": "70d008f2b4895665758777ef7e15cd8335c7df08eaecbdaa40a8afd4e74dab38",
+   "version": 5,
+   "sha256": "45b7c3fbbe058d68de9fa209e27276a24eb531504f841cdce9c4cae9b4115f90",
    "core_min": "2026.12.16.1",
-   "notes": "the status page's timer survives a power cut right after it was made"
+   "notes": "time asleep or switched off doesn't count as down; paused monitors aren't counted as down"
   },
   "vmlab.py": {
    "id": "vmlab",

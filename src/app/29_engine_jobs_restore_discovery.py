@@ -379,11 +379,13 @@
         label = {"run": "backup", "list": "listing", "prune": "prune"}[action]
         self.set_status(f"⏳ Running {engine} {label} for '{job['name']}'...")
         if action == "run":
-            rc, _ = await self._run_backup_with_progress(
+            rc, out = await self._run_backup_with_progress(
                 f"💾 {BACKUP_ENGINES[engine]['label']} backup — {job['name']}", [str(script)],
                 {**os.environ, "REPO_INDEX": str(repo_index), "BM_MANUAL": "1"}, backup_logs_dir(engine), job["name"],
                 restic=False)
             self.refresh_engine_tables()
+            if self._left_alone(out, job["name"]):
+                return
             self.set_status(f"✅ {engine} backup completed for '{job['name']}'." if rc == 0 else
                             f"❌ {engine} backup failed for '{job['name']}' (exit {rc}) — see the progress window.")
             return

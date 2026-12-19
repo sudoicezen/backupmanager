@@ -241,9 +241,11 @@
                 ok, m = False, str(e)
             if not ok:
                 notes.append(f"⚠️ sync {j.get('label') or j['id']}: {m}")
-        n_sync = len(self.state.get("syncs", []))
+        n_sync = len(self.state.get("syncs", [])) - len(notes)
         n_br = 0
-        if self.state.get("backrest_jobs") and self._prime_sudo():
+        if self.state.get("backrest_jobs") and not self._prime_sudo():
+            notes.append("⚠️ The Backrest plans weren't updated: that needs your sudo password. They don't report in yet.")
+        elif self.state.get("backrest_jobs"):
             for bj in self.state.get("backrest_jobs", []):    # (written again by today's generator)
                 ok_br, m_br = install_br_job(bj, None)
                 n_br += ok_br
@@ -251,7 +253,7 @@
                     notes.append(f"⚠️ Backrest plan {bj.get('plan_id') or bj.get('name')}: {m_br}")
             save_state(self.state)      # (where its linked folders lead, noted as its script is written)
         self._result("📡 Check-ins", not notes,
-                     f"Updated {n_sync - len(notes)} sync job(s) and {n_br} Backrest plan(s)." +
+                     f"Updated {n_sync} sync job(s) and {n_br} Backrest plan(s)." +
                      ("\n" + "\n".join(notes) if notes else ""))
 
     def _notify_advanced(self, adv: dict) -> None:

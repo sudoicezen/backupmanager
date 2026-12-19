@@ -411,6 +411,11 @@ def empty_in_place(src):
     try:
         os.rename(src, aside)
         os.makedirs(src, exist_ok=True)
+        try:      # (a database that runs as a user of its own couldn't write into root's new folder)
+            os.chown(src, st.st_uid, st.st_gid)
+            os.chmod(src, st.st_mode & 0o7777)
+        except OSError:
+            pass
         return aside
     except OSError:
         pass
@@ -1299,7 +1304,7 @@ die() { echo "!!! $*"; echo "$(( $(date +%s) - T0 )) FAILED: $*" >> timings.txt;
 vm() { local ip=$1; shift; ssh "${SSHO[@]}" "dr@$ip" "$@"; }
 wait_ssh() { for _ in $(seq 1 "${2:-120}"); do vm "$1" true 2>/dev/null && return 0; sleep 5; done; return 1; }
 wait_off() {
-    for _ in $(seq 1 60); do [ "$($VIRSH domstate "$VM" 2>/dev/null)" = "shut off" ] && return 0; sleep 3; done
+    for _ in $(seq 1 60); do [ "$(LC_ALL=C $VIRSH domstate "$VM" 2>/dev/null)" = "shut off" ] && return 0; sleep 3; done
     $VIRSH destroy "$VM" >/dev/null 2>&1 || true
 }
 

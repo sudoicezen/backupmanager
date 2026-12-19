@@ -206,7 +206,8 @@
         elif bid == "btn-scp-again":
             e = self._table_row("scp-table", getattr(self, "scp_rows", []))
             if e:
-                h = next((x for x in self._scp_hosts() if self._scp_target(x) == e["target"]), None)
+                # (noted with an IPv6 address in brackets, as scp wants it)
+                h = next((x for x in self._scp_hosts() if self._scp_target(x) == re.sub(r"[\[\]]", "", e["target"])), None)
                 if not h:
                     self._result("📁 scp", False, f"{e['host_label']} isn't in the host list any more.")
                     return True

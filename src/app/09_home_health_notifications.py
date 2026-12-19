@@ -135,7 +135,7 @@
             f"Apprise:              {len(sec.get('apprise_urls', '').split())} service(s)" + (
                 "" if not sec.get("apprise_urls") or shutil.which("apprise") else " — ⚠️ apprise isn't installed"),
             f"Webhook (n8n…):       {'set' if sec.get('webhook_url') else '—'}",
-            f"Prometheus metrics:   {PROM_FILE if cfg.get('prometheus') else 'off'}",
+            f"Prometheus metrics:   {(cfg.get('prom_path') or PROM_FILE) if cfg.get('prometheus') else 'off'}",
             "",
             f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
             f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",

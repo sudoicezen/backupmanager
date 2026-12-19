@@ -976,6 +976,7 @@ def lint_compose(text: str, env_text: str = "", project_dir: str = "", engine: s
         elif path[2] == "environment" and "=" not in u and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", u):
             out.append(_prob("⚠️", "compose", i + 1, f"'{u[:40]}' — environment list items are NAME=value.",
                              "Or use NAME: value lines without the '-'."))
+    partial = partial or ("include",) in seen_paths      # (what's included may hold the rest)
     names = set(services)
     for sname, svc in services.items():
         mixed = ("services", sname) in merged
@@ -4153,7 +4154,9 @@ rm -f "$out"
                 self.app._result("🗑 Delete", False, "The copy of its compose file(s) and .env couldn't be made (is the disk "
                                  "full?) — nothing was deleted.")
                 return
-            down = self._compose(s, "down", "--remove-orphans", *(["-v"] if rm_vols else [])) if self.eng.compose else None
+            # (with a compose file gone, its containers are taken down by name below: no "nothing was done" while it goes on)
+            lost = any(x and not os.path.exists(x) for x in s["files"].split(","))
+            down = self._compose(s, "down", "--remove-orphans", *(["-v"] if rm_vols else [])) if self.eng.compose and not lost else None
             label = f"label=com.docker.compose.project={s['name']}"
             base = shlex.join(self.eng.base)
             lines = ["set -u", f"echo {shlex.quote('>>> Taking ' + s['name'] + ' down')}"]

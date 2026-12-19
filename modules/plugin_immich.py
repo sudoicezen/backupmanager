@@ -53,9 +53,9 @@ def _containers(bm) -> list[dict]:
             cfg = c.get("Config") or {}
             rows.append({"cli": cli, "name": (c.get("Name") or "").lstrip("/"), "image": cfg.get("Image") or "",
                          "labels": cfg.get("Labels") or {}, "mounts": c.get("Mounts") or []})
-    # (no answer is remembered for a few seconds only: long enough that the Doctor doesn't wait for a hanging docker at each of
+    # (no answer, or nothing running, is remembered for a few seconds only: long enough that the Doctor doesn't wait for a hanging docker at each of
     # its questions)
-    _CACHE.update(t=time.time() - (50 if silent else 0), rows=rows, silent=silent)
+    _CACHE.update(t=time.time() - (50 if silent or not rows else 0), rows=rows, silent=silent)
     return rows
 
 

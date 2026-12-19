@@ -437,8 +437,8 @@
         def validate(v: dict) -> str | None:
             if not v["account"].strip() or not v["key"].strip():
                 return "Paste the keyID and the applicationKey (❓ Explain says where they are)."
-            if not re.fullmatch(r"[a-z0-9-]{6,50}", v["bucket"].strip()):
-                return "Type the bucket's name (6–50 lowercase letters, digits and -)."
+            if not re.fullmatch(r"[A-Za-z0-9-]{6,63}", v["bucket"].strip()):
+                return "Type the bucket's name (6–63 letters, digits and -)."
             return None
 
         def ok(v: dict) -> None:

@@ -1057,7 +1057,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 port = int(v["port"])
                 hosts = ["localhost"]
                 if v["bind"] == "0.0.0.0":
-                    hosts += [a for a in _run_quiet(["hostname", "-I"], timeout=5)[1].split() if ":" not in a][:3]
+                    rc, out = _run_quiet(["hostname", "-I"], timeout=5)
+                    hosts += [a for a in out.split() if ":" not in a][:3] if rc == 0 else [socket.gethostname()]
                 urls = "\n".join(f"   http://{h}:{port}/" for h in hosts)
                 linger = "" if linger_enabled() else (
                     "\n\nℹ️ Like the uptime checks, it runs while you're logged in. On a server, keep it running "

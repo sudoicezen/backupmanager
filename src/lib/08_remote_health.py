@@ -93,7 +93,8 @@ def fleet_summary(d: dict) -> dict:
         why.append(f"{len(bad)} job(s) failed")
     if stale:
         why.append(f"{len(stale)} backup(s) older than {FLEET_STALE_DAYS} days")
-    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or len(never) == len([u for u in backups if u["kind"] == "backup"])):
+    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or (
+            not 0 < d.get("up", 0) < 26 * 3600 and len(never) == len([u for u in backups if u["kind"] == "backup"]))):
         days = d.get("up", 0) // 86400
         why.append(f"{len(never)} backup(s) haven't run since it started" + (f" ({days} days ago)" if days else ""))
     if mounts_down:

@@ -11,10 +11,10 @@
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 13,
-   "sha256": "8a5c7a566976699c8eb2011e07519ebb30cc7dc516b885d588e7318234c1f147",
+   "version": 14,
+   "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b",
    "core_min": "2026.12.16.1",
-   "notes": "Earlier Versions lists only the files open in the editor; Restore of a stack that's down asks about an override file first, as Up does"
+   "notes": "a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say \"nothing was done\" while it goes on"
   },
   "disktools.py": {
    "id": "disktools",
@@ -60,24 +60,24 @@
   },
   "uptime.py": {
    "id": "uptime",
-   "version": 5,
-   "sha256": "45b7c3fbbe058d68de9fa209e27276a24eb531504f841cdce9c4cae9b4115f90",
+   "version": 6,
+   "sha256": "bfe1f76bab1579b1d88a3fd21e71b8750f456c4b6b847b3b5b2a469870cdba3d",
    "core_min": "2026.12.16.1",
-   "notes": "time asleep or switched off doesn't count as down; paused monitors aren't counted as down"
+   "notes": "the status page's address is right on a computer without the hostname program"
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 8,
-   "sha256": "6c2d610315240eefb9e7ad7e85bc000a66895270592c5c97d1b602994f6a4a52",
+   "version": 9,
+   "sha256": "77efba0fa5009f4088bc72f0b0387b8f48790ee51d231b5f71d9513c0359ba68",
    "core_min": "2026.12.16.1",
-   "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
+   "notes": "a database's emptied folder keeps its owner; works on computers whose language isn't English"
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 12,
-   "sha256": "f9453ce64d2d1574c9cb0c69daf2877d658e3157322f5cd71466839fb7bfe9d0",
+   "version": 13,
+   "sha256": "50fe30467bc37b6755e50c46ec8b575596d7afa5c4cfd507f92773752d5d1271",
    "core_min": "2026.12.16.1",
-   "notes": "re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key"
+   "notes": "a found tunnel that was started or stopped shows it after a refresh"
   }
  }
 }

@@ -965,7 +965,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             return
         finally:
             self._wg_scanning = False
-        if [f["name"] for f in found] != [f["name"] for f in getattr(self, "wg_found", [])]:
+        if found != getattr(self, "wg_found", []):
             self.wg_found = found
             self.call_from_thread(self._wg_found_changed)
 

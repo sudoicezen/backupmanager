@@ -3757,7 +3757,8 @@ def fleet_summary(d: dict) -> dict:
         why.append(f"{len(bad)} job(s) failed")
     if stale:
         why.append(f"{len(stale)} backup(s) older than {FLEET_STALE_DAYS} days")
-    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or len(never) == len([u for u in backups if u["kind"] == "backup"])):
+    if never and (d.get("up", 0) > FLEET_STALE_DAYS * 86400 or (
+            not 0 < d.get("up", 0) < 26 * 3600 and len(never) == len([u for u in backups if u["kind"] == "backup"]))):
         days = d.get("up", 0) // 86400
         why.append(f"{len(never)} backup(s) haven't run since it started" + (f" ({days} days ago)" if days else ""))
     if mounts_down:
@@ -52540,7 +52541,7 @@ LOCAL_PLUGINS: dict[str, object] = {}      # file name → the loaded plugin (it
 # installing one needs no approval — this version of backupmanager vouches for exactly that file
 OFFICIAL_PLUGINS: dict[str, dict] = {
     "immich": {"title": "Immich (photos)", "file": "plugin_immich.py",
-               "sha256": "13bd77b564ebcc9d75c3df0713317ddbc251df354e20cf3c4c9feeb2086c8eb6",
+               "sha256": "5ea471ab16c2433eebedebf128d413f539ace278872213849888b51641ebd644",
                "about": "Back up your Immich photo library the way Immich's own docs say: its database dump and "
                         "the right folders, together — and how to put it back.",
                # (🧩 Plugins table + 🚀 Guided Setup: its line, and how a running one is recognised)
@@ -61028,7 +61029,7 @@ class BackupManagerApp(App):
             f"Apprise:              {len(sec.get('apprise_urls', '').split())} service(s)" + (
                 "" if not sec.get("apprise_urls") or shutil.which("apprise") else " — ⚠️ apprise isn't installed"),
             f"Webhook (n8n…):       {'set' if sec.get('webhook_url') else '—'}",
-            f"Prometheus metrics:   {PROM_FILE if cfg.get('prometheus') else 'off'}",
+            f"Prometheus metrics:   {(cfg.get('prom_path') or PROM_FILE) if cfg.get('prometheus') else 'off'}",
             "",
             f"Successful backups:   {'notify' if cfg['on_success'] else 'only failures are sent'} (ntfy / Gotify / email)",
             f"Overdue alerts:       {'on — daily at 09:07' if cfg['stale_alerts'] else 'off'} (allowed slack: {cfg['stale_days']} day(s))",
@@ -69897,7 +69898,8 @@ class BackupManagerApp(App):
         elif bid == "btn-scp-again":
             e = self._table_row("scp-table", getattr(self, "scp_rows", []))
             if e:
-                h = next((x for x in self._scp_hosts() if self._scp_target(x) == e["target"]), None)
+                # (noted with an IPv6 address in brackets, as scp wants it)
+                h = next((x for x in self._scp_hosts() if self._scp_target(x) == re.sub(r"[\[\]]", "", e["target"])), None)
                 if not h:
                     self._result("📁 scp", False, f"{e['host_label']} isn't in the host list any more.")
                     return True
@@ -80100,8 +80102,8 @@ class BackupManagerApp(App):
         def validate(v: dict) -> str | None:
             if not v["account"].strip() or not v["key"].strip():
                 return "Paste the keyID and the applicationKey (❓ Explain says where they are)."
-            if not re.fullmatch(r"[a-z0-9-]{6,50}", v["bucket"].strip()):
-                return "Type the bucket's name (6–50 lowercase letters, digits and -)."
+            if not re.fullmatch(r"[A-Za-z0-9-]{6,63}", v["bucket"].strip()):
+                return "Type the bucket's name (6–63 letters, digits and -)."
             return None
 
         def ok(v: dict) -> None:

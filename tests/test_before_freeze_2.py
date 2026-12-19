@@ -264,3 +264,61 @@ def test_a_half_made_remote_goes_but_never_one_you_had(monkeypatch, tmp_path, co
         assert (["rclone", "config", "delete", "gd"] in ran) is removed
         assert ("nothing was added" in said[0]) is removed
     _in_app(check)
+
+
+# ----- third batch -----
+def test_a_computer_just_restarted_is_not_behind():
+    """r2-wireguard-remote-10: its nightly backup was fine; it was restarted five minutes ago."""
+    now = 1_800_000_000
+    u = {"scope": "user", "unit": "restic-backup-a.timer", "kind": "backup", "end": 0, "active": "inactive", "result": "", "status": ""}
+    d = {"now": now, "units": [u], "disks": [], "failed": 0, "configured": True}
+    said = lambda up: str(BM.fleet_summary({**d, "up": up}))  # noqa: E731
+    assert "haven't run" not in said(300) and "haven't run" in said(30 * 3600) and "haven't run" in said(0)
+
+
+def test_a_bucket_name_may_have_capitals():
+    """r2-guide-vms-10: Backblaze takes A-Z and up to 63 characters."""
+    src = Path(BM.__file__).read_text()
+    pat = src.split('"bucket"].strip()')[0].rsplit('re.fullmatch(r"', 1)[1].split('"', 1)[0]
+    import re
+    assert re.fullmatch(pat, "Alex-Backups") and re.fullmatch(pat, "a" * 63) and not re.fullmatch(pat, "a" * 64) and not re.fullmatch(pat, "my_bucket")
+
+
+def test_an_emptied_database_folder_keeps_its_owner_and_mode(tmp_path):
+    """r2-guide-vms-8: the new folder was root's, and a database running as a user of its own couldn't write into it."""
+    import tempfile
+    src = Path(BM.__file__).read_text() if hasattr(BM, "dr_inside_py") else ""
+    text = src + "".join(p.read_text() for p in (Path(__file__).parent.parent / "src" / "lib").glob("46_*.py"))
+    fn = text[text.index("def empty_in_place(src):"):]
+    fn = fn[:fn.index("\ndef ", 5)]
+    ns = {"os": os, "DR": str(tmp_path), "tempfile": tempfile, "run": lambda c: (1, "", "x")}
+    exec(fn, ns)
+    d = tmp_path / "pgdata"
+    d.mkdir()
+    d.chmod(0o700)
+    (d / "PG_VERSION").write_text("16")
+    aside = ns["empty_in_place"](str(d))
+    assert os.listdir(d) == [] and d.stat().st_mode & 0o777 == 0o700 and (Path(aside) / "PG_VERSION").exists()
+
+
+def test_a_compose_file_that_includes_others_is_fine():
+    """r2-containers-11: "There's no services: section" for a file docker compose takes."""
+    from test_review_2026_12_15 import _cc
+    cc = _cc()
+    bad = lambda t: [p["msg"] for p in cc.lint_compose(t) if p["sev"] == "❌"]  # noqa: E731
+    assert not bad("include:\n  - base.yaml\n") and not bad("include:\n  - base.yaml\nservices:\n  web:\n    image: nginx:1\n    depends_on:\n      - db\n")
+    assert bad("volumes:\n  x:\n")
+
+
+def test_copy_again_finds_a_host_with_an_ipv6_address(monkeypatch):
+    """r2-ssh-firewall-6"""
+    async def check(app, pilot):
+        went, said = [], []
+        h = {"user": "alex", "host": "fd00::5", "port": "22"}
+        monkeypatch.setattr(app, "_scp_hosts", lambda: [h])
+        monkeypatch.setattr(app, "_table_row", lambda *a: {"target": "alex@[fd00::5]", "host_label": "x", "dir": "up", "src": "a", "dst": "b"})
+        monkeypatch.setattr(app, "_scp_check_and_run", lambda *a: went.append(a))
+        monkeypatch.setattr(app, "_result", lambda *a: said.append(a))
+        app._handle_scp_button("btn-scp-again")
+        assert went and not said
+    _in_app(check)

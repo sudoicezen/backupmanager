@@ -5,6 +5,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **14** (not released yet) — a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say "nothing was done" while it goes on.
 - **13** (not released yet) — 🕘 Earlier Versions lists only the versions of the files open in the editor (an override file's
   version was loaded over compose.yaml); ♻ Restore of a stack that's down asks about an override file next to it first, as ▶ Up does.
 - **12** (not released yet) — Docker or Podman not answering is said and never taken for nothing there; networks in use are told from unused ones.
@@ -91,6 +92,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
+- **9** (not released yet) — a database's emptied folder keeps its owner; works on computers whose language isn't English.
 - **8** (not released yet) — the restore command in the rehearsal's guide names the repository itself: `sudo -E` isn't known to newer Ubuntu's sudo.
 - **7** (not released yet) — the monthly rehearsal's timer survives a power cut right after it was made.
 - **6** (not released yet) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
@@ -114,6 +116,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **13** (not released yet) — a found tunnel that was started or stopped shows it after a refresh.
 - **12** (not released yet) — re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key.
 - **11** (not released yet) — a config is on the disk before it takes the old one's place, here and on the other computer.
 - **10** (not released yet) — import knows several servers and keeps each one's address out of the tunnel; files are only ever touched inside WireGuard's own folder.
@@ -141,6 +144,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Uptime monitor (`uptime`)
 
+- **6** (not released yet) — the status page's address is right on a computer without the hostname program.
 - **5** (not released yet) — time asleep or switched off doesn't count as down; paused monitors aren't counted as down.
 - **4** (not released yet) — the status page's timer survives a power cut right after it was made.
 - **3** (not released yet) — checks and the status page: fixes from the review of 2026-12-16.

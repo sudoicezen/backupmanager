@@ -2,9 +2,9 @@
   "_about": "Each add-on's version (bump it when its file changes — tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
   "modules": {
     "container_common": {
-      "version": 13,
+      "version": 14,
       "core_min": "2026.12.10.254",
-      "notes": "Earlier Versions lists only the files open in the editor; Restore of a stack that's down asks about an override file first, as Up does"
+      "notes": "a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say \"nothing was done\" while it goes on"
     },
     "docker": {
       "version": 1,
@@ -17,14 +17,14 @@
       "notes": ""
     },
     "vmlab": {
-      "version": 8,
+      "version": 9,
       "core_min": "2026.12.10.254",
-      "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
+      "notes": "a database's emptied folder keeps its owner; works on computers whose language isn't English"
     },
     "wireguard": {
-      "version": 12,
+      "version": 13,
       "core_min": "2026.12.10.254",
-      "notes": "re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key"
+      "notes": "a found tunnel that was started or stopped shows it after a refresh"
     },
     "firewall": {
       "version": 5,
@@ -52,9 +52,9 @@
       "notes": "a mounted ISO image or DVD isn't a full disk"
     },
     "uptime": {
-      "version": 5,
+      "version": 6,
       "core_min": "2026.12.10.254",
-      "notes": "time asleep or switched off doesn't count as down; paused monitors aren't counted as down"
+      "notes": "the status page's address is right on a computer without the hostname program"
     }
   }
 }

@@ -154,5 +154,28 @@ def test_what_is_still_quoted_into_scripts_comes_back_exactly_in_bash(bm):
     # the shield pairs use $'…'
     job = {"id": "x", "source": "/data/it's (1) $x", "dest": "/srv/b\\c", "dests": ["/srv/b\\c"], "trigger": "cron-root"}
     vr = bm.sync_shield_vr(job)
-    r = subprocess.run(["bash", "-c", vr.replace(" bm_shielded ", "") + '; printf %s "$BM_SHIELD_PAIRS"'], capture_output=True, text=True)
+    r = subprocess.run(["bash", "-c", "bm_shielded() { printf %s \"$BM_SHIELD_PAIRS\"; }\n" + vr + "bm_vr"], capture_output=True, text=True)
     assert all(p in r.stdout for p in ("/data/it's (1) $x::", "/srv/b\\c::")), r.stdout
+
+
+def test_an_agreed_root_syncs_reading_commands_run_wherever_they_stand(bm, tmp_path):
+    """The upgrade drill, 2026-12-18: "NAME=value bm_shielded rclone …" after another word (bm_into FILE all …) was taken for a
+    program's name: every agreed root sync failed with exit 127 after the update. Now it's one command, and nothing else is used."""
+    import re as _re
+    job = {"id": "r", "label": "r", "source": "/data/it's (1) $x", "dest": "/srv/b", "dests": ["/srv/b"], "mode": "oneway",
+           "trigger": "cron-root", "root_reads_user": True, "schedule": "0 3 * * *"}
+    for tool in ("rclone", "rsync"):
+        for view in (False, True):
+            j = {**job, "tool": tool, "snap_view": view}
+            s = bm.render_sync_script({"syncs": [j]}, j, tmp_path / "r.sh")
+            lines = s.splitlines()
+            fns = _re.search(r"^bm_into\(\) \{.*?^\}$", s, _re.M | _re.S)[0] + "\n" + next(ln for ln in lines if ln.startswith("bm_vr() {"))
+            r = subprocess.run(["bash", "-c", f'bm_shielded() {{ echo "$BM_SHIELD_PAIRS"; "$@"; }}\n{fns}\nJOURNAL_STREAM="" bm_into {tmp_path}/o all bm_vr '
+                                'echo "a  b"; echo "rc=$?"; echo "left=${BM_SHIELD_PAIRS:-none}"'], capture_output=True, text=True)
+            assert r.stdout == "rc=0\nleft=none\n", r.stdout + r.stderr
+            out = (tmp_path / "o").read_text()
+            assert "/data/it's (1) $x::" in out and out.endswith("a  b\n")
+            # each command that reads goes through it, and never as "NAME=value command" again
+            assert [ln for ln in lines if "BM_SHIELD_PAIRS=$'" in ln and not ln.startswith("bm_vr() {")] == []
+            assert sum(f"bm_vr {tool}" in ln for ln in lines) >= 3
+            assert f'bm_into "$DRY{"F" if tool == "rsync" else ""}" all bm_vr {tool} ' in s      # (what it would delete is counted through it too)

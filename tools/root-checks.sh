@@ -146,6 +146,35 @@ if command -v zpool >/dev/null 2>&1; then
             || { bad "two replications of one dataset: B lost its base"; tail -n 4 "$WORK/tb2.log" | sed 's/^/      /'; }
         NHELD=$(for s in $(zfs list -H -t snapshot -o name -d 1 "$P1/data" | grep "@bmrep-"); do zfs holds -H "$s"; done | grep -c "bmrep-job-two")
         [[ "$NHELD" == 2 ]] && ok "each job holds just its own last base here (2 holds)" || bad "holds here: $NHELD (wanted 2)"
+        # 2i. the same two jobs, started in the same second: both go through (they wanted the same snapshot name)
+        BADP=0
+        for i in 1 2 3 4 5; do
+            sleep 1.1; echo "p$i" > "$WORK/zsrc/two.txt"
+            bash "$WORK/twoa.sh" > "$WORK/pa.log" 2>&1 & PA=$!
+            bash "$WORK/twob.sh" > "$WORK/pb.log" 2>&1 & PB=$!
+            wait $PA || { BADP=$((BADP + 1)); tail -n 3 "$WORK/pa.log" | sed 's/^/      /'; }
+            wait $PB || { BADP=$((BADP + 1)); tail -n 3 "$WORK/pb.log" | sed 's/^/      /'; }
+        done
+        [[ $BADP == 0 ]] && ok "two replications of one dataset in the same second: both go through (5 pairs)" || bad "two replications in the same second: $BADP of 10 failed"
+        # 2j. the connection drops when the snapshot has just arrived whole: the run counts as failed, the next one carries on
+        # (LOST: that one answer; DOWN: nothing gets through any more until the file is gone)
+        printf '%s\n' '#!/bin/bash' "W=$WORK" '[ -e "$W/DOWN" ] && exit 255' \
+            'case "$1" in *"zfs receive -s"*) bash -c "$1"; RC=$?; [ -e "$W/CUT" ] && { [ "$(cat "$W/CUT")" = down ] && touch "$W/DOWN"; rm -f "$W/CUT"; exit 255; }; exit $RC ;; esac' \
+            'exec bash -c "$1"' > "$WORK/lossy"; chmod +x "$WORK/lossy"
+        sed -i "s|^R=(bash -c)|R=($WORK/lossy)|" "$WORK/twob.sh"
+        for HOW in lost down; do
+            sleep 1.1; echo "cut $HOW" > "$WORK/zsrc/two.txt"; echo "$HOW" > "$WORK/CUT"
+            bash "$WORK/twob.sh" > "$WORK/c1.log" 2>&1 && bad "a connection lost at the end ($HOW): not said"
+            rm -f "$WORK/DOWN"
+            # (meanwhile the other job runs and clears old snapshots here)
+            for i in 1 2 3; do sleep 1.1; echo "$HOW $i" > "$WORK/zsrc/two.txt"; bash "$WORK/twoa.sh" > "$WORK/c2.log" 2>&1 || bad "the other job meanwhile ($HOW)"; done
+            sleep 1.1
+            if bash "$WORK/twob.sh" > "$WORK/c3.log" 2>&1 && grep -q incremental "$WORK/c3.log"; then
+                ok "a connection lost just after everything arrived ($HOW): the next run carries on by itself"
+            else
+                bad "a connection lost just after everything arrived ($HOW): the next run fails"; tail -n 4 "$WORK/c3.log" | sed 's/^/      /'
+            fi
+        done
         # 2d. an encrypted dataset: sent raw — the copy stays encrypted, no key there
         head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$WORK/key"
         if zfs create -o encryption=on -o keyformat=hex -o keylocation="file://$WORK/key" -o mountpoint="$WORK/zsec" "$P1/sec" 2>/dev/null; then
@@ -595,18 +624,19 @@ PYEOF
         rmdir /bmguard 2>/dev/null || true
     done
     # an agreed root sync (root_reads_user) whose source is swapped for a link: refused, nothing copied
-    if command -v rclone >/dev/null 2>&1; then
-        mkdir -p "$G/sdst"
-        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$G" <<'PYEOF'
+    for STOOL in rclone rsync; do
+        command -v $STOOL >/dev/null 2>&1 || continue
+        rm -rf "$G/sdst" "$G/varlib" "$G/log"; mkdir -p "$G/sdst"
+        HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$G" "$STOOL" <<'PYEOF'
 import importlib.util, os, sys
 os.makedirs(os.environ["HOME"], exist_ok=True)
 spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
-g = sys.argv[2]
+g, tool = sys.argv[2:4]
 sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
 for p in (f"{g}/realhome/data", f"{g}/sdst"):
     bm.write_marker(p, bm.new_marker_info(p))
 job = {"id": "bmguardsync", "label": "bmguardsync", "source": f"{g}/realhome/data", "dest": f"{g}/sdst",
-       "mode": "oneway", "trigger": "cron-root", "root_reads_user": True}
+       "mode": "oneway", "tool": tool, "trigger": "cron-root", "root_reads_user": True}
 sh = f"{g}/sync.sh"   # (and its lists beside it: the script reads its folders from them)
 open(sh, "w").write(bm.render_sync_script({"syncs": [job]}, job, sh))
 for kind, text in bm.sync_helper_files({"syncs": [job]}, job).items():
@@ -615,15 +645,22 @@ PYEOF
         sed -i -e "s|/var/lib/backupmanager|$G/varlib|g" -e "s|/var/log/backupmanager|$G/log|g" \
                -e "s|/usr/local/lib/backupmanager|$G/usrlib|g" -e "s|/run/backupmanager|$G/run-bm|g" "$G/sync.sh"
         chmod 700 "$G/sync.sh"
+        # (first, as it is every day: nothing swapped, so it copies. Only the refusal was tested until 2026-12-18, and an update broke the
+        # rest: exit 127 at every run)
+        echo every-day > "$G/realhome/data/every-day.txt"; echo gone > "$G/sdst/not-in-source.txt"
+        bash "$G/sync.sh" > "$G/sync0.out" 2>&1; R0=$?
+        [[ $R0 == 0 && "$(cat "$G/sdst/every-day.txt" 2>/dev/null)" == every-day && ! -e "$G/sdst/not-in-source.txt" ]] \
+            && ok "guard (agreed root sync, $STOOL): the normal run copies and mirrors" \
+            || { bad "guard (agreed root sync, $STOOL): the normal run (rc=$R0)"; tail -n 8 "$G/sync0.out" | sed 's/^/      /'; }
         cp "$G/realhome/data/.sync" "$G/secret/.sync" 2>/dev/null
         mv "$G/realhome/data" "$G/realhome/data.moved"; ln -s "$G/secret" "$G/realhome/data"
         bash "$G/sync.sh" > "$G/sync.out" 2>&1
         SLOG=$(find "$G/log" -name '*.log' -type f -exec cat {} + 2>/dev/null)
         [[ ! -e "$G/sdst/shadow-copy.txt" ]] && grep -q "REFUSED: .* now leads somewhere else" <<<"$SLOG$(cat "$G/sync.out")" \
-            && ok "guard (agreed root sync): the swapped source is refused, nothing of the secret copied" \
-            || { bad "guard (agreed root sync)"; tail -n 10 "$G/sync.out" | sed 's/^/      /'; ls "$G/sdst" | sed 's/^/      dest: /'; }
+            && ok "guard (agreed root sync, $STOOL): the swapped source is refused, nothing of the secret copied" \
+            || { bad "guard (agreed root sync, $STOOL)"; tail -n 10 "$G/sync.out" | sed 's/^/      /'; ls "$G/sdst" | sed 's/^/      dest: /'; }
         rm "$G/realhome/data"; mv "$G/realhome/data.moved" "$G/realhome/data"
-    fi
+    done
     # (2026.12.10.221 — reviews of .220/.221) swaps made WHILE root reads, by an ordinary user (nobody) in a folder
     # that's theirs: the folder itself, a folder above it, the folder a link of root's leads to; a name with a space;
     # a folder of theirs right in a shared /tmp-like folder and a folder inside another (both refused). Behind root's

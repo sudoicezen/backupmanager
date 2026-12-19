@@ -67,6 +67,9 @@ def render() -> dict[str, str]:
     syncs = [{"id": f"fp-sample-{t}", "label": t, "source": src, "dest": f"nas:{t}", "mode": m, "trigger": t, "interval": 15,
               "tool": "rclone"} for t, m in (("manual", "oneway"), ("cron-user", "bisync"), ("cron-root", "oneway"),
                                               ("realtime", "bisync"))]
+    # (root's syncs you agreed may read your folders: their reading commands go through a layer of root's own, plain and from a snapshot)
+    syncs += [{"id": f"fp-sample-agreed-{t}{'-view' if v else ''}", "label": "agreed", "source": src, "dest": "/srv/copy", "mode": "oneway", "trigger": "cron-root",
+               "interval": 15, "tool": t, "root_reads_user": True, "snap_view": v} for t, v in (("rclone", True), ("rsync", False))]
     reps = [{"name": f"fp-sample-r{fs}", "fs": fs, "source": "tank/data" if fs == "zfs" else "/data", "target": "b/data",
              "host": "nas", "user": "alex", "keep": 7, "schedule": "daily"} for fs in ("zfs", "btrfs")]
     snaps = [{"name": f"fp-sample-n{fs}", "fs": fs, "target": "tank/data" if fs == "zfs" else "/data", "schedule": "hourly",
@@ -115,7 +118,7 @@ def _collect(bm, out, state, restic, engines, plan, syncs, reps, snaps, vm) -> N
             if p.is_file() and (p.suffix in (".sh", ".service", ".timer", ".py", ".path") or _is_helper(p)):
                 out[f"{d.name}/{p.relative_to(d)}"] = p.read_text(errors="replace")
     for j in syncs:
-        add_job(out, f"sync-{j['trigger']}", bm.render_sync_script(state, j), bm.sync_helper_files(state, j))
+        add_job(out, j["id"].replace("fp-sample-", "sync-"), bm.render_sync_script(state, j), bm.sync_helper_files(state, j))
     out["backrest"] = bm.br_script(plan)
     out["backrest-drill"] = bm.br_drill_script(plan)
     for j in reps:

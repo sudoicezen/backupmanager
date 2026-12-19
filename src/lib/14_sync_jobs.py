@@ -3663,10 +3663,12 @@ def root_led_bash(job: dict) -> str:
 
 
 def sync_shield_vr(job: dict) -> str:
-    """What runs the sync's reading commands for an agreed root sync: behind root's own layer, from its saved places."""
+    """The function that runs the sync's reading commands for an agreed root sync: behind root's own layer, from its saved places.
+    ONE command (bm_vr), never "NAME=value bm_shielded": that works only at the start of a line, and after bm_into it was taken for
+    a program's name: every agreed root sync failed with exit 127 (found by the upgrade drill, before it was released)."""
     pairs = "\n".join(f"{x}::{root_realpath(x)}" for x in root_sync_places(job))
     ansi = pairs.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n")
-    return f"BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "
+    return f"""bm_vr() {{ BM_SHIELD_PAIRS=$'{ansi}' bm_shielded "$@"; }}\n"""
 
 
 def sync_bwlimit_vals(job: dict) -> dict:
@@ -3864,9 +3866,9 @@ def render_sync_script(state: dict, job: dict, script: Path | str | None = None)
         "RCLONE_PASS": rclone_pass_bash(job.get("trigger") == "cron-root"),
         "PATH": extra_path or "/usr/bin",
         "PRE_HOOK": str(pre_hook_path("sync", job)),   # root cron: a root-owned file (never one your user can edit)
-        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else "") + (SHIELD_BASH if shield_on else ""),
+        "RESUME_BASH": RESUME_BASH + (SNAPVIEW_BASH if view_on else "") + (SHIELD_BASH + sync_shield_vr(job) if shield_on else ""),
         **sync_view_vals(job, view_on),
-        **({"VR": sync_shield_vr(job)} if shield_on else {}),
+        **({"VR": "bm_vr "} if shield_on else {}),
         "CHECKIN_FN": ('ckin() { bm_outbox "" "" "" "$1"; return 0; }   # bm-checkin (sent on by the outbox)' if root
                        else checkin_bash("rsync job" if job.get("tool") == "rsync" else "Sync job",
                                          job.get("label") or job["id"])),

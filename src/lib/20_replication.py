@@ -115,8 +115,17 @@ if [ -n "$TOKEN" ] && [ "$TOKEN" != - ]; then
 fi
 KIDS=$(zfs list -H -o name -t filesystem,volume -r "$SRC" 2>/dev/null | tail -n +2 | head -n 20 | paste -sd ' ')
 [ -n "$KIDS" ] && echo "NOT in this replication (datasets inside $SRC, each needs its own): $KIDS"
-zfs snapshot "$SRC@$NOW" || fail "couldn't snapshot $SRC"
-SNAP_MADE="$SRC@$NOW"
+# (two replications of one dataset that start in the same second want the same name: the second one takes the next)
+for T in 1 2 3 4 5 6; do
+    zfs snapshot "$SRC@$NOW" 2>>"$RXERR" && {{ SNAP_MADE="$SRC@$NOW"; break; }}
+    zfs list -H "$SRC@$NOW" >/dev/null 2>&1 || break
+    sleep "$((RANDOM % 3 + 1)).$((RANDOM % 10))"; NOW={REP_PREFIX}-$(date +%Y%m%d-%H%M%S)
+done
+[ -n "$SNAP_MADE" ] || fail "couldn't snapshot $SRC"
+# its bookmark BEFORE it's sent: a connection that drops at the very end leaves the snapshot whole on the copy while this run
+# counts as failed and removes it here (or another replication prunes it). The next run then carries on from the bookmark;
+# without it every run from then on stopped at "newer than this side's" until you rolled the copy back by hand
+zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || echo "(couldn't make a bookmark of $SRC@$NOW)"
 # (the order they were MADE in — createtxg, never their clock time: after one run with the clock ahead, that snapshot
 # stayed "the newest" for as long, and every run after it threw away the one before on the copy)
 # the newest replication snapshot that is on BOTH machines (not just the newest there: a rollback here removes the
@@ -171,9 +180,7 @@ else
     zfs send ${{RAW:--c}} "$SRC@$NOW" | "${{R[@]}}" "{rs}zfs receive -s -u $DST" 2>>"$RXERR" || {{ keep_partial; fail "the first full send failed$(rx_why)"; }}
     "${{R[@]}}" "{rs}zfs set readonly=on $DST" >/dev/null 2>&1 || echo "(couldn't make the copy read-only there - nothing's lost; to stop changes there being thrown away, on {job['host']}: zfs set readonly=on $DST)"
 fi
-SNAP_MADE=""   # it's there now: the base for the next run
-# its bookmark: if this snapshot is deleted here later (by hand, another tool), the next run still carries on from it
-zfs bookmark "$SRC@$NOW" "$SRC#$NOW" 2>/dev/null || true
+SNAP_MADE=""   # it's there now: the base for the next run (and its bookmark, should it be deleted here: by hand, another tool)
 # held for THIS job (its next run's base): another replication of the same dataset prunes these snapshots too, and
 # ZFS never destroys a held one — this job's earlier base is let go
 HOLD={q(REP_PREFIX + '-job-' + job['name'])}

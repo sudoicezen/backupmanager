@@ -525,3 +525,46 @@ def test_rebuild_index_fits_the_restic_here(bm, monkeypatch, version, args):
         assert did == [args]
         assert any("Repair damaged" in t for t in items) == (version >= (0, 16, 0))
     _app(bm, body)
+
+
+# ---------------------------------------------------------------- ZFS replication: cut off, or two at once
+ZFS = r'''
+D=$ZDIR; mkdir -p "$D"; s() { tr '/@#' '___' <<<"$1"; }
+case "$1" in
+  snapshot) [ -e "$D/snap.$(s "$2")" ] && { echo "dataset already exists" >&2; exit 1; }; : > "$D/snap.$(s "$2")"; echo "snapshot $2" >> "$D/log" ;;
+  bookmark) : > "$D/book.$(s "$3")"; echo "bookmark $3" >> "$D/log" ;;
+  destroy) rm -f "$D/snap.$(s "${@: -1}")"; echo "destroy ${@: -1}" >> "$D/log" ;;
+  send) echo "send ${@: -1}" >> "$D/log"; echo data ;;
+  receive) cat >/dev/null; exit 1 ;;
+  list) X="${@: -1}"; case "$X" in *@*|*"#"*) [ -e "$D/snap.$(s "$X")" ] || [ -e "$D/book.$(s "$X")" ] ;; back/*) true ;; *) exit 1 ;; esac ;;
+  get) case "$*" in *receive_resume_token*) echo - ;; *encryption*) echo off ;; esac ;;
+esac
+'''
+
+
+@needs_bash
+def test_zfs_a_snapshot_is_noted_before_it_is_sent(tmp_path):
+    """arena-zfs-2, -3: the connection dropped when the snapshot had just arrived: this side removed it, nothing here knew it
+    any more, and every later run failed until the copy was rolled back by hand. (With real ZFS: tools/root-checks.sh.)"""
+    b = _tools(tmp_path / "bin", zfs=ZFS, ssh='exec bash -c "${@: -1}"\n')
+    text = BM.rep_script({"name": "r", "fs": "zfs", "source": "tank/data", "target": "nope", "host": "nas", "user": "bk", "keep": 3}).replace("/var/lib/backupmanager", str(tmp_path / "lib"))
+    r = subprocess.run(["bash", "-c", text], capture_output=True, text=True, timeout=60, env={
+        **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ZDIR": str(tmp_path / "z"), "BM_WATCHDOG_MIN": "0"})
+    did = [ln.split()[0] for ln in (tmp_path / "z" / "log").read_text().splitlines()]
+    assert r.returncode == 1 and did == ["snapshot", "bookmark", "send", "destroy"], r.stdout + r.stderr
+    assert list((tmp_path / "z").glob("book.*")) and not list((tmp_path / "z").glob("snap.*"))
+
+
+@needs_bash
+def test_zfs_two_replications_in_the_same_second(tmp_path):
+    """arena-zfs-1: the second one's snapshot had the same name: a red alert for nothing."""
+    b = _tools(tmp_path / "bin", zfs=ZFS, ssh='exec bash -c "${@: -1}"\n', sleep="exit 0\n",
+               date=f'[ "$1" = +%Y%m%d-%H%M%S ] || exec {shutil.which("date")} "$@"\nN=$(cat "$ZDIR.n" 2>/dev/null || echo 0); echo $((N + 1)) > "$ZDIR.n"; echo 20261218-00000$(( N / 2 ))\n')
+    text = BM.rep_script({"name": "r", "fs": "zfs", "source": "tank/data", "target": "nope", "host": "nas", "user": "bk", "keep": 3}).replace("/var/lib/backupmanager", str(tmp_path / "lib"))
+    (tmp_path / "z").mkdir()
+    (tmp_path / "z" / "snap.tank_data_bmrep-20261218-000000").touch()        # (the other one's, made this very second)
+    r = subprocess.run(["bash", "-c", text], capture_output=True, text=True, timeout=60, env={
+        **os.environ, "PATH": f"{b}:{os.environ['PATH']}", "ZDIR": str(tmp_path / "z"), "BM_WATCHDOG_MIN": "0"})
+    log = (tmp_path / "z" / "log").read_text()
+    assert "snapshot tank/data@bmrep-20261218-000001" in log and "couldn't snapshot" not in r.stdout, r.stdout + r.stderr
+    assert (tmp_path / "z" / "snap.tank_data_bmrep-20261218-000000").exists()

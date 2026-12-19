@@ -179,7 +179,7 @@ dependency dialog's **🖥️ Show in Terminal** prints the command so you can s
 and About shows where you connected from.
 
 **Manage other machines:** SSH → Open a Session → **🛰️ Manage Remote System** runs backupmanager on the
-selected host, so every feature (shares, fstab, rclone, mounts, syncs, backups, Tool Updates) works there with
+selected host, so every feature (shares, fstab, rclone, mounts, syncs, backups, the Programs page) works there with
 that machine's own distro detected. It checks the host's Python (3.10+) and installs or updates this version at
 `~/.local/bin/backupmanager.py` (checksum-verified, previous copy kept as `.bak`, never downgrades), sharing one
 SSH connection so you type a password at most once. **📦 Deploy to Hosts…** installs or updates it on several hosts at once
@@ -214,8 +214,9 @@ deleting the script too). **🔍 Check Remote Versions** shows each key-based ho
 - All root changes run in the terminal so you see every command; your own `/etc/exports` and `smb.conf`
   shares are shown but left alone.
 
-**Tool Updates:** Logs & System → Tool Updates lists each tool backupmanager uses (rclone, restic, Borg,
-Kopia, ZFS, btrfs-progs, FUSE, …) with the installed version, what your distro's repositories offer and the
+**Programs This App Uses:** System → 📦 Programs lists each program backupmanager works with (rclone, restic, Borg,
+Kopia, ZFS, btrfs-progs, FUSE, …): what's missing for your own jobs first, then updates. Tick several, and one run installs
+and updates them; one that has a warning is never ticked for you. Its details hold the installed version, what your distro's repositories offer and the
 newest upstream release. It knows how each one was installed (distro package, AUR, or a manual binary such as
 rclone's own installer), flags versions too old for backupmanager, ZFS tools that don't match the loaded
 kernel module, and updates that would break things (Borg 2 is held back). Each tool has notes on what to

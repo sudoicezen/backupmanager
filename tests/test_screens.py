@@ -3365,7 +3365,7 @@ def test_plugins_cover_menu_and_upgrade_keeps_pages():
     core = {"view-home", "view-backups", "view-findfile", "view-recovery", "view-seccheck", "view-ransom",
             "view-notify", "view-schedule", "view-fleet", "view-cfgbak", "view-trash", "view-files", "view-discover",
             "view-exclude", "view-modules", "view-logs", "view-activity", "view-doctor", "view-debug",
-            "view-updates", "view-toolupdates", "view-syscheck", "view-k8s"}
+            "view-updates", "view-syscheck", "view-k8s"}
     menu = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
     assert menu - core <= set(BM.PLUGIN_OF_VIEW), menu - core - set(BM.PLUGIN_OF_VIEW)
     for pid, p in BM.PLUGINS.items():
@@ -7423,7 +7423,7 @@ def test_runs_on_python_310():
 def test_late_background_result_while_closing():
     """A background check that reports back while the app is closing (its page and the status bar already being
     taken down) is dropped instead of crashing the app on its way out (2026.12.10.169: seen in CI as NoMatches for
-    #tu-table, and #status-bar was next). Driven through the real path: a thread's call_from_thread during the
+    the Tool Updates table, and #status-bar was next). Driven through the real path: a thread's call_from_thread during the
     real shutdown."""
     import asyncio
     rep = {"rows": [], "family": "debian", "pm": "apt", "distro": "x", "checked": 0, "lists_age": None}
@@ -7433,10 +7433,10 @@ def test_late_background_result_while_closing():
         app = BM.BackupManagerApp()
         async with app.run_test(size=(120, 40)) as pilot:
             await close_popups(app, pilot)
-            app._switch_to_view("view-toolupdates")
+            app._switch_to_view("view-syscheck")
             for _ in range(5):
                 await pilot.pause()
-            t = app.query_one("#tu-table")
+            t = app.query_one("#prog-table")
             orig = t._message_loop_exit
 
             async def late_result():

@@ -923,8 +923,19 @@ repo_ready() {{
     return 1
 }}
 
+# Borg (1.2, 1.4) takes "no space left" on a drive of this computer, in the middle of a file, for a file it can't read: it goes
+# on, and finishes a broken backup. With some space kept free it finishes nothing then, and what it wrote is taken back. (Over
+# SSH the server's error ends the run.) A number of your own is left alone.
+BORG_ROOM=64M
+borg_keeps_room() {{ grep -qE '^additional_free_space *= *0*[1-9]' "$BORG_REPO/config" 2>/dev/null; }}
+borg_room() {{ borg config --lock-wait 600 "$BORG_REPO" additional_free_space "$1" 2>&1; }}
+
 backup_current() {{
-    local NETX=() M
+    local NETX=() M FROM OUT
+    if [[ "$BORG_REPO" == /* ]] && ! borg_keeps_room && ! OUT=$(borg_room "$BORG_ROOM"); then
+        log_line "Couldn't tell Borg to keep $BORG_ROOM free on that drive: $OUT"
+        grep -qiE 'no space left|quota exceeded' <<< "$OUT" && return 2
+    fi
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
     # (Borg leaves out only the repository it writes to: this job's other ones were saved into it, whole, at every run)
     while IFS= read -r M; do
@@ -937,18 +948,40 @@ backup_current() {{
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
     # (your excludes: in this job's .excludes file; the folders after "--": a name that starts with - is a folder, not an option)
+    FROM=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} \\
         --exclude-from "$BM_LISTS.excludes" \\
         "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" -- "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
+    # (reading a file never needs space: this is the repository's drive, or its quota, and the backup isn't whole)
+    if (( RC == 1 )) && tail -n +"$FROM" "$RUN_LOG" | grep -qE ': \\[Errno (28|122)\\] '; then
+        log_line "The drive of $BORG_REPO filled up while Borg was writing: this backup isn't whole, and doesn't count."
+        return 2
+    fi
     (( RC == 1 )) && BACKUP_NOTE="⚠️ finished with warnings (Borg exit 1: a file changed or couldn't be read) - see the log"
     (( RC >= 2 )) && return $RC
     return 0
 }}
 
 prune_current() {{
+    local FROM RC
+    FROM=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))
+    borg_thin && return 0
+    RC=$?
+    # (a full drive: the space kept free is what Borg needs to remove anything. Lent to it for this, and set again after)
+    [[ "$BORG_REPO" == /* ]] && grep -qxE "additional_free_space *= *$BORG_ROOM" "$BORG_REPO/config" 2>/dev/null \
+        && tail -n +"$FROM" "$RUN_LOG" | grep -q 'Insufficient free space to complete' || return $RC
+    log_line "That drive is nearly full: removing old archives with the space Borg keeps free for this..."
+    borg_room 0 >>"$RUN_LOG" || return $RC
+    borg_thin
+    RC=$?
+    borg_room "$BORG_ROOM" >>"$RUN_LOG"      # (failing here: the next backup sets it)
+    return $RC
+}}
+
+borg_thin() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
     borg prune --lock-wait 600 --list --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" \\

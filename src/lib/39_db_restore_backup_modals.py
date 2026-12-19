@@ -846,7 +846,11 @@ FAILURE_HINTS = [
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
      "🛠 Upkeep → 🔓 Unlock."),
-    (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"the repository there is damaged|Data integrity error",
+     "Something in this Borg repository is broken (a drive that was full or is failing). Check the drive's health and free some "
+     "space. Then, in a terminal: borg check --repair REPOSITORY — it takes out what's broken and keeps the rest. Copy the "
+     "repository's folder first if you can."),
+    (r"no space left|quota exceeded|disk full|insufficient free space", "The destination is full — free space there, or keep fewer snapshots."),
     (r"invalid_grant|refresh token.*(expired|invalid)|AADSTS70008|AADSTS700082",
      "The cloud login ran out (unused for a long time, or the app's access was withdrawn) — reconnect it in a terminal: "
      "rclone config reconnect REMOTE: (a Google app in 'testing' mode needs that every 7 days: publish it)."),

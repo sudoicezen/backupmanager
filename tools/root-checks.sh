@@ -19,7 +19,7 @@ bad()  { echo "FAIL  $*"; FAIL=$((FAIL + 1)); }
 note() { echo "      $*"; }
 cleanup() {
     for p in "$P1" "$P2"; do zpool list -H "$p" >/dev/null 2>&1 && zpool destroy -f "$p"; done
-    for m in "$WORK/b1" "$WORK/b2"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
+    for m in "$WORK/b1" "$WORK/b2" "$WORK/bfs"; do mountpoint -q "$m" 2>/dev/null && umount "$m"; done
     for l in "${LOOPS[@]}"; do losetup -d "$l" 2>/dev/null; done
     rmdir /bmchk-plan 2>/dev/null || true   # (the plan check's empty container-path folder)
     rm -rf "$WORK"
@@ -743,6 +743,48 @@ PYEOF
     rm -rf "$GH"; rmdir /var/lib/backupmanager/guests 2>/dev/null || true
 else
     echo; echo "--- 🏠 Guest revoke: skipped (needs sudo from your user) ---"
+fi
+
+# --- Borg on a drive that fills up (2026.12.22.1): it took "no space left" for a file it can't read and finished a broken backup — the
+# app's own job on a small drive (a file), filled to within a little; nothing broken may stay, and old backups can still go ---
+if command -v borg >/dev/null 2>&1 && command -v mkfs.ext4 >/dev/null 2>&1; then
+    echo; echo "--- Borg on a drive that fills up ---"
+    mkdir -p "$WORK/bfs" "$WORK/bsrc"; BAD=0; SAIDOK=0; BT=0
+    export BORG_BASE_DIR="$WORK/borgbase" BORG_UNKNOWN_UNENCRYPTED_REPO_ACCESS_IS_OK=yes BORG_RELOCATED_REPO_ACCESS_IS_OK=yes BORG_PASSPHRASE=bmchk
+    HOME="$WORK/home" "$PY" - "$REPO/backupmanager.py" "$WORK" <<'PYEOF'
+import importlib.util, os, sys
+os.makedirs(os.environ["HOME"], exist_ok=True)
+spec = importlib.util.spec_from_file_location("bm", sys.argv[1]); bm = importlib.util.module_from_spec(spec)
+work = sys.argv[2]; sys.argv = [sys.argv[0], "--bootstrapped"]; spec.loader.exec_module(bm)
+pw = f"{work}/bpw"; open(pw, "w").write("bmchk\n"); os.chmod(pw, 0o600)
+job = {"name": "fills", "engine": "borg", "sources": [f"{work}/bsrc"], "repo": f"{work}/bfs/r", "password_file": pw, "allow_init": True,
+       "keep_daily": 1, "keep_weekly": 0, "keep_monthly": 0, "keep_yearly": 0}
+ok, why = bm.generate_engine_backup_files(job, {"restic_jobs": [], "backup_jobs": [job], "backrest_jobs": [], "syncs": []})
+print(bm.backup_script_path("borg", "fills") if ok else f"FAILED {why}")
+PYEOF
+    BJ=$(find "$WORK/home" -name borg-backup-fills.sh | head -n 1)
+    brun() { HOME="$WORK/home" bash "$BJ" "$@" > "$WORK/brun.log" 2>&1; }
+    : > "$WORK/bsrc/.sync"; head -c 3M /dev/urandom > "$WORK/bsrc/old"
+    truncate -s 400M "$WORK/bfs.img"; mkfs.ext4 -q -F -m 0 "$WORK/bfs.img" && mount -o loop "$WORK/bfs.img" "$WORK/bfs" || bad "a small drive for Borg"
+    brun || { bad "Borg's first backup on the small drive"; tail -n 15 "$WORK/brun.log" | sed 's/^/      /'; }
+    # (each round from that same drive: with ten half-empty pieces in a repository, Borg itself wants 545 MB free for any clean-up)
+    umount "$WORK/bfs"; cp --sparse=always "$WORK/bfs.img" "$WORK/bfs0.img"; cp -a "$WORK/borgbase" "$WORK/borgbase0"
+    for ROOM in 300 600 1000 1500 2000 3000 4000 6000; do
+        rm -rf "${WORK:?}/borgbase"; cp -a "$WORK/borgbase0" "$WORK/borgbase"; cp --sparse=always "$WORK/bfs0.img" "$WORK/bfs.img"
+        mount -o loop "$WORK/bfs.img" "$WORK/bfs" || { bad "the small drive doesn't mount again"; break; }
+        for i in 1 2 3 4 5 6 7 8; do head -c $(( (RANDOM % 4000 + 1) * 1024 )) /dev/urandom > "$WORK/bsrc/new$i"; done; head -c 7M /dev/urandom > "$WORK/bsrc/new9"
+        A=$(df -B1 --output=avail "$WORK/bfs" | tail -n 1); fallocate -l $(( A - ROOM * 1024 )) "$WORK/bfs/FILL"
+        brun && { SAIDOK=$((SAIDOK + 1)); note "room ${ROOM}K: said ok"; }
+        if (( ROOM >= 1000 )); then brun --prune-only || { bad "old Borg backups can't go from a full drive (room ${ROOM}K)"; tail -n 8 "$WORK/brun.log" | sed 's/^/      /'; }; fi
+        rm -f "$WORK/bfs/FILL"
+        borg check "$WORK/bfs/r" > "$WORK/bcheck.log" 2>&1 || { BAD=$((BAD + 1)); note "room ${ROOM}K: $(head -n 1 "$WORK/bcheck.log")"; }
+        brun && borg check --verify-data "$WORK/bfs/r" >/dev/null 2>&1 || { BAD=$((BAD + 1)); note "room ${ROOM}K: the next backup isn't whole"; }
+        BT=$((BT + 1)); umount "$WORK/bfs"
+    done
+    (( BT == 8 && SAIDOK == 0 )) && ok "a full drive is a failed Borg backup ($BT times)" || bad "a full drive: Borg's job said ok $SAIDOK times of $BT"
+    (( BT == 8 && BAD == 0 )) && ok "the Borg repository stayed whole, and the next backup went through" || bad "Borg on a full drive: $BAD broken"
+else
+    echo; echo "--- Borg on a drive that fills up: skipped (needs borg) ---"
 fi
 
 echo; echo "=== $PASS passed, $FAIL failed — everything made for the checks is removed now ==="

@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)](#borg-keeps-64-mb-free-on-a-drive-of-this-computer-decided-2026-12-19)
 - [A Kopia backup counts only when it's in the repository (decided 2026-12-19)](#a-kopia-backup-counts-only-when-its-in-the-repository-decided-2026-12-19)
 - [A backup waits for a clean-up that was cut off, and then removes its lock (decided 2026-12-19)](#a-backup-waits-for-a-clean-up-that-was-cut-off-and-then-removes-its-lock-decided-2026-12-19)
 - [The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)](#the-stop-at-half-the-files-is-on-for-mirrors-from-before-too-and-says-so-decided-2026-12-18)
@@ -126,6 +127,25 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Borg keeps 64 MB free on a drive of this computer (decided 2026-12-19)
+
+**What happened.** Borg 1.2 and 1.4 read a file and write it to the repository under one error handler. On a local drive that fills up in the
+middle of a file, "no space left" counted as "this file can't be read": Borg went on, finished a broken backup and ended with a warning.
+The job said "finished with warnings", and the repository stayed damaged: later runs couldn't open it, or built on the broken pieces.
+
+**Chosen.** Before each backup the job sets Borg's own `additional_free_space` to 64M, once, in a local repository that has none. Borg then
+refuses to finish on a full drive and takes back what it wrote. A number of your own stays. A warning that says "no space left" or "over
+quota" is a failed backup. Over SSH the server's error ends the run by itself, so nothing is set there.
+
+**Given up.** 64 MB of the drive. Borg also refuses to remove anything with less than that free, so this job's clean-up (🧹 by hand too) sets
+it to 0 for a moment when Borg says so, and back after. Someone running `borg delete` by hand on a full drive does the same:
+`borg config REPO additional_free_space 0`.
+
+**Not chosen.** Repairing by itself after it happened: `borg check --repair` can drop data, so it's a person's decision. The app says the
+repository is damaged and gives the command.
+
+**For existing jobs.** Job files are written again by this version anyway (settings format 44).
 
 ## A Kopia backup counts only when it's in the repository (decided 2026-12-19)
 

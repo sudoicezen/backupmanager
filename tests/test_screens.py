@@ -1484,7 +1484,7 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
                               timeout=120).returncode
     assert run() == 0                                   # the first run: the baseline
     assert run() == 0                                   # both sides empty: not an error any more
-    log = "\n".join(p.read_text() for p in BM.HOME.rglob("sync-*.log"))
+    log = "\n".join(p.read_text(errors="replace") for p in BM.HOME.rglob("sync-*.log"))
     assert "Nothing to sync yet - both sides are empty" in log
     (b / "doc.txt").write_text("hello")                 # the other computer put a file there
     assert run() == 0

@@ -18810,7 +18810,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
     elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
-    elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (free )?(storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
     elif L=$(_bm_pick '(unable to create lock|Failed to create/acquire the lock).*(permission denied|read-only|operation not permitted|Errno 13|Errno 30)'); [[ -n "$L" ]]; then
         # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
@@ -18825,6 +18825,8 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "no repository there - wrong address, or not the right drive ($L)"
     elif L=$(_bm_pick 'permission denied|operation not permitted|read-only file system'); [[ -n "$L" ]]; then
         echo "not allowed to write or read there ($L)"
+    elif L=$(_bm_pick 'Data integrity error'); [[ -n "$L" ]]; then
+        echo "the repository there is damaged ($L)"
     elif L=$(_bm_pick 'no such file or directory|does not exist|directory not found'); [[ -n "$L" ]]; then
         echo "a folder or file isn't there ($L)"
     elif L=$(tail -n 1 <<<"$E" | cut -c1-200); [[ -n "$L" ]]; then
@@ -21277,8 +21279,19 @@ repo_ready() {{
     return 1
 }}
 
+# Borg (1.2, 1.4) takes "no space left" on a drive of this computer, in the middle of a file, for a file it can't read: it goes
+# on, and finishes a broken backup. With some space kept free it finishes nothing then, and what it wrote is taken back. (Over
+# SSH the server's error ends the run.) A number of your own is left alone.
+BORG_ROOM=64M
+borg_keeps_room() {{ grep -qE '^additional_free_space *= *0*[1-9]' "$BORG_REPO/config" 2>/dev/null; }}
+borg_room() {{ borg config --lock-wait 600 "$BORG_REPO" additional_free_space "$1" 2>&1; }}
+
 backup_current() {{
-    local NETX=() M
+    local NETX=() M FROM OUT
+    if [[ "$BORG_REPO" == /* ]] && ! borg_keeps_room && ! OUT=$(borg_room "$BORG_ROOM"); then
+        log_line "Couldn't tell Borg to keep $BORG_ROOM free on that drive: $OUT"
+        grep -qiE 'no space left|quota exceeded' <<< "$OUT" && return 2
+    fi
     while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
     # (Borg leaves out only the repository it writes to: this job's other ones were saved into it, whole, at every run)
     while IFS= read -r M; do
@@ -21291,18 +21304,40 @@ backup_current() {{
     # (--lock-wait: a repository another computer is backing up to right now is waited for (10 minutes), not failed
     # after borg's default of one second)
     # (your excludes: in this job's .excludes file; the folders after "--": a name that starts with - is a folder, not an option)
+    FROM=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))
     borg create --lock-wait 600 --stats --compression zstd,6 --exclude-caches "${{NETX[@]}}" \\
         --exclude "*/.sync" --exclude "*/{CRUMB_NAME}"{' --exclude "*.bm-backup"' if vm_overlay_excluded(job) else ''} \\
         --exclude-from "$BM_LISTS.excludes" \\
         "$BORG_REPO::$PREFIX-{{now:%Y-%m-%dT%H:%M:%S}}" -- "${{SOURCE_DIRS[@]}}" >>"$RUN_LOG" 2>&1
     local RC=$?
     # borg: 0 = ok, 1 = warning (e.g. a file changed while reading), >=2 = error
+    # (reading a file never needs space: this is the repository's drive, or its quota, and the backup isn't whole)
+    if (( RC == 1 )) && tail -n +"$FROM" "$RUN_LOG" | grep -qE ': \\[Errno (28|122)\\] '; then
+        log_line "The drive of $BORG_REPO filled up while Borg was writing: this backup isn't whole, and doesn't count."
+        return 2
+    fi
     (( RC == 1 )) && BACKUP_NOTE="⚠️ finished with warnings (Borg exit 1: a file changed or couldn't be read) - see the log"
     (( RC >= 2 )) && return $RC
     return 0
 }}
 
 prune_current() {{
+    local FROM RC
+    FROM=$(( $(wc -l 2>/dev/null < "$RUN_LOG" || echo 0) + 1 ))
+    borg_thin && return 0
+    RC=$?
+    # (a full drive: the space kept free is what Borg needs to remove anything. Lent to it for this, and set again after)
+    [[ "$BORG_REPO" == /* ]] && grep -qxE "additional_free_space *= *$BORG_ROOM" "$BORG_REPO/config" 2>/dev/null \
+        && tail -n +"$FROM" "$RUN_LOG" | grep -q 'Insufficient free space to complete' || return $RC
+    log_line "That drive is nearly full: removing old archives with the space Borg keeps free for this..."
+    borg_room 0 >>"$RUN_LOG" || return $RC
+    borg_thin
+    RC=$?
+    borg_room "$BORG_ROOM" >>"$RUN_LOG"      # (failing here: the next backup sets it)
+    return $RC
+}}
+
+borg_thin() {{
     # Only this job's archives (prefix match) are pruned; others in a shared repo are untouched.
     log_line "Applying retention on $BORG_REPO (daily=$KEEP_DAILY, weekly=$KEEP_WEEKLY, monthly=$KEEP_MONTHLY, yearly=${{KEEP_YEARLY:-0}})..."
     borg prune --lock-wait 600 --list --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" \\
@@ -44650,7 +44685,11 @@ FAILURE_HINTS = [
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "
      "🛠 Upkeep → 🔓 Unlock."),
-    (r"no space left|quota exceeded|disk full", "The destination is full — free space there, or keep fewer snapshots."),
+    (r"the repository there is damaged|Data integrity error",
+     "Something in this Borg repository is broken (a drive that was full or is failing). Check the drive's health and free some "
+     "space. Then, in a terminal: borg check --repair REPOSITORY — it takes out what's broken and keeps the rest. Copy the "
+     "repository's folder first if you can."),
+    (r"no space left|quota exceeded|disk full|insufficient free space", "The destination is full — free space there, or keep fewer snapshots."),
     (r"invalid_grant|refresh token.*(expired|invalid)|AADSTS70008|AADSTS700082",
      "The cloud login ran out (unused for a long time, or the app's access was withdrawn) — reconnect it in a terminal: "
      "rclone config reconnect REMOTE: (a Google app in 'testing' mode needs that every 7 days: publish it)."),

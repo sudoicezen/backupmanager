@@ -808,7 +808,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
     elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
-    elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (free )?(storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
     elif L=$(_bm_pick '(unable to create lock|Failed to create/acquire the lock).*(permission denied|read-only|operation not permitted|Errno 13|Errno 30)'); [[ -n "$L" ]]; then
         # (a read-only drive fails at "unable to create lock … permission denied" — that's not "locked")
@@ -823,6 +823,8 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "no repository there - wrong address, or not the right drive ($L)"
     elif L=$(_bm_pick 'permission denied|operation not permitted|read-only file system'); [[ -n "$L" ]]; then
         echo "not allowed to write or read there ($L)"
+    elif L=$(_bm_pick 'Data integrity error'); [[ -n "$L" ]]; then
+        echo "the repository there is damaged ($L)"
     elif L=$(_bm_pick 'no such file or directory|does not exist|directory not found'); [[ -n "$L" ]]; then
         echo "a folder or file isn't there ($L)"
     elif L=$(tail -n 1 <<<"$E" | cut -c1-200); [[ -n "$L" ]]; then

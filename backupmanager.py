@@ -12712,6 +12712,12 @@ sync_worker() {
             local KEEPRUN=()
             # (--suffix-keep-extension: a conflict copy is report.conflict1.docx — it still opens as a document)
             local BOPTS=(--conflict-resolve newer --conflict-loser num --suffix-keep-extension --resilient --recover --max-lock 2m "${BISYNC_EXTRA[@]}")
+            # (a folder inside a mounted cloud: many clouds keep file times in whole seconds. The mount shows the exact time until
+            # it looks at the cloud again, then the rounded one: every file looked changed, and the sync stopped as for ransomware)
+            local MSIDE
+            for MSIDE in "$SOURCE" "$DEST"; do
+                [[ "$MSIDE" == /* && "$(findmnt -n -o FSTYPE --target "$MSIDE" 2>/dev/null | tail -n 1)" == fuse.rclone ]] && { BOPTS+=(--modify-window 2s); break; }
+            done
             # A baseline (--resync) never deletes anything; "newer" keeps the newest copy of files
             # that differ instead of letting Path 1 always win.
             local RESYNC_OPTS=(--resync --resync-mode newer)

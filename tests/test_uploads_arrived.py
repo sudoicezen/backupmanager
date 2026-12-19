@@ -112,3 +112,63 @@ def test_a_sync_into_a_cloud_mount_says_it_is_still_uploading(slow_mount, tmp_pa
     assert r.returncode == 0, (r.stdout + r.stderr)[-3000:]
     logs = "".join(p.read_text(errors="replace") for p in Path(os.environ["HOME"]).rglob("sync-*.log"))
     assert re.search(r"WARNING: \d+ file\(s\) written to .*still uploading", logs), logs[-3000:]
+
+
+@pytest.fixture()
+def seconds_mount(tmp_path):
+    """A cloud that keeps file times in whole seconds (WebDAV, as Nextcloud's), mounted."""
+    import socket
+    cloud, mnt = tmp_path / "cloud", tmp_path / "mnt"
+    for d in (cloud, mnt):
+        d.mkdir()
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    conf = tmp_path / "dav.conf"
+    conf.write_text(f"[dav]\ntype = webdav\nurl = http://127.0.0.1:{port}\nvendor = rclone\n")
+    env = {**os.environ, "RCLONE_CONFIG": str(conf)}
+    srv = subprocess.Popen(["rclone", "serve", "webdav", str(cloud), "--addr", f"127.0.0.1:{port}"], env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    # (never --vfs-write-back 0s: rclone 1.76 then loses the renaming of a file it's uploading, and it keeps its .partial name)
+    subprocess.run(["rclone", "mount", "dav:", str(mnt), "--vfs-cache-mode", "writes", "--cache-dir", str(tmp_path / "cache"),
+                    "--dir-cache-time", "1s", "--vfs-write-back", "1s", "--daemon"], env=env, check=True, timeout=60)
+    for _ in range(50):
+        if subprocess.run(["findmnt", "-n", str(mnt)], capture_output=True).returncode == 0:
+            break
+        time.sleep(0.1)
+    yield mnt
+    subprocess.run(["fusermount3", "-uz", str(mnt)], capture_output=True)
+    srv.terminate()
+    srv.wait(20)
+
+
+def test_a_two_way_sync_with_a_mounted_cloud_is_no_ransomware(seconds_mount, tmp_path, monkeypatch):
+    """Torture test 2026-12-19: the mount showed exact times first and whole seconds later, so at the second run every file
+    "had changed", and the sync stopped for good. A file really changed, or deleted, still goes across."""
+    monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
+    a, b = tmp_path / "a", seconds_mount / "b"
+    for d in (a, b):
+        d.mkdir()
+        assert BM.ensure_sync_marker(str(d))[0]
+    for i in range(12):
+        (a / f"f{i:02}").write_bytes(os.urandom(2000))
+        os.utime(a / f"f{i:02}", ns=(10**18 + i * 10**9 + 654_321_987,) * 2)
+    job = {"id": "mntway", "label": "mntway", "source": str(a), "dest": str(b), "mode": "bisync", "trigger": "manual", "tool": "rclone"}
+    ok, msg = BM.apply_sync_job({"syncs": [job], "restic_jobs": [], "backup_jobs": [], "backrest_jobs": []}, job)
+    assert ok, msg
+    run = lambda: subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env={**os.environ})  # noqa: E731
+    r = run()
+    assert r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+    time.sleep(5)
+    r = run()
+    assert r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+    (a / "f00").write_bytes(b"changed here")
+    (b / "f01").write_bytes(b"changed there")
+    (a / "f02").unlink()
+    time.sleep(3)
+    r = run()
+    assert r.returncode == 0, (r.stdout + r.stderr)[-2000:]
+    time.sleep(3)
+    assert (b / "f00").read_bytes() == b"changed here" and (a / "f01").read_bytes() == b"changed there" and not (b / "f02").exists()
+    assert len(list(b.glob("f??"))) == 11

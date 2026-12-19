@@ -46,6 +46,17 @@ def disks_of(dev: str) -> frozenset:
     return _DISKS_OF[dev]
 
 
+def nothing_there(d: str) -> bool:
+    """No such folder, or an empty one. (A backup folder right on the system disk, /mnt/backup say, has files in it: that one isn't
+    a drive that's away. One that can't be read counts as having some.)"""
+    try:
+        return not os.listdir(d)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
 def copy_place(dest: str, source: str) -> str:
     """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
     d = (dest or "").strip()
@@ -54,6 +65,8 @@ def copy_place(dest: str, source: str) -> str:
     if not d.startswith(("/", "~")):
         return "offsite"
     d = os.path.expanduser(d)
+    if dest_not_mounted(d) and nothing_there(d):
+        return "other-disk"       # (a USB disk put away after the backup, as it should be: its folder is the system disk's meanwhile)
     src_dev, _m1, _t1 = _mount_of(source)
     dst_dev, _m2, typ = _mount_of(d)
     if typ in NETWORK_FS:

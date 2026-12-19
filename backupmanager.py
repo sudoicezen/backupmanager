@@ -470,14 +470,17 @@ def _bm_safe_content():
     act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
 
     # (and any other words in brackets are text: a folder "/srv/Photos [old]" was shown as "/srv/Photos" — also by the window that
-    # asks whether to delete it. Textual's own $colours and #codes stay)
+    # asks whether to delete it. A tag needs a real style word or one of Textual's own $colours: "Batman [#404]", "Sale [50%]",
+    # "x [$HOME]" and "Mix [auto]" are names too, and were cut short the same way)
+    solid_re = re.compile(r"(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)|"
+                          r"\$(?:text|primary|secondary|accent|success|warning|error|foreground|background|surface|panel|boost)(?:-[a-z0-9-]+)?")
     tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
 
     def keep(m) -> str:
-        name = m.group(1).strip().lstrip("/").strip()
-        if (not name and m.group(1).strip() == "/") or name and all(
-                w in BM_TAG_WORDS or w == "auto" or w[0] in "$#" or
-                re.fullmatch(r"\d{1,3}%|(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)", w) for w in name.split()):
+        words = m.group(1).strip().lstrip("/").split()
+        solid = [w for w in words if w in BM_TAG_WORDS or solid_re.fullmatch(w)]
+        if (not words and m.group(1).strip() == "/") or solid and all(
+                w in solid or w == "auto" or re.fullmatch(r"\d{1,3}%|#[0-9a-fA-F]{3,8}", w) for w in words):
             return m.group(0)
         return "\\" + m.group(0)
 
@@ -11438,7 +11441,7 @@ bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: fal
         fi
         rm -f -- "$HOLD" "${STATUS_FILE%.last}.emptied"     # (no question for you: what it counted was an empty folder)
     fi
-    QUIET_ALERT=0
+    QUIET_ALERT=0; ASK_NOW=0
     (( EXIT_CODE == 0 || EXIT_CODE == 7 )) && EXIT_CODE=108
     log_msg "$SAY"
     echo "$SAY" >> "$RUN_LOG"
@@ -11935,6 +11938,9 @@ send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
+    # (a question for you, new or its reminder: it's sent also with "when it keeps failing: once". That rule dropped the weekly
+    # reminder, and a sync that waited for an answer stood still with one single word about it)
+    local BM_GATE_POLICY="$BM_GATE_POLICY"; [[ "${ASK_NOW:-0}" == 1 ]] && BM_GATE_POLICY=always
     LAST_ERR=$(bm_why "$RUN_LOG")
     # (files it couldn't read: said as that — "not allowed to read or write there" sounded like the destination —
     # with the 📄 list of which and why: written at every failed run, attached when the alert goes out)
@@ -12391,7 +12397,7 @@ sync_worker() {
         # LAST run only: cleared now, set again below if it still is (said once - not again on every check)
         # (one per destination: a job can mirror to several places at once)
         local WAS_HELD HOLD="${STATUS_FILE%.last}.held.${PAIR_HASH:0:12}"
-        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0
+        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0; ASK_NOW=0
         rm -f "${STATUS_FILE%.last}.emptied" "$HOLD"
         # an approval (--allow-deletes N DEST) is for the destination you saw in the dialog - not the others
         local ALLOWED=0
@@ -12528,12 +12534,13 @@ sync_worker() {
             log_msg "WARNING: $1 of the $2 files in $DEST are replaced by this run - most of $SOURCE changed at once"
             bm_warn "✏️ Most files of a mirror changed at once" "Sync $JOB_ID: $1 of the $2 files in $DEST are being replaced, because most of $SOURCE changed since the last run. If that wasn't you (ransomware looks like this), pause the sync and open a few files. $( (( ${KEEP_DAYS:-0} > 0 )) && echo "The versions from before are kept in .backupmanager-kept for $KEEP_DAYS days." || echo "Keeping replaced files is switched off for this job.")"
         }
+        say_again() { if ask_again seen; then QUIET_ALERT=1; else ASK_NOW=1; fi; }     # (held for the same thing as before)
         hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
             printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
             log_msg "ERROR: $2"
             echo "ERROR: $2" >> "$RUN_LOG"
             # (held again for the same reason: a reminder after some days, not one per run)
-            if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
+            if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then say_again; else : > "$ASKED"; give_back "$ASKED"; [[ -n "$WAS_HELD" ]] || ASK_NOW=1; fi
             EXIT_CODE=7
         }
         # (rsync's exclude list, ONE for every look and run; kept copies + the shared-folder lock: never mirrored away)
@@ -12934,7 +12941,7 @@ sync_worker() {
                             elif [[ -n "$GONE" ]]; then
                                 printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
                                 EXIT_CODE=7       # (held for your decision, like every hold: rclone's own code made it "failed - try again")
-                                if [[ "$WAS_HELD" == "$GONE" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
+                                if [[ "$WAS_HELD" == "$GONE" ]]; then say_again; else : > "$ASKED"; give_back "$ASKED"; [[ -n "$WAS_HELD" ]] || ASK_NOW=1; fi
                                 echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
                                 log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                             else
@@ -37001,6 +37008,17 @@ def disks_of(dev: str) -> frozenset:
     return _DISKS_OF[dev]
 
 
+def nothing_there(d: str) -> bool:
+    """No such folder, or an empty one. (A backup folder right on the system disk, /mnt/backup say, has files in it: that one isn't
+    a drive that's away. One that can't be read counts as having some.)"""
+    try:
+        return not os.listdir(d)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+
+
 def copy_place(dest: str, source: str) -> str:
     """Where a backup copy lives, relative to its source: offsite · network · other-disk · same-disk."""
     d = (dest or "").strip()
@@ -37009,6 +37027,8 @@ def copy_place(dest: str, source: str) -> str:
     if not d.startswith(("/", "~")):
         return "offsite"
     d = os.path.expanduser(d)
+    if dest_not_mounted(d) and nothing_there(d):
+        return "other-disk"       # (a USB disk put away after the backup, as it should be: its folder is the system disk's meanwhile)
     src_dev, _m1, _t1 = _mount_of(source)
     dst_dev, _m2, typ = _mount_of(d)
     if typ in NETWORK_FS:

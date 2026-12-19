@@ -379,7 +379,7 @@ bm_sides_end() {   # (bm_run_end's) after every run, whatever it ended with: fal
         fi
         rm -f -- "$HOLD" "${STATUS_FILE%.last}.emptied"     # (no question for you: what it counted was an empty folder)
     fi
-    QUIET_ALERT=0
+    QUIET_ALERT=0; ASK_NOW=0
     (( EXIT_CODE == 0 || EXIT_CODE == 7 )) && EXIT_CODE=108
     log_msg "$SAY"
     echo "$SAY" >> "$RUN_LOG"
@@ -876,6 +876,9 @@ send_discord_error() {
     local SRC="$1" DST="$2" MODE="$3" CODE="$4" RUN_LOG="$5"
     local LAST_ERR HOST PAYLOAD
     local BM_GATE_KEY="$BM_GATE_KEY-$(printf '%s' "$DST" | md5sum | cut -c1-8)"   # (each destination its own)
+    # (a question for you, new or its reminder: it's sent also with "when it keeps failing: once". That rule dropped the weekly
+    # reminder, and a sync that waited for an answer stood still with one single word about it)
+    local BM_GATE_POLICY="$BM_GATE_POLICY"; [[ "${ASK_NOW:-0}" == 1 ]] && BM_GATE_POLICY=always
     LAST_ERR=$(bm_why "$RUN_LOG")
     # (files it couldn't read: said as that — "not allowed to read or write there" sounded like the destination —
     # with the 📄 list of which and why: written at every failed run, attached when the alert goes out)
@@ -1332,7 +1335,7 @@ sync_worker() {
         # LAST run only: cleared now, set again below if it still is (said once - not again on every check)
         # (one per destination: a job can mirror to several places at once)
         local WAS_HELD HOLD="${STATUS_FILE%.last}.held.${PAIR_HASH:0:12}"
-        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0
+        WAS_HELD="$(head -n 1 "$HOLD" 2>/dev/null)$(cat "${STATUS_FILE%.last}.emptied" 2>/dev/null)"; QUIET_ALERT=0; ASK_NOW=0
         rm -f "${STATUS_FILE%.last}.emptied" "$HOLD"
         # an approval (--allow-deletes N DEST) is for the destination you saw in the dialog - not the others
         local ALLOWED=0
@@ -1469,12 +1472,13 @@ sync_worker() {
             log_msg "WARNING: $1 of the $2 files in $DEST are replaced by this run - most of $SOURCE changed at once"
             bm_warn "✏️ Most files of a mirror changed at once" "Sync $JOB_ID: $1 of the $2 files in $DEST are being replaced, because most of $SOURCE changed since the last run. If that wasn't you (ransomware looks like this), pause the sync and open a few files. $( (( ${KEEP_DAYS:-0} > 0 )) && echo "The versions from before are kept in .backupmanager-kept for $KEEP_DAYS days." || echo "Keeping replaced files is switched off for this job.")"
         }
+        say_again() { if ask_again seen; then QUIET_ALERT=1; else ASK_NOW=1; fi; }     # (held for the same thing as before)
         hold() {   # hold "what" "message": nothing was changed; you decide in backupmanager
             printf '%s\n%s\n' "$1" "$DEST" > "$HOLD"; give_back "$HOLD"
             log_msg "ERROR: $2"
             echo "ERROR: $2" >> "$RUN_LOG"
             # (held again for the same reason: a reminder after some days, not one per run)
-            if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
+            if [[ "${WAS_HELD%% *}" == "${1%% *}" ]]; then say_again; else : > "$ASKED"; give_back "$ASKED"; [[ -n "$WAS_HELD" ]] || ASK_NOW=1; fi
             EXIT_CODE=7
         }
         # (rsync's exclude list, ONE for every look and run; kept copies + the shared-folder lock: never mirrored away)
@@ -1875,7 +1879,7 @@ sync_worker() {
                             elif [[ -n "$GONE" ]]; then
                                 printf '%s' "$GONE" > "${STATUS_FILE%.last}.emptied"; give_back "${STATUS_FILE%.last}.emptied"
                                 EXIT_CODE=7       # (held for your decision, like every hold: rclone's own code made it "failed - try again")
-                                if [[ "$WAS_HELD" == "$GONE" ]]; then ask_again seen && QUIET_ALERT=1; else : > "$ASKED"; give_back "$ASKED"; fi
+                                if [[ "$WAS_HELD" == "$GONE" ]]; then say_again; else : > "$ASKED"; give_back "$ASKED"; [[ -n "$WAS_HELD" ]] || ASK_NOW=1; fi
                                 echo "ERROR: everything in Path $GONE was deleted - waiting for you to decide in backupmanager (apply it on the other side, or bring the files back)" >> "$RUN_LOG"
                                 log_msg "ERROR: everything in Path $GONE ($( [[ $GONE == 1 ]] && echo "$SOURCE" || echo "$DEST" )) was deleted since the last sync - two-way sync doesn't copy a deletion of everything on its own (it could be a mistake, or a folder that was wiped). Nothing was changed. Open backupmanager to decide: delete them on the other side too (they're moved aside there, not destroyed), or bring them back."
                             else

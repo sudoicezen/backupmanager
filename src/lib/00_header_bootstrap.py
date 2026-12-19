@@ -470,14 +470,17 @@ def _bm_safe_content():
     act_re = re.compile(r"(?<!\\)\[(?=[^\[\]]*(?:@|\blink\b))")    # (anywhere in the tag: "[b @click=…]" too)
 
     # (and any other words in brackets are text: a folder "/srv/Photos [old]" was shown as "/srv/Photos" — also by the window that
-    # asks whether to delete it. Textual's own $colours and #codes stay)
+    # asks whether to delete it. A tag needs a real style word or one of Textual's own $colours: "Batman [#404]", "Sale [50%]",
+    # "x [$HOME]" and "Mix [auto]" are names too, and were cut short the same way)
+    solid_re = re.compile(r"(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)|"
+                          r"\$(?:text|primary|secondary|accent|success|warning|error|foreground|background|surface|panel|boost)(?:-[a-z0-9-]+)?")
     tag_re = re.compile(r"(?<!\\)\[([^\[\]]*)\]")
 
     def keep(m) -> str:
-        name = m.group(1).strip().lstrip("/").strip()
-        if (not name and m.group(1).strip() == "/") or name and all(
-                w in BM_TAG_WORDS or w == "auto" or w[0] in "$#" or
-                re.fullmatch(r"\d{1,3}%|(?:ansi_|bright_)\w+|(?:rgb|hsl)a?\([\d.,%]+\)", w) for w in name.split()):
+        words = m.group(1).strip().lstrip("/").split()
+        solid = [w for w in words if w in BM_TAG_WORDS or solid_re.fullmatch(w)]
+        if (not words and m.group(1).strip() == "/") or solid and all(
+                w in solid or w == "auto" or re.fullmatch(r"\d{1,3}%|#[0-9a-fA-F]{3,8}", w) for w in words):
             return m.group(0)
         return "\\" + m.group(0)
 

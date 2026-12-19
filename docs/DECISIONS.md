@@ -8,7 +8,6 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
-- [An installation guide, with only what we tested (decided 2026-12-18)](#an-installation-guide-with-only-what-we-tested-decided-2026-12-18)
 - [The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)](#the-stop-at-half-the-files-is-on-for-mirrors-from-before-too-and-says-so-decided-2026-12-18)
 - [A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)](#a-jobs-folders-live-in-plain-files-beside-its-script-never-in-its-text-decided-2026-12-18)
 - ["Copied" means arrived, also through a cloud mount (decided 2026-12-18)](#copied-means-arrived-also-through-a-cloud-mount-decided-2026-12-18)
@@ -125,18 +124,6 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
-
-## An installation guide, with only what we tested (decided 2026-12-18)
-
-`docs/INSTALLING.md` shows how to install Ubuntu, Debian, Fedora and Arch so that backups can be taken from snapshots. Whether that's
-possible is decided in the installer, and changing it later usually means wiping the disk.
-
-- Every way in it was installed in a virtual machine, unless it says what wasn't tested. The pictures are our own.
-- The disk is erased by each of these ways, so the guide says so first, and covers empty disks only.
-
-**Given up:** other systems, and sharing a disk with Windows. Untested steps that erase disks don't belong in a guide for beginners.
-
-**For existing users:** nothing changes.
 
 ## The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)
 

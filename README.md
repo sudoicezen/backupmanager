@@ -120,9 +120,6 @@ Already out: see the [changelog](#changelog).
 
 ## Quick start
 
-**Installing Linux soon?** One choice in the installer decides whether your backups can be taken from a snapshot later:
-[Installing Linux with backups in mind](docs/INSTALLING.md) (Ubuntu, Debian, Fedora, Arch, with pictures).
-
 ```bash
 curl -O https://raw.githubusercontent.com/sudoicezen/backupmanager/main/backupmanager.py
 chmod +x backupmanager.py

@@ -333,6 +333,30 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
             "[ \"$(" + restic_cmd + " --no-lock list locks 2>/dev/null)\" = \"$ids\" ] )")
 
 
+def restic_lock_wait_bash(restic_cmd: str = "restic", say: str = "log_line") -> str:
+    """bm_lock_wait: just before a backup. A clean-up or check that was cut off (power cut) leaves an exclusive lock: no
+    backup can be made until it's gone, and for its first ~6 minutes nobody can tell it from a live one
+    (RESTIC_LOCK_LEFT_PY). Waited for, at most 10 minutes: a live one goes by itself, a leftover is removed once it's
+    sure. (The backup's own --retry-lock only waits: it never removes the leftover, so that backup failed.) Any other
+    lock doesn't stand in a backup's way: no waiting."""
+    return ("bm_lock_wait() {\n"
+            "    local IDS ID X SAID=\"\" T=$((SECONDS + ${BM_LOCK_WAIT:-600}))\n"
+            "    while :; do\n"
+            f"        IDS=$({restic_cmd} --no-lock list locks 2>/dev/null); [ -n \"$IDS\" ] || return 0\n"
+            f"        if {restic_locks_left_bash(restic_cmd)}; then\n"
+            f"            X=$({restic_cmd} unlock 2>&1 | tail -n 3); {say} \"Stale locks left by a run that was stopped: $X\"\n"
+            "            return 0\n"
+            "        fi\n"
+            "        X=\"\"; for ID in $IDS; do\n"
+            f"            {restic_cmd} --no-lock cat lock \"$ID\" 2>/dev/null | grep -qE '\"exclusive\": *true' && X=1\n"
+            "        done\n"
+            "        [ -n \"$X\" ] && [ $SECONDS -lt $T ] || return 0\n"
+            f"        [ -n \"$SAID\" ] || {say} \"The repository is locked by a clean-up or a check (or by one that was cut off): waiting, up to 10 minutes\"\n"
+            "        SAID=1; sleep \"${BM_LOCK_POLL:-20}\"\n"
+            "    done\n"
+            "}")
+
+
 # restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about
 # 3 minutes (30 s × 6), not after Linux gives up (~15 minutes, VM test 2026-12-13) — like rsync's and borg's ssh here.
 # Only when this restic knows sftp.args (older ones would refuse the option) and no sftp.command / sftp.args is set.

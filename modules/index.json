@@ -67,8 +67,8 @@
   },
   "vmlab.py": {
    "id": "vmlab",
-   "version": 7,
-   "sha256": "ac02bb6a5620f06bd9244fa88d84caa1a0cf8493141e7ff3da40ebc6dd5515d1",
+   "version": 8,
+   "sha256": "6c2d610315240eefb9e7ad7e85bc000a66895270592c5c97d1b602994f6a4a52",
    "core_min": "2026.12.16.1",
    "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
   },

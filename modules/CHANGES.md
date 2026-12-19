@@ -90,6 +90,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Rehearsal (`vmlab`)
 
+- **8** (not released yet) — the restore command in the rehearsal's guide names the repository itself: `sudo -E` isn't known to newer Ubuntu's sudo.
 - **7** (not released yet) — the monthly rehearsal's timer survives a power cut right after it was made.
 - **6** (not released yet) — one rehearsal at a time; a container engine that doesn't answer is said; a list of stacks is never empty by mistake.
 - **5** (not released yet) — the rehearsal: fixes from the review of 2026-12-16.

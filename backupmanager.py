@@ -4675,6 +4675,7 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
         for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
     done | sort -u
 }}
+{restic_lock_wait_bash('restic "${FLAGS[@]}"', "echo")}
 {BR_LEFT_OUT_BASH}
 bm_same_place() {{   # PATH::REAL… — each folder still resolves to where it did when the plan was saved
     local P R
@@ -4777,6 +4778,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
+    bm_lock_wait
     DLOG="$RES.d$BM_D"
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)
@@ -19166,6 +19168,7 @@ restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of th
 bm_locks_ours_and_old() {{   # every lock there is a leftover made on this computer (RESTIC_LOCK_LEFT_PY)
     {restic_locks_left_bash('restic')}
 }}
+{restic_lock_wait_bash()}
 
 
 bm_repo_id() {{   # the repository's own id (restic cat config): the same however its address is written
@@ -19409,9 +19412,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # Only when EVERY lock there was made by this computer and is left over: from before this boot, its process gone,
     # or over 30 minutes old (a run still going renews its lock every 5); never another computer's. (Checked per lock,
     # not "no restic runs here": after a boot every timer starts at once, and that check skipped the clean-up.)
-    if bm_locks_ours_and_old; then
-        UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
-    fi
+    # (a clean-up cut off a moment ago: its lock is waited for, then removed)
+    bm_lock_wait
     # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
     # one's own history with the copy's rules; restic's repository id tells, however the address is written)
     # (…or the same as another copy destination of this run: their rules would thin each other's copies)
@@ -40572,6 +40574,30 @@ def restic_locks_left_bash(restic_cmd: str = "restic") -> str:
             "printf '%s' \"$j\" | python3 -I -c " + shlex.quote(RESTIC_LOCK_LEFT_PY) + " || exit 1; done; "
             # (once more right before the unlock: a lock taken meanwhile — another run starting — means no unlock)
             "[ \"$(" + restic_cmd + " --no-lock list locks 2>/dev/null)\" = \"$ids\" ] )")
+
+
+def restic_lock_wait_bash(restic_cmd: str = "restic", say: str = "log_line") -> str:
+    """bm_lock_wait: just before a backup. A clean-up or check that was cut off (power cut) leaves an exclusive lock: no
+    backup can be made until it's gone, and for its first ~6 minutes nobody can tell it from a live one
+    (RESTIC_LOCK_LEFT_PY). Waited for, at most 10 minutes: a live one goes by itself, a leftover is removed once it's
+    sure. (The backup's own --retry-lock only waits: it never removes the leftover, so that backup failed.) Any other
+    lock doesn't stand in a backup's way: no waiting."""
+    return ("bm_lock_wait() {\n"
+            "    local IDS ID X SAID=\"\" T=$((SECONDS + ${BM_LOCK_WAIT:-600}))\n"
+            "    while :; do\n"
+            f"        IDS=$({restic_cmd} --no-lock list locks 2>/dev/null); [ -n \"$IDS\" ] || return 0\n"
+            f"        if {restic_locks_left_bash(restic_cmd)}; then\n"
+            f"            X=$({restic_cmd} unlock 2>&1 | tail -n 3); {say} \"Stale locks left by a run that was stopped: $X\"\n"
+            "            return 0\n"
+            "        fi\n"
+            "        X=\"\"; for ID in $IDS; do\n"
+            f"            {restic_cmd} --no-lock cat lock \"$ID\" 2>/dev/null | grep -qE '\"exclusive\": *true' && X=1\n"
+            "        done\n"
+            "        [ -n \"$X\" ] && [ $SECONDS -lt $T ] || return 0\n"
+            f"        [ -n \"$SAID\" ] || {say} \"The repository is locked by a clean-up or a check (or by one that was cut off): waiting, up to 10 minutes\"\n"
+            "        SAID=1; sleep \"${BM_LOCK_POLL:-20}\"\n"
+            "    done\n"
+            "}")
 
 
 # restic over SFTP: ssh keepalive, so a network that drops without closing the connection is noticed in about

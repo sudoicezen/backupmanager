@@ -1166,6 +1166,7 @@ restic() {{ command restic "${{BM_KA[@]}}" "$@"; }}   # (every restic call of th
 bm_locks_ours_and_old() {{   # every lock there is a leftover made on this computer (RESTIC_LOCK_LEFT_PY)
     {restic_locks_left_bash('restic')}
 }}
+{restic_lock_wait_bash()}
 
 
 bm_repo_id() {{   # the repository's own id (restic cat config): the same however its address is written
@@ -1409,9 +1410,8 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     # Only when EVERY lock there was made by this computer and is left over: from before this boot, its process gone,
     # or over 30 minutes old (a run still going renews its lock every 5); never another computer's. (Checked per lock,
     # not "no restic runs here": after a boot every timer starts at once, and that check skipped the clean-up.)
-    if bm_locks_ours_and_old; then
-        UL=$(restic unlock 2>&1); [[ "$UL" == *"removed "[1-9]* ]] && log_line "Stale locks left by a run that was stopped: $UL"
-    fi
+    # (a clean-up cut off a moment ago: its lock is waited for, then removed)
+    bm_lock_wait
     # (a copy into the SAME repository — one written two ways, /x and local:/x: its retention would then thin the first
     # one's own history with the copy's rules; restic's repository id tells, however the address is written)
     # (…or the same as another copy destination of this run: their rules would thin each other's copies)

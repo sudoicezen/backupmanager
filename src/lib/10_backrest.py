@@ -687,6 +687,7 @@ bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / 
         for S in "$@"; do S="${{S%/}}"; [[ "$M" == "$S"/* ]] && printf '%s\n' "$M"; done
     done | sort -u
 }}
+{restic_lock_wait_bash('restic "${FLAGS[@]}"', "echo")}
 {BR_LEFT_OUT_BASH}
 bm_same_place() {{   # PATH::REAL… — each folder still resolves to where it did when the plan was saved
     local P R
@@ -789,6 +790,7 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
         echo "⏸ $WHERE: switched off, skipped" >> "$RES"; exit 4
     fi
 {stale_unlock_bash(str(unlock_flag_path("backrest", job)), 'restic "${FLAGS[@]}"', "    ")}
+    bm_lock_wait
     DLOG="$RES.d$BM_D"
     # (continue from the plan's newest snapshot: with a folder added, restic's own pick — same folders — finds none
     # and would read everything again; this way only the new folder is read)

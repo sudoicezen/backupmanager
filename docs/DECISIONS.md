@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A backup waits for a clean-up that was cut off, and then removes its lock (decided 2026-12-19)](#a-backup-waits-for-a-clean-up-that-was-cut-off-and-then-removes-its-lock-decided-2026-12-19)
 - [The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)](#the-stop-at-half-the-files-is-on-for-mirrors-from-before-too-and-says-so-decided-2026-12-18)
 - [A job's folders live in plain files beside its script, never in its text (decided 2026-12-18)](#a-jobs-folders-live-in-plain-files-beside-its-script-never-in-its-text-decided-2026-12-18)
 - ["Copied" means arrived, also through a cloud mount (decided 2026-12-18)](#copied-means-arrived-also-through-a-cloud-mount-decided-2026-12-18)
@@ -124,6 +125,18 @@ Planned for the next release. Found by pulling and swapping drives in a test com
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A backup waits for a clean-up that was cut off, and then removes its lock (decided 2026-12-19)
+
+When the power goes while old restic snapshots are being cleared out (or during a check), the repository stays locked in the strict way: no
+backup can be made there. For its first six minutes nobody can tell such a lock from one in use, so it isn't touched. A job then waited ten
+minutes and failed; a Backrest plan failed at once. Now both look before the backup (`bm_lock_wait`): they wait at most ten minutes, a lock in
+use goes by itself, and a leftover is removed as soon as it's certain. The rules for what counts as a leftover (`RESTIC_LOCK_LEFT_PY`) stay as
+they were. Not chosen: removing a lock from before this start of the computer at once — another computer with the same name may share the
+repository. Other locks don't stand in a backup's way and aren't waited for.
+
+**For existing users:** the job files are written again with the update (settings format 44). Your services that a job stops first stay stopped
+while it waits, only after such a cut.
 
 ## The stop at half the files is on for mirrors from before too, and says so (decided 2026-12-18)
 

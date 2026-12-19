@@ -837,7 +837,7 @@ def cmd_prepare():
         lines += ["", f"  {src['label']} — restore point {src.get('short_id', '')} from {src.get('time', '')[:16]}",
                   f"    export RESTIC_REPOSITORY=rest:http://127.0.0.1:{8900 + si}/",
                   "    restic --no-lock snapshots                 # asks for the password",
-                  f"    sudo -E restic --no-lock restore {src.get('short_id', 'latest')} --target /dr/scratch/{si} "
+                  f"    sudo restic -r rest:http://127.0.0.1:{8900 + si}/ --no-lock restore {src.get('short_id', 'latest')} --target /dr/scratch/{si} "
                   + " ".join("--include " + q(literal(p)) for it in items[:6] for p in (it.get("files_only") or [it["path"]])[:3])
                   + (" …" if len(items) > 6 else "")]
     lines += ["", "When you're done, log out (exit): everything is then started and checked, and the report says how it",

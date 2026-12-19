@@ -17,7 +17,7 @@
       "notes": ""
     },
     "vmlab": {
-      "version": 7,
+      "version": 8,
       "core_min": "2026.12.10.254",
       "notes": "the monthly rehearsal's timer survives a power cut right after it was made"
     },

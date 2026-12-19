@@ -567,6 +567,15 @@ bm_twoway() {   # bm_twoway [flags]: a two-way run of this pair (BM_RAN=1: one r
 }
 bm_lastrun() { tail -n +"${BM_SEG:-1}" "$RUN_LOG" 2>/dev/null; }
 bm_glob_literal() { printf '%s' "$1" | sed 's/[][*?{}\\]/\\&/g'; }   # a path as a filter pattern meaning only itself
+bm_rclone_name() {   # a filter as rclone has to be given it: it matches a control character (a TAB) by its stand-in (U+2409)
+    local S="$1" I C R
+    [[ "$S" == *[[:cntrl:]]* ]] || { printf '%s' "$S"; return; }
+    for I in {1..31}; do
+        printf -v C '%b' "\\0$(printf '%03o' "$I")"; printf -v R '%b' "\\0342\\0220\\0$(printf '%03o' $((128 + I)))"
+        S="${S//"$C"/"$R"}"
+    done
+    printf '%s' "${S//$'\x7f'/$'\xe2\x90\xa1'}"
+}
 DISCORD_WEBHOOK=@@WEBHOOK@@   # read from the Discord channel's private file
 LOG_DIR="@@LOG_DIR@@"
 LOCK_DIR="@@LOCK_DIR@@"
@@ -1280,7 +1289,7 @@ sync_worker() {
             [[ "$NS" == /* ]] || continue
             while IFS= read -r NM; do
                 [[ -n "$NM" ]] || continue
-                NETX+=(--exclude "$(bm_glob_literal "${NM#"${NS%/}"}")/**")   # (named under the folder as given)
+                NETX+=(--exclude "$(bm_rclone_name "$(bm_glob_literal "${NM#"${NS%/}"}")")/**")   # (named under the folder as given)
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
             done < <(bm_net_mounts "$NS")
         done
@@ -3299,7 +3308,7 @@ def own_run_excludes(job: dict) -> list[str]:
         for d in _own_run_dirs(job):
             p = os.path.realpath(str(d))
             if p.startswith(root.rstrip("/") + "/"):
-                out.append("/" + _glob_literal(os.path.relpath(p, root)) + "/**")
+                out.append("/" + rclone_filter_name(_glob_literal(os.path.relpath(p, root))) + "/**")
     return list(dict.fromkeys(out))
 
 
@@ -3307,6 +3316,16 @@ def own_run_excludes(job: dict) -> list[str]:
 def _glob_literal(name: str) -> str:
     """A name as an rclone filter that means only itself ([ ] { } * ? \\ are pattern characters there)."""
     return re.sub(r"([\[\]{}*?\\])", r"\\\1", name)
+
+
+# rclone shows a control character in a name as a stand-in (a TAB as ␉), and matches its filters against that: a filter
+# with the TAB itself matches nothing, so the folder was copied all the same (measured with rclone 1.76: all of them)
+_RCLONE_CTRL = {**{c: 0x2400 + c for c in range(1, 32)}, 127: 0x2421}
+
+
+def rclone_filter_name(pat: str) -> str:
+    """A filter as rclone has to be given it: control characters as rclone's stand-ins."""
+    return pat.translate(_RCLONE_CTRL)
 
 
 def _brace_expand(pat: str) -> list[str]:
@@ -3317,13 +3336,14 @@ def _brace_expand(pat: str) -> list[str]:
     return [y for alt in m.group(1).split(",") for y in _brace_expand(pat[:m.start()] + alt + pat[m.end():])]
 
 
-def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
+def skip_patterns(job: dict, tool: str | None = None, names_on_disk: bool = False) -> list[str]:
     """The job's "Skip these" lines as filter patterns for its tool. A line is a name or a path in the synced folder
     ("node_modules", "/Videos/raw", "Photos [old]"), or a pattern ("*.iso", "*.{iso,img}"); "  # why" after it is a
     note. Each means the files and the folders it matches, with everything in them; a leading / means from the top.
     Only * and ? make a line a pattern — a name like "Photos [old]" or "{draft}" is that name (it used to be read as
     a pattern that matched nothing, so a mirror deleted it on the other side). rclone: the name's [ ] { } escaped;
-    rsync: [ ] escaped (its backslashes count only in a line with a wildcard), {a,b} written out (rsync has none)."""
+    rsync: [ ] escaped (its backslashes count only in a line with a wildcard), {a,b} written out (rsync has none).
+    names_on_disk: names as they are on the disk, for the watcher (see rclone_filter_name)."""
     tool = tool or ("rsync" if job.get("tool") == "rsync" else "rclone")   # ("fnmatch": for Python's own matching)
     out = []
     for line in job.get("skip") or []:
@@ -3343,6 +3363,8 @@ def skip_patterns(job: dict, tool: str | None = None) -> list[str]:
         else:
             lit = _glob_literal(pat)
         out += [lit, lit + "/**"]
+    if tool == "rclone" and not names_on_disk:
+        out = [rclone_filter_name(p) for p in out]
     return list(dict.fromkeys(out))
 
 
@@ -3571,7 +3593,7 @@ def watch_exclude_regex(job: dict) -> str:
                 if not any((r + "/").startswith(f"{d}/") for r in roots)]
     dirs = "|".join(dict.fromkeys(ere(str(x).rstrip("/")) for x in own))
     skips = []
-    for pat in skip_patterns(job):
+    for pat in skip_patterns(job, names_on_disk=True):
         body = pat[:-3] if pat.endswith("/**") else pat
         if not body or any(c in body for c in "[{\\"):
             continue

@@ -775,3 +775,43 @@ def test_a_full_disk_waits_in_the_run_that_sees_the_jump(tmp_path, monkeypatch, 
     off.write_text("400")
     s.run()
     assert "the date jumped" in s.log() and today.exists(), s.out
+
+
+@pytest.mark.parametrize("mode", ["oneway", "copy", "bisync"])
+def test_a_skipped_name_with_a_tab_is_really_left_out(tmp_path, monkeypatch, mode):
+    """rclone matches a TAB in a name by a stand-in (␉): a skip line with the TAB itself matched nothing, so the folder was
+    copied all the same — and what the other side had under that name was deleted by a mirror."""
+    _needs("rclone")
+    tab = "my\tprivate"
+    s = Sync(tmp_path, monkeypatch, mode, files=5, skip=[tab, "*\t.log"])
+    (s.a / tab).mkdir()
+    (s.a / tab / "secret").write_text("stays here")
+    (s.a / "x\t.log").write_text("stays here")
+    (s.a / "d0" / "with\ttab").write_text("goes along")      # (a name with a TAB that isn't skipped)
+    if mode == "oneway":
+        (s.b / tab).mkdir()
+        (s.b / tab / "only-here").write_text("not the mirror's business")
+    assert s.run() == 0, s.log()[-2000:]
+    assert not (s.b / tab / "secret").exists() and not (s.b / "x\t.log").exists()
+    assert (s.b / "d0" / "with\ttab").read_text() == "goes along"
+    if mode == "oneway":
+        assert (s.b / tab / "only-here").exists()
+
+
+def test_the_watcher_knows_the_name_as_it_is_on_the_disk(tmp_path):
+    """The watcher (inotifywait) sees the TAB itself, never rclone's stand-in."""
+    rx = BM.watch_exclude_regex({"id": "w", "source": str(tmp_path), "dest": "far:x", "mode": "oneway", "skip": ["my\tprivate"]})
+    assert "my\tprivate" in rx and "␉" not in rx
+    # (rsync takes names as they are)
+    assert "my\tprivate" in BM.skip_patterns({"skip": ["my\tprivate"], "tool": "rsync"})
+
+
+@pytest.mark.parametrize("locale", ["C", "C.UTF-8"])
+def test_the_name_rclone_goes_by_is_the_same_in_bash_and_python(locale):
+    """A drive mounted inside the folder is found and left out by the script itself (bm_rclone_name)."""
+    src = BM.render_sync_script({"syncs": []}, {"id": "n", "source": "/a", "dest": "/b", "mode": "oneway", "trigger": "manual"})
+    fn = re.search(r"^bm_rclone_name\(\) \{.*?^\}$", src, re.M | re.S).group(0)
+    for name in ["plain name", "Müsik ␉ \\[x\\]", "a\tb", "".join(map(chr, [*range(1, 10), *range(11, 32), 127])) + "é\t"]:
+        got = subprocess.run(["bash", "-c", fn + '\nbm_rclone_name "$1"', "_", name], capture_output=True,
+                             env={"PATH": os.environ["PATH"], "LC_ALL": locale}, check=True).stdout.decode()
+        assert got == BM.rclone_filter_name(name)

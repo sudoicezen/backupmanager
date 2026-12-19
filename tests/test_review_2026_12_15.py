@@ -1651,6 +1651,31 @@ def test_ui_find_backups_on_a_remote_before_its_page_was_opened():
     asyncio.run(go())
 
 
+def test_ui_find_backups_on_a_remote_waits_for_a_slow_computer():
+    """The same on a slow computer: the list is filled a second later, and the remote is still the one chosen."""
+    import asyncio
+
+    async def go():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause(0.5)
+            app.remotes_list = [{"name": "nas:", "type": "sftp"}]
+            app._table_row = lambda t, rows: rows[0] if rows else None
+            run_waiters, slow = app._run_mount_waiters, [True]
+            app._run_mount_waiters = lambda: None if slow[0] else run_waiters()
+            app._find_backups_on_selected_remote()
+            await pilot.pause(1.2)
+            slow[0] = False
+            app._run_mount_waiters()
+            await pilot.pause(0.3)
+            assert app.query_one("#disc-remote", BM.Select).value == "nas:"
+            assert "nas:" in str(app.query_one("#disc-path", BM.Input).placeholder)
+            app._refresh_discovery_remotes()        # a later refresh keeps the choice
+            await pilot.pause(0.3)
+            assert app.query_one("#disc-remote", BM.Select).value == "nas:"
+    asyncio.run(go())
+
+
 def _in_app(check, size=(100, 30)):
     import asyncio
 

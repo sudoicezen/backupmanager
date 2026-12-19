@@ -5719,7 +5719,8 @@ async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
         before = len(app.state.get("syncs", []))
         app._save_sync_job({**res, "dest": "sea:Docs2", "label": "docs2"}, None)
         await pilot.pause(0.3)
-        assert not isinstance(app.screen, bm.ActionMenuModal)
+        # (the last sync's "who should hear about it" may still be open on a slow computer: not a question about trust)
+        assert not (isinstance(app.screen, bm.ActionMenuModal) and "own server" in app.screen.title_text)
         await pilot.pause(0.5)
         await close_popups(app, pilot)
         assert len(app.state.get("syncs", [])) > before

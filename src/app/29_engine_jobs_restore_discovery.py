@@ -554,8 +554,13 @@
             with self.prevent(Select.Changed):
                 cur = sel.value
                 sel.set_options(opts)
-                if not sel_empty(cur) and cur in [v for _, v in opts]:
-                    sel.value = cur
+                pick, self._disc_pick = getattr(self, "_disc_pick", ""), ""     # (a remote chosen on another page)
+                for want in (pick, "" if sel_empty(cur) else cur):
+                    if want and want in [v for _, v in opts]:
+                        sel.value = want
+                        break
+            if pick and sel.value == pick:
+                self._on_discovery_source_changed(pick)
             self._update_discovery_target()
         self._when_mounted(sel, fill)      # (the Find Backups page may not be built yet)
 
@@ -625,19 +630,11 @@
             self.set_status("Select a remote row first.")
             return
         self._switch_to_view("view-discover")
-        self._refresh_discovery_remotes()  # make sure this remote is in the Source list
-        sel = self.query_one("#disc-remote", Select)
-
-        def choose() -> None:       # (once its list is filled: on a page never opened before, the app ended here)
-            with self.prevent(Select.Changed):
-                if r["name"] in [x["name"] for x in self.remotes_list]:
-                    sel.value = r["name"]
-            self._on_discovery_source_changed(r["name"])
         self.query_one("#disc-path", Input).value = ""
-        if sel.is_mounted:
-            choose()
-        else:
-            self.set_timer(0.5, choose)
+        # Chosen by the same step that fills the list, however late that comes: choosing after a fixed wait ended the app
+        # on a slow computer, where the list was still empty.
+        self._disc_pick = r["name"]
+        self._refresh_discovery_remotes()
         # Runs after the view switch's own focus change, so the Browse button ends up focused.
         self.call_after_refresh(lambda: self.query_one("#btn-disc-browse", Button).focus())
         self.set_status(

@@ -104,13 +104,13 @@ def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
         # (a repository shared by several jobs: this job's folders only — unless none of them is in it: an imported one)
         mine = [it for it in items if (it.get("source") or {}).get("path", "").rstrip("/") in
                 {s.rstrip("/") for s in ctx.get("sources") or []}]
-        for it in mine or items:
+        for it in sorted(mine or items, key=lambda x: snap_epoch(x.get("startTime", "")), reverse=True):
             src = it.get("source") or {}
             root = (it.get("rootEntry") or {})
-            snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": it.get("startTime", ""),
+            snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": local_stamp(it.get("startTime", "")),
                           "hostname": src.get("host", ""), "paths": [src.get("path", "/")], "tags": [],
                           "size": ((root.get("summ") or {}).get("size")), "root": root.get("obj", "")})
-        return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
+        return snaps, ""
     if kind == "tar":
         res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True, errors="replace",
                              env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)

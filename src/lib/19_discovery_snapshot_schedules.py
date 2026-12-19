@@ -248,6 +248,10 @@ def discover_backups(
     if proc.returncode != 0 and not stdout:
         return [], (stderr or "rclone lsf failed").strip().splitlines()[-1]
 
+    # (what it could list is shown, and that the rest couldn't be read is said: never "found 1" as if that were everything)
+    unread = ("" if proc.returncode == 0 else "not everything could be read, so a backup may be missing from this list: "
+              + (stderr.strip().splitlines() or [f"rclone ended with {proc.returncode}"])[-1])
+
     files_by_dir: dict[str, set[str]] = {}
     keys_parents: set[str] = set()
     for line in stdout.splitlines():
@@ -323,7 +327,7 @@ def discover_backups(
                 "detail": f"{foreign_tars} other tar archive(s) (naming not from backupmanager — restore manually)",
                 "import": None,
             })
-    return findings, ""
+    return findings, unread
 
 
 def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:

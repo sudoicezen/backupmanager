@@ -22074,7 +22074,7 @@ def format_kopia_listing(raw: str) -> tuple[str, str]:
         src = it.get("source") or {}
         size = ((it.get("rootEntry") or {}).get("summ") or {}).get("size")
         size_s = _format_bytes(float(size)) if isinstance(size, (int, float)) else "-"
-        lines.append(f"{obj}  {it.get('startTime', '')[:19]}  {src.get('userName', '')}@{src.get('host', '')}:{src.get('path', '')}  {size_s}")
+        lines.append(f"{obj}  {local_stamp(it.get('startTime', ''))[:19]}  {src.get('userName', '')}@{src.get('host', '')}:{src.get('path', '')}  {size_s}")
         newest = obj
     return "\n".join(lines) or "No snapshots in this repository yet.", newest
 
@@ -24722,6 +24722,10 @@ def discover_backups(
     if proc.returncode != 0 and not stdout:
         return [], (stderr or "rclone lsf failed").strip().splitlines()[-1]
 
+    # (what it could list is shown, and that the rest couldn't be read is said: never "found 1" as if that were everything)
+    unread = ("" if proc.returncode == 0 else "not everything could be read, so a backup may be missing from this list: "
+              + (stderr.strip().splitlines() or [f"rclone ended with {proc.returncode}"])[-1])
+
     files_by_dir: dict[str, set[str]] = {}
     keys_parents: set[str] = set()
     for line in stdout.splitlines():
@@ -24797,7 +24801,7 @@ def discover_backups(
                 "detail": f"{foreign_tars} other tar archive(s) (naming not from backupmanager — restore manually)",
                 "import": None,
             })
-    return findings, ""
+    return findings, unread
 
 
 def scan_clonezilla_location(loc: str) -> tuple[list[dict], str]:
@@ -40224,6 +40228,13 @@ def snap_epoch(s: str) -> float:
     except ValueError:
         return 0.0
 
+def local_stamp(s: str) -> str:
+    """A snapshot's time as this computer's clock says it ("2026-12-16T15:48:00-06:00"): Kopia gives UTC, so the backup made at 15:48
+    was offered as 21:48, and one from after a mistake looked like one from before. As it is when it can't be read."""
+    t = snap_epoch(s)
+    return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else str(s or "")
+
+
 def restic_selinux_skip() -> list[str]:
     """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
     the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""
@@ -42699,13 +42710,13 @@ def _snap_list_read(ctx: dict) -> tuple[list[dict] | None, str]:
         # (a repository shared by several jobs: this job's folders only — unless none of them is in it: an imported one)
         mine = [it for it in items if (it.get("source") or {}).get("path", "").rstrip("/") in
                 {s.rstrip("/") for s in ctx.get("sources") or []}]
-        for it in mine or items:
+        for it in sorted(mine or items, key=lambda x: snap_epoch(x.get("startTime", "")), reverse=True):
             src = it.get("source") or {}
             root = (it.get("rootEntry") or {})
-            snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": it.get("startTime", ""),
+            snaps.append({"id": it.get("id", ""), "short_id": it.get("id", "")[:10], "time": local_stamp(it.get("startTime", "")),
                           "hostname": src.get("host", ""), "paths": [src.get("path", "/")], "tags": [],
                           "size": ((root.get("summ") or {}).get("size")), "root": root.get("obj", "")})
-        return sorted(snaps, key=lambda x: x["time"], reverse=True), ""
+        return snaps, ""
     if kind == "tar":
         res = subprocess.run([ctx["script"], "--list"], capture_output=True, text=True, errors="replace",
                              env={**_ctx_env(ctx), "REPO_INDEX": str(ctx.get("repo_index", 1))}, timeout=600)
@@ -58275,7 +58286,7 @@ class BackupManagerApp(App):
             # (jobs made after that backup: their scripts and timers went on running while the app didn't know them any more)
             kept = cfgbak_keep_newer_jobs(self.state, before)
             if kept:
-                rep["skipped_enable"].append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
+                rep.setdefault("notes", []).append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
             save_state(self.state)
             self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
@@ -58307,15 +58318,15 @@ class BackupManagerApp(App):
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
             if off:
-                rep["skipped_enable"].append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
+                rep.setdefault("notes", []).append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
-                rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
-                                             "to reinstall it (needs sudo)")
+                rep.setdefault("root_left", []).append("root-scheduled sync jobs: open each one with Edit and Save "
+                                                       "to reinstall it (needs sudo)")
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
                     self.state.get("replications") or self.state.get("backrest_jobs") or self.state.get("snapshot_jobs"):
-                rep["skipped_enable"].append("jobs root runs (replication, Backrest plans, root-scheduled syncs, "
-                                             "snapshots): 🩺 Setup Doctor › 🔄 Rewrite All Job Files (needs sudo) "
-                                             "puts back root's own copies of their keys and the 📮 alert outbox")
+                rep.setdefault("root_left", []).append("jobs root runs (replication, Backrest plans, root-scheduled syncs, "
+                                                       "snapshots): 🩺 Setup Doctor › 🔄 Rewrite All Job Files (needs sudo) "
+                                                       "puts back root's own copies of their keys and the 📮 alert outbox")
             save_state(self.state)
         self.refresh_all()
         self.refresh_cfgbak_page()
@@ -58337,6 +58348,9 @@ class BackupManagerApp(App):
             lines += ["", "▶️ Turned back on:"] + [f"   {x}" for x in rep["enabled"]]
         if rep["skipped_enable"]:
             lines += ["", "⏸️ Not turned on yet (missing tool):"] + [f"   {x}" for x in rep["skipped_enable"]]
+        for title, key in (("ℹ️ Jobs on this computer", "notes"), ("🔐 Still to do for the jobs root runs", "root_left")):
+            if rep.get(key):
+                lines += ["", f"{title}:"] + [f"   {x}" for x in rep[key]]
         if rep["enable_failed"]:
             lines += ["", "⚠️ Couldn't turn on:"] + [f"   {x}" for x in rep["enable_failed"]]
         rebuilt = getattr(self, "_cfgbak_rebuilt", []) if "app" in cats else []
@@ -59104,7 +59118,7 @@ class BackupManagerApp(App):
             "btn-cfgbak-prune": self._cfgbak_prune_folder,
             "btn-cfgbak-kit": self._cfgbak_kit,
             "btn-cfgbak-sched-add": lambda: self._cfgbak_sched_form(None),
-            "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(self._cfgbak_sched_selected()),
+            "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(j) if (j := self._cfgbak_sched_selected()) else None,
             "btn-cfgbak-sched-run": self._cfgbak_sched_run,
             "btn-cfgbak-sched-log": self._cfgbak_sched_log,
             "btn-cfgbak-sched-prune": self._cfgbak_sched_prune,
@@ -73953,7 +73967,7 @@ class BackupManagerApp(App):
             return
         msg = f"🔎 Found {len(results)} backup location(s) in {elapsed}."
         if errors:
-            msg += f" Errors: {'; '.join(errors)[:120]}"
+            msg += f" ⚠️ Not complete: {'; '.join(errors)[:200]}"
         self.set_status(msg + (" Select one and click 'Import Selected'." if results else ""))
 
     def _render_discovery_rows(self, errors: list[str] | None = None, cancel=None) -> None:
@@ -73970,6 +73984,8 @@ class BackupManagerApp(App):
         t.clear()
         for r in results:
             t.add_row(r["tool"], r["location"], r["detail"], "✅ Yes" if r.get("import") else "—")
+        if results and errors:
+            t.add_row("⚠️", "Not everything could be read", "; ".join(errors), "")
         if not results:
             was_cancelled = cancel is not None and cancel.is_set()
             hidden = len(getattr(self, "discovery_all", [])) - len(results)

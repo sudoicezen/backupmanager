@@ -501,7 +501,7 @@
             # (jobs made after that backup: their scripts and timers went on running while the app didn't know them any more)
             kept = cfgbak_keep_newer_jobs(self.state, before)
             if kept:
-                rep["skipped_enable"].append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
+                rep.setdefault("notes", []).append("kept, because they aren't in that backup (remove the ones you don't want): " + ", ".join(kept))
             save_state(self.state)
             self.set_timer(3.0, lambda: self._settings_format_check(after_restore=True))
             # Crontab lines aren't files we can restore, so re-create every sync job's trigger.
@@ -533,15 +533,15 @@
                 elif j.get("trigger") in ("realtime", "cron-user") and not j.get("paused"):
                     rep["enabled"].append(f"sync job {j['id']} ({SYNC_TRIGGER_SHORT[j['trigger']]})")
             if off:
-                rep["skipped_enable"].append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
+                rep.setdefault("notes", []).append("paused, as you chose not to turn things on (Enter on it › ▶ Resume): " + ", ".join(off))
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])):
-                rep["skipped_enable"].append("root-scheduled sync jobs: open each one with Edit and Save "
-                                             "to reinstall it (needs sudo)")
+                rep.setdefault("root_left", []).append("root-scheduled sync jobs: open each one with Edit and Save "
+                                                       "to reinstall it (needs sudo)")
             if any(j.get("trigger") == "cron-root" for j in self.state.get("syncs", [])) or \
                     self.state.get("replications") or self.state.get("backrest_jobs") or self.state.get("snapshot_jobs"):
-                rep["skipped_enable"].append("jobs root runs (replication, Backrest plans, root-scheduled syncs, "
-                                             "snapshots): 🩺 Setup Doctor › 🔄 Rewrite All Job Files (needs sudo) "
-                                             "puts back root's own copies of their keys and the 📮 alert outbox")
+                rep.setdefault("root_left", []).append("jobs root runs (replication, Backrest plans, root-scheduled syncs, "
+                                                       "snapshots): 🩺 Setup Doctor › 🔄 Rewrite All Job Files (needs sudo) "
+                                                       "puts back root's own copies of their keys and the 📮 alert outbox")
             save_state(self.state)
         self.refresh_all()
         self.refresh_cfgbak_page()
@@ -563,6 +563,9 @@
             lines += ["", "▶️ Turned back on:"] + [f"   {x}" for x in rep["enabled"]]
         if rep["skipped_enable"]:
             lines += ["", "⏸️ Not turned on yet (missing tool):"] + [f"   {x}" for x in rep["skipped_enable"]]
+        for title, key in (("ℹ️ Jobs on this computer", "notes"), ("🔐 Still to do for the jobs root runs", "root_left")):
+            if rep.get(key):
+                lines += ["", f"{title}:"] + [f"   {x}" for x in rep[key]]
         if rep["enable_failed"]:
             lines += ["", "⚠️ Couldn't turn on:"] + [f"   {x}" for x in rep["enable_failed"]]
         rebuilt = getattr(self, "_cfgbak_rebuilt", []) if "app" in cats else []
@@ -1330,7 +1333,7 @@
             "btn-cfgbak-prune": self._cfgbak_prune_folder,
             "btn-cfgbak-kit": self._cfgbak_kit,
             "btn-cfgbak-sched-add": lambda: self._cfgbak_sched_form(None),
-            "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(self._cfgbak_sched_selected()),
+            "btn-cfgbak-sched-edit": lambda: self._cfgbak_sched_form(j) if (j := self._cfgbak_sched_selected()) else None,
             "btn-cfgbak-sched-run": self._cfgbak_sched_run,
             "btn-cfgbak-sched-log": self._cfgbak_sched_log,
             "btn-cfgbak-sched-prune": self._cfgbak_sched_prune,

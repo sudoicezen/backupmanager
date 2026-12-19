@@ -750,7 +750,7 @@
             return
         msg = f"🔎 Found {len(results)} backup location(s) in {elapsed}."
         if errors:
-            msg += f" Errors: {'; '.join(errors)[:120]}"
+            msg += f" ⚠️ Not complete: {'; '.join(errors)[:200]}"
         self.set_status(msg + (" Select one and click 'Import Selected'." if results else ""))
 
     def _render_discovery_rows(self, errors: list[str] | None = None, cancel=None) -> None:
@@ -767,6 +767,8 @@
         t.clear()
         for r in results:
             t.add_row(r["tool"], r["location"], r["detail"], "✅ Yes" if r.get("import") else "—")
+        if results and errors:
+            t.add_row("⚠️", "Not everything could be read", "; ".join(errors), "")
         if not results:
             was_cancelled = cancel is not None and cancel.is_set()
             hidden = len(getattr(self, "discovery_all", [])) - len(results)

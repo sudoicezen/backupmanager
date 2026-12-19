@@ -19,6 +19,13 @@ def snap_epoch(s: str) -> float:
     except ValueError:
         return 0.0
 
+def local_stamp(s: str) -> str:
+    """A snapshot's time as this computer's clock says it ("2026-12-16T15:48:00-06:00"): Kopia gives UTC, so the backup made at 15:48
+    was offered as 21:48, and one from after a mistake looked like one from before. As it is when it can't be read."""
+    t = snap_epoch(s)
+    return datetime.fromtimestamp(t).astimezone().isoformat(timespec="seconds") if t else str(s or "")
+
+
 def restic_selinux_skip() -> list[str]:
     """A test restore into a scratch folder under SELinux: restic can't set a file's SELinux label there, and fails
     the whole restore over it (the files came back fine) — so a drill would say ❌ for nothing. Left out (restic 0.17+)."""

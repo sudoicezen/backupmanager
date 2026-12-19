@@ -1731,7 +1731,7 @@ def format_kopia_listing(raw: str) -> tuple[str, str]:
         src = it.get("source") or {}
         size = ((it.get("rootEntry") or {}).get("summ") or {}).get("size")
         size_s = _format_bytes(float(size)) if isinstance(size, (int, float)) else "-"
-        lines.append(f"{obj}  {it.get('startTime', '')[:19]}  {src.get('userName', '')}@{src.get('host', '')}:{src.get('path', '')}  {size_s}")
+        lines.append(f"{obj}  {local_stamp(it.get('startTime', ''))[:19]}  {src.get('userName', '')}@{src.get('host', '')}:{src.get('path', '')}  {size_s}")
         newest = obj
     return "\n".join(lines) or "No snapshots in this repository yet.", newest
 

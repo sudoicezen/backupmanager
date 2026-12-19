@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import load_bm, needs_root_owned_system, write_sync_script
+from conftest import load_bm, needs_root_owned_system, write_state, write_sync_script
 
 BM = load_bm()
 
@@ -3989,6 +3989,8 @@ def test_back_up_config_now_is_pressed(tmp_path):
     from textual.widgets import Button, Input
 
     async def go():
+        if "plugins_enabled" not in BM.load_state():      # (a first start's 🚀 Guided Setup window would open on top of the form)
+            write_state(BM)
         app = BM.BackupManagerApp()
         async with app.run_test(size=(140, 60)) as pilot:
             await pilot.pause(1)

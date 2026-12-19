@@ -5,9 +5,9 @@ class EscModal(ModalScreen):
     CANCEL_IDS = ("cancel", "close", "cp-cancel", "rd-close", "ns-close", "lm-cancel")
 
     def _esc_values(self) -> list:
-        # (the folder lists are text areas; a job's steps are kept beside the form)
+        # (the folder lists are text areas; a job's steps and its ⚙️ Advanced choices are kept beside the form)
         return [w.value for w in self.query("Input, Select, Checkbox")] + [w.text for w in self.query(TextArea)] + \
-            [json.dumps(getattr(self, "draft", None), default=str)]
+            [json.dumps([getattr(self, "draft", None), getattr(self, "adv", None)], default=str)]
 
     def on_mount(self) -> None:      # (what was in it when it opened; a window's own on_mount runs as well)
         self._esc_start = self._esc_values()      # (at once: what's typed before the first refresh still counts)

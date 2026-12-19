@@ -292,13 +292,7 @@ def backup_anomalies(state: dict) -> list[dict]:
     for kind, j in health_jobs(state):
         if j.get("health_off"):
             continue
-        log_dir, slug = _job_logs(kind, j)
-        try:
-            pat = re.compile(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d")
-            logs = sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if pat.match(p.name)),
-                          key=lambda p: p.stat().st_mtime)[-16:]
-        except OSError:
-            continue
+        logs = job_log_files(kind, j, 16)[::-1]      # (oldest first; one dated in the future isn't "the last run")
         runs = []
         for lp in logs:
             try:
@@ -452,7 +446,7 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
                      else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
             pw = (pws.get(full) or pws.get(repo)) if include_pw else None
             at = shlex.quote(shown)    # (a folder like "/mnt/My Passport" must survive being pasted)
-            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote(what.split(', ')[0])} "
+            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote((job_sources(j) or [''])[0])} "
                    "--target ~/Recovered" if tool == "restic" and kind == "restic" else
                    f"{tool} -r {at} snapshots\n{tool} -r {at} restore ID-FROM-THE-LIST --target ~/Recovered"
                    if tool == "restic" else f"borg list {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"

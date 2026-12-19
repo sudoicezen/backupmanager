@@ -189,7 +189,7 @@
                 ind = len(line) - len(line.lstrip())
                 if bad_at is not None and line.strip() and ind <= bad_at:
                     bad_at = None
-                if re.match(r"\s*(raidz|draid|cache|logs|spares|special|dedup)", line):
+                if re.match(r"\s*(raidz\d|draid\d|(?:cache|logs|spares|special|dedup)\s*$)", line):
                     bad_at = ind
                 m = re.match(r"\s+(/dev/\S+)\s+(\S+)", line)
                 if m and bad_at is None:

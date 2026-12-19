@@ -4618,6 +4618,13 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
         if bad:
             return False, f"Not written: root runs this sync, and {bad}."
     changed = sync_place_changes(state, job)
+    same = lambda j: {k: v for k, v in j.items() if k != "paused"}  # noqa: E731
+    if changed and job.get("paused") and old and not old.get("paused") and same(old) == same(job):
+        # (only a pause: nothing may refuse that. Its script stays as it is, with the old places: ▶ Sync now goes on refusing)
+        notes = teardown_sync_job(old, keep_trigger="manual", keep_script=sync_script_path(state, job))
+        if root_teardown_failed(notes):
+            return False, "Root's schedule for it couldn't be taken down, so it isn't paused:\n" + "\n".join(notes)
+        return True, "; ".join(["⏸ paused. Its folders lead somewhere else than when it was last saved, so look at them before you resume it"] + notes)
     if changed and job.get("id") not in SYNC_PLACES_OK:
         # (root would read whatever is there now: never recorded without you looking first)
         return False, ("Not written: this root sync's folders lead somewhere else than when it was last saved —\n  "

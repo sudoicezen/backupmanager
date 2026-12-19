@@ -1292,14 +1292,14 @@ def limit_alerts(state: dict) -> None:
     for r in limit_rows(state):
         lv = limit_level(r)
         if lv > int(told.get(r["place"], 0)):
-            errs = send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
+            send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
                                + f" — {r['place']} ({host})",
                                limit_text([r]) + "\n\nThis is the limit you set in backupmanager (🛟 Recovery "
                                "Scorecard › 💾 When Do the Destinations Fill Up?). Backups keep running: raise the "
                                "limit, keep fewer old versions, or move a backup elsewhere.",
                                ok=False, source="Storage limit", report=(rep := {}))
-            if not rep.get("sent") and [e for e in errs or [] if not str(e).startswith("desktop:")]:
-                continue        # (not sent — the network down after a boot: tried again tomorrow)
+            if not rep.get("sent"):
+                continue        # (nobody got it — no network after a boot, nobody logged in, no service set up yet: tried again tomorrow)
             told[r["place"]] = lv
         elif lv == 0 and r["pct"] < 85:
             told[r["place"]] = 0

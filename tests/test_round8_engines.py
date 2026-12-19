@@ -147,7 +147,7 @@ def test_tar_never_makes_an_empty_archive_of_the_root(world):
     (bin_dir / "tar").chmod(0o755)
     script.write_text(t.replace(cut, "WERE=(\"${SOURCE_DIRS[@]}\"); SOURCE_DIRS=(/)\n" + cut).replace(end, "\nSOURCE_DIRS=(\"${WERE[@]}\")" + end))
     r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=120,
-                       env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"})
+                       env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "BM_RETRY_WAIT": "0"})
     assert r.returncode == 1 and "can't back up / itself" in r.stdout, r.stdout[-2000:]
     assert not [p for p in dest.iterdir() if ".tar" in p.name]
 

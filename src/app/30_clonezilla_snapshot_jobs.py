@@ -792,15 +792,6 @@
                 if nj:
                     self.set_timer(2.0, lambda: self._crypt_offer_backup("tar", nj))
 
-        why = ssh_policy_problem([repo])
-        if why:
-            self._result("SSH key required", False, why)
-            self._open_backup_job_modal(engine, existing=existing, notice=why)
-            return
-        if not needs_pass:
-            save(False, False)
-            return
-
         password = self._probe_password(
             v.get("rawpass", ""),
             v.get("passfile", ""),
@@ -808,22 +799,31 @@
             str(RESTIC_SECRETS_DIR / f"{engine}-{name}.pass"),
         )
 
-        def reopen(notice: str) -> None:
+        def reopen(notice: str, imported: bool = True) -> None:
             job_like = {
                 "name": name, "sources": list(v.get("source") or []),
                 "source": (list(v.get("source") or []) or [""])[0], "repo": v.get("repo", ""),
                 "schedule": v.get("sched-custom") or "manual", "excludes": v.get("excludes", ""),
                 "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
-                "password_file": v.get("passfile", ""), "import_existing": True,
+                "password_file": v.get("passfile", ""), "import_existing": imported,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
                 "keep_extra": bool(v.get("keep_extra")),     # (the box came back unticked, and the job was saved without it)
                 "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
+                **(v.get("adv") or {}),       # (⚙️ Advanced, as chosen)
             }
             for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
                 if k in v:
                     job_like[k] = v[k]
             self._open_backup_job_modal(engine, existing=existing, prefill=job_like, notice=notice)
             self.set_status("⚠️ " + notice)
+
+        why = ssh_policy_problem([repo])
+        if why:
+            reopen(why, bool(v.get("import")))      # (with everything as typed)
+            return
+        if not needs_pass:
+            save(False, False)
+            return
 
         # (a job that was renamed or merged keeps its archives' old name)
         self._check_repo_then(engine, eng["label"], repo, password, encrypt, bool(v.get("import")), save, reopen,

@@ -571,6 +571,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     return 1 if tot_bad or none else 0
 
 
+DRILL_BUSY = "in use by another run for half an hour, so not tested"
 REPO_BUSY_RE = re.compile(r"already locked|Failed to create/acquire the lock", re.I)
 
 
@@ -585,7 +586,7 @@ def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str
             log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
         if n < waits:
             time.sleep(60)
-    ctx["why"] = "in use by another run for half an hour, so not tested"
+    ctx["why"] = DRILL_BUSY
     return None, err
 
 
@@ -594,7 +595,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
-        return 0, 0, 1
+        return 0, 0, 0 if snaps is None and ctx.get("why") == DRILL_BUSY else 1      # (in use: not tested, and not a failed restore)
     if err:
         log(f"⚠️ {err}")
     snap = snaps[0]
@@ -825,7 +826,7 @@ def no_room(td, size, out=""):
 
 
 def one(d):
-    cmd = d["cmd"]
+    cmd, busy = d["cmd"], ""
     for n in range(31):   # (in use — a check or a clean-up holds it: waited for, half an hour at most; not a failed restore)
         rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
         if rc == 0 or "already locked" not in (out or ""):
@@ -833,7 +834,7 @@ def one(d):
         if n == 0:
             log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
         if n == 30:
-            d["why"] = "in use by another run for half an hour, so not tested"
+            d["why"] = busy = "in use by another run for half an hour, so not tested"
         else:
             time.sleep(60)
     try:
@@ -842,7 +843,7 @@ def one(d):
         snaps = None
     if not snaps:
         log("❌ Couldn't list the backups: " + ((out or "").strip()[-300:] if snaps is None else "none found"))
-        return 0, 0, 1
+        return 0, 0, 0 if busy else 1      # (in use: not tested, and not a failed restore)
     snap = max(snaps, key=lambda x: x.get("time", ""))
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     rc, out = run(cmd + ["ls", "--json", snap["id"]])

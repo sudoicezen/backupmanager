@@ -15682,6 +15682,13 @@ def _apply_sync_job_now(state: dict, job: dict, old: dict | None) -> tuple[bool,
         if bad:
             return False, f"Not written: root runs this sync, and {bad}."
     changed = sync_place_changes(state, job)
+    same = lambda j: {k: v for k, v in j.items() if k != "paused"}  # noqa: E731
+    if changed and job.get("paused") and old and not old.get("paused") and same(old) == same(job):
+        # (only a pause: nothing may refuse that. Its script stays as it is, with the old places: ▶ Sync now goes on refusing)
+        notes = teardown_sync_job(old, keep_trigger="manual", keep_script=sync_script_path(state, job))
+        if root_teardown_failed(notes):
+            return False, "Root's schedule for it couldn't be taken down, so it isn't paused:\n" + "\n".join(notes)
+        return True, "; ".join(["⏸ paused. Its folders lead somewhere else than when it was last saved, so look at them before you resume it"] + notes)
     if changed and job.get("id") not in SYNC_PLACES_OK:
         # (root would read whatever is there now: never recorded without you looking first)
         return False, ("Not written: this root sync's folders lead somewhere else than when it was last saved —\n  "
@@ -31345,9 +31352,9 @@ class EscModal(ModalScreen):
     CANCEL_IDS = ("cancel", "close", "cp-cancel", "rd-close", "ns-close", "lm-cancel")
 
     def _esc_values(self) -> list:
-        # (the folder lists are text areas; a job's steps are kept beside the form)
+        # (the folder lists are text areas; a job's steps and its ⚙️ Advanced choices are kept beside the form)
         return [w.value for w in self.query("Input, Select, Checkbox")] + [w.text for w in self.query(TextArea)] + \
-            [json.dumps(getattr(self, "draft", None), default=str)]
+            [json.dumps([getattr(self, "draft", None), getattr(self, "adv", None)], default=str)]
 
     def on_mount(self) -> None:      # (what was in it when it opened; a window's own on_mount runs as well)
         self._esc_start = self._esc_values()      # (at once: what's typed before the first refresh still counts)
@@ -36344,6 +36351,16 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             fetch(req)
         report["sent"] += 1
 
+    def without_report(e: Exception) -> bool:
+        """Is the text worth sending alone? Yes when the server refused the report, hung up in the middle of it (too big: that came
+        back as a broken pipe, not as its answer), or it took longer than the time limit (several MB over a slow line: no try ever
+        got through, and a warning that came twice is better than none). Anything else isn't tried twice."""
+        import ssl
+        if isinstance(e, urllib.error.HTTPError):
+            return 400 <= e.code < 500
+        why = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e
+        return isinstance(why, (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError, TimeoutError))
+
     def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
         return only is None or ch in only
 
@@ -36355,7 +36372,12 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                 source, detail))
             if att:
                 body, ctype = _multipart({"payload_json": pl}, [("files[0]", att[0], att[1], "text/plain")])
-                post(hook, body, {"Content-Type": ctype})
+                try:
+                    post(hook, body, {"Content-Type": ctype})
+                except Exception as e:
+                    if not without_report(e):
+                        raise
+                    post(hook, pl.encode(), {"Content-Type": "application/json"})
             else:
                 post(hook, pl.encode(), {"Content-Type": "application/json"})
         except Exception as e:
@@ -36375,12 +36397,7 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                     post(cfg["ntfy_url"], att[1], {**h, "Filename": att[0], "Message": "=?UTF-8?B?" + base64.b64encode(
                         body[:2000].decode("utf-8", "ignore").encode()).decode() + "?="})
                 except Exception as e:
-                    # (or it hung up in the middle of a report that's too big for it: that came back as a broken pipe, not as
-                    # its answer, and no try ever got through)
-                    import ssl
-                    hung_up = isinstance(e if isinstance(e, ConnectionError) else getattr(e, "reason", None),
-                                         (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError))
-                    if not hung_up and not (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500):
+                    if not without_report(e):
                         raise
                     post(cfg["ntfy_url"], body, h)
             else:
@@ -38734,14 +38751,14 @@ def limit_alerts(state: dict) -> None:
     for r in limit_rows(state):
         lv = limit_level(r)
         if lv > int(told.get(r["place"], 0)):
-            errs = send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
+            send_notifications(state, ("❌ Over your storage limit" if lv == 3 else "⚠️ Near your storage limit")
                                + f" — {r['place']} ({host})",
                                limit_text([r]) + "\n\nThis is the limit you set in backupmanager (🛟 Recovery "
                                "Scorecard › 💾 When Do the Destinations Fill Up?). Backups keep running: raise the "
                                "limit, keep fewer old versions, or move a backup elsewhere.",
                                ok=False, source="Storage limit", report=(rep := {}))
-            if not rep.get("sent") and [e for e in errs or [] if not str(e).startswith("desktop:")]:
-                continue        # (not sent — the network down after a boot: tried again tomorrow)
+            if not rep.get("sent"):
+                continue        # (nobody got it — no network after a boot, nobody logged in, no service set up yet: tried again tomorrow)
             told[r["place"]] = lv
         elif lv == 0 and r["pct"] < 85:
             told[r["place"]] = 0
@@ -38989,7 +39006,9 @@ def install_health_timer(state: dict) -> tuple[bool, str]:
         f"[Service]\nType=oneshot\nTimeoutStartSec=2h\nExecStart={py} {CFGBAK_JOB_BIN} --health-alerts\n", None)
     timer = SYSTEMD_USER_DIR / f"{HEALTH_UNIT}.timer"
     if cfg.get("stale_alerts") or cfg.get("digest") or cfg.get("monthly") or cfg.get("prometheus") or \
-            any((state.get("dest_limits") or {}).values()):
+            any((state.get("dest_limits") or {}).values()) or \
+            any(isinstance(j, dict) and j.get("trigger") == "realtime" and not j.get("paused") and adv_value(j, "remind_days")
+                for j in state.get("syncs") or []):      # (the reminders of a real-time sync that waits for you come from this check)
         put_file(timer, "[Unit]\nDescription=Daily backupmanager health check\n\n[Timer]\nOnCalendar=*-*-* 09:07:00\n"
                          "Persistent=true\n\n[Install]\nWantedBy=timers.target\n", None)
         run_systemctl_user("daemon-reload")
@@ -39295,13 +39314,7 @@ def backup_anomalies(state: dict) -> list[dict]:
     for kind, j in health_jobs(state):
         if j.get("health_off"):
             continue
-        log_dir, slug = _job_logs(kind, j)
-        try:
-            pat = re.compile(rf"^{re.escape(slug)}-\d{{4}}-\d\d-\d\d")
-            logs = sorted((p for p in Path(log_dir).glob(f"{slug}-*.log") if pat.match(p.name)),
-                          key=lambda p: p.stat().st_mtime)[-16:]
-        except OSError:
-            continue
+        logs = job_log_files(kind, j, 16)[::-1]      # (oldest first; one dated in the future isn't "the last run")
         runs = []
         for lp in logs:
             try:
@@ -39455,7 +39468,7 @@ def emergency_kit_html(state: dict, picks: list[tuple[str, dict]], person: str, 
                      else "a disk: plug it in" if repo.startswith(("/", "~")) else "a server / cloud — you need its login")
             pw = (pws.get(full) or pws.get(repo)) if include_pw else None
             at = shlex.quote(shown)    # (a folder like "/mnt/My Passport" must survive being pasted)
-            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote(what.split(', ')[0])} "
+            cmd = (f"{tool} -r {at} snapshots\n{tool} -r {at} restore latest --path {shlex.quote((job_sources(j) or [''])[0])} "
                    "--target ~/Recovered" if tool == "restic" and kind == "restic" else
                    f"{tool} -r {at} snapshots\n{tool} -r {at} restore ID-FROM-THE-LIST --target ~/Recovered"
                    if tool == "restic" else f"borg list {at}\nmkdir -p ~/Recovered && cd ~/Recovered\n"
@@ -40861,6 +40874,7 @@ def run_restore_drill(kind: str, name: str, n_files: int = 20, max_mb: int = 200
     return 1 if tot_bad or none else 0
 
 
+DRILL_BUSY = "in use by another run for half an hour, so not tested"
 REPO_BUSY_RE = re.compile(r"already locked|Failed to create/acquire the lock", re.I)
 
 
@@ -40875,7 +40889,7 @@ def _drill_list(ctx: dict, log, waits: int = 30) -> tuple[list[dict] | None, str
             log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
         if n < waits:
             time.sleep(60)
-    ctx["why"] = "in use by another run for half an hour, so not tested"
+    ctx["why"] = DRILL_BUSY
     return None, err
 
 
@@ -40884,7 +40898,7 @@ def _drill_one(ctx: dict, n_files: int, max_mb: int, log) -> tuple[int, int, int
     snaps, err = _drill_list(ctx, log)
     if not snaps:
         log(f"❌ Couldn't list the backups: {(err or no_snaps_why(ctx)).strip()[-300:]}")
-        return 0, 0, 1
+        return 0, 0, 0 if snaps is None and ctx.get("why") == DRILL_BUSY else 1      # (in use: not tested, and not a failed restore)
     if err:
         log(f"⚠️ {err}")
     snap = snaps[0]
@@ -41115,7 +41129,7 @@ def no_room(td, size, out=""):
 
 
 def one(d):
-    cmd = d["cmd"]
+    cmd, busy = d["cmd"], ""
     for n in range(31):   # (in use — a check or a clean-up holds it: waited for, half an hour at most; not a failed restore)
         rc, out = run(cmd + ["snapshots", "--json", *d["filter"]], 600)
         if rc == 0 or "already locked" not in (out or ""):
@@ -41123,7 +41137,7 @@ def one(d):
         if n == 0:
             log("⏳ The repository is in use (a check or a clean-up) — waiting for it…")
         if n == 30:
-            d["why"] = "in use by another run for half an hour, so not tested"
+            d["why"] = busy = "in use by another run for half an hour, so not tested"
         else:
             time.sleep(60)
     try:
@@ -41132,7 +41146,7 @@ def one(d):
         snaps = None
     if not snaps:
         log("❌ Couldn't list the backups: " + ((out or "").strip()[-300:] if snaps is None else "none found"))
-        return 0, 0, 1
+        return 0, 0, 0 if busy else 1      # (in use: not tested, and not a failed restore)
     snap = max(snaps, key=lambda x: x.get("time", ""))
     log(f"Newest backup: {snap.get('short_id', '')} from {snap.get('time', '')[:16].replace('T', ' ')}")
     rc, out = run(cmd + ["ls", "--json", snap["id"]])
@@ -55798,7 +55812,8 @@ class BackupManagerApp(App):
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
-        self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
+        pause = not old.get("paused")
+        self._result(("⏸ Paused" if ok else "⏸ Pause") if pause else ("▶ Resumed" if ok else "▶ Resume"), ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
                       f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
@@ -56372,6 +56387,8 @@ class BackupManagerApp(App):
         old = self.active_jobs or []
         pid = old[prev_row]["pid"] if prev_row is not None and 0 <= prev_row < len(old) else None
         self.active_jobs = jobs
+        if pid and pid not in [j["pid"] for j in jobs]:      # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
+            self._active_ended = (pid, time.monotonic())
         ajt.clear()
 
         if not self.active_jobs:
@@ -62717,8 +62734,8 @@ class BackupManagerApp(App):
                 if ok and any(st.get("type") == "quiesce" for st in job.get("pre_steps") or []):
                     out2 = self._quiesce_script_update(kind, job)
                     if out2:
-                        out = f"{out} {out2}"
-                self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+                        msg = f"{msg or out} {out2}"
+                self.set_status("✅ " + (msg or out) if ok else "❌ " + " — ".join(x for x in (msg, out) if x))
             if reopen:
                 self._presteps_dialog(kind, job, draft_cb)
 
@@ -70989,7 +71006,7 @@ class BackupManagerApp(App):
                 ind = len(line) - len(line.lstrip())
                 if bad_at is not None and line.strip() and ind <= bad_at:
                     bad_at = None
-                if re.match(r"\s*(raidz|draid|cache|logs|spares|special|dedup)", line):
+                if re.match(r"\s*(raidz\d|draid\d|(?:cache|logs|spares|special|dedup)\s*$)", line):
                     bad_at = ind
                 m = re.match(r"\s+(/dev/\S+)\s+(\S+)", line)
                 if m and bad_at is None:
@@ -74988,15 +75005,6 @@ class BackupManagerApp(App):
                 if nj:
                     self.set_timer(2.0, lambda: self._crypt_offer_backup("tar", nj))
 
-        why = ssh_policy_problem([repo])
-        if why:
-            self._result("SSH key required", False, why)
-            self._open_backup_job_modal(engine, existing=existing, notice=why)
-            return
-        if not needs_pass:
-            save(False, False)
-            return
-
         password = self._probe_password(
             v.get("rawpass", ""),
             v.get("passfile", ""),
@@ -75004,22 +75012,31 @@ class BackupManagerApp(App):
             str(RESTIC_SECRETS_DIR / f"{engine}-{name}.pass"),
         )
 
-        def reopen(notice: str) -> None:
+        def reopen(notice: str, imported: bool = True) -> None:
             job_like = {
                 "name": name, "sources": list(v.get("source") or []),
                 "source": (list(v.get("source") or []) or [""])[0], "repo": v.get("repo", ""),
                 "schedule": v.get("sched-custom") or "manual", "excludes": v.get("excludes", ""),
                 "pre_steps": v.get("pre_steps") or [], "pre_strict": bool(v.get("pre_strict")),
-                "password_file": v.get("passfile", ""), "import_existing": True,
+                "password_file": v.get("passfile", ""), "import_existing": imported,
                 "compression": v.get("compression", "zstd"), "encrypt": encrypt,
                 "keep_extra": bool(v.get("keep_extra")),     # (the box came back unticked, and the job was saved without it)
                 "limits": {"auto_unlock": bool(v.get("auto_unlock"))},
+                **(v.get("adv") or {}),       # (⚙️ Advanced, as chosen)
             }
             for k in ("keep_daily", "keep_weekly", "keep_monthly", "keep_yearly", "keep_last"):
                 if k in v:
                     job_like[k] = v[k]
             self._open_backup_job_modal(engine, existing=existing, prefill=job_like, notice=notice)
             self.set_status("⚠️ " + notice)
+
+        why = ssh_policy_problem([repo])
+        if why:
+            reopen(why, bool(v.get("import")))      # (with everything as typed)
+            return
+        if not needs_pass:
+            save(False, False)
+            return
 
         # (a job that was renamed or merged keeps its archives' old name)
         self._check_repo_then(engine, eng["label"], repo, password, encrypt, bool(v.get("import")), save, reopen,
@@ -78086,6 +78103,11 @@ class BackupManagerApp(App):
             ajt = self.query_one("#active-jobs-table", DataTable)
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
+                return True
+            gone, at = getattr(self, "_active_ended", (0, 0.0))
+            self._active_ended = (0, 0.0)
+            if gone and time.monotonic() - at < 15:
+                self.set_status(f"The sync you had chosen (PID {gone}) just ended by itself, so nothing was stopped. Choose another one to stop it.")
                 return True
             if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
                 target_job = self.active_jobs[ajt.cursor_row]

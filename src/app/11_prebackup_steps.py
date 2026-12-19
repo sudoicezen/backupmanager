@@ -338,8 +338,8 @@
                 if ok and any(st.get("type") == "quiesce" for st in job.get("pre_steps") or []):
                     out2 = self._quiesce_script_update(kind, job)
                     if out2:
-                        out = f"{out} {out2}"
-                self.set_status(("✅ " if ok else "❌ ") + (msg or out))
+                        msg = f"{msg or out} {out2}"
+                self.set_status("✅ " + (msg or out) if ok else "❌ " + " — ".join(x for x in (msg, out) if x))
             if reopen:
                 self._presteps_dialog(kind, job, draft_cb)
 

@@ -58,7 +58,7 @@ def test_limit_alerts_told_once_per_step(tmp_path, monkeypatch):
     st["restic_jobs"][1]["repo"] = "b2:my-bucket:docs"
     st["dest_limits"] = {"b2:my-bucket": 1000 * 10 ** 9}
     sent = []
-    monkeypatch.setattr(BM, "send_notifications", lambda state, title, text, **k: sent.append(title) or [])
+    monkeypatch.setattr(BM, "send_notifications", lambda state, title, text, report, **k: report.update(sent=1) or sent.append(title) or [])
     BM.limit_alerts(st)
     BM.limit_alerts(st)
     assert len(sent) == 1 and "Near your storage limit" in sent[0]
@@ -173,8 +173,8 @@ def test_review_fixes_for_limits(tmp_path, monkeypatch):
     BM.limit_alerts(st)
     BM.limit_alerts(st)
     assert len(tries) == 2 and not st["limit_alerted"].get("b2:shared")    # (not sent: tried again)
-    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: tries.append(1) or ["desktop: no session"])
-    BM.limit_alerts(st)
+    monkeypatch.setattr(BM, "send_notifications", lambda *a, **k: tries.append(1) or k["report"].update(sent=1) or ["desktop: no session"])
+    BM.limit_alerts(st)      # (one service has it: told)
     BM.limit_alerts(st)
     assert len(tries) == 3 and st["limit_alerted"]["b2:shared"] == 3
 

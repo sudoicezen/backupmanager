@@ -262,6 +262,16 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
             fetch(req)
         report["sent"] += 1
 
+    def without_report(e: Exception) -> bool:
+        """Is the text worth sending alone? Yes when the server refused the report, hung up in the middle of it (too big: that came
+        back as a broken pipe, not as its answer), or it took longer than the time limit (several MB over a slow line: no try ever
+        got through, and a warning that came twice is better than none). Anything else isn't tried twice."""
+        import ssl
+        if isinstance(e, urllib.error.HTTPError):
+            return 400 <= e.code < 500
+        why = getattr(e, "reason", None) if isinstance(e, urllib.error.URLError) else e
+        return isinstance(why, (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError, TimeoutError))
+
     def want(ch: str) -> bool:   # (only: a note tried again — just the services it didn't reach before)
         return only is None or ch in only
 
@@ -273,7 +283,12 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                 source, detail))
             if att:
                 body, ctype = _multipart({"payload_json": pl}, [("files[0]", att[0], att[1], "text/plain")])
-                post(hook, body, {"Content-Type": ctype})
+                try:
+                    post(hook, body, {"Content-Type": ctype})
+                except Exception as e:
+                    if not without_report(e):
+                        raise
+                    post(hook, pl.encode(), {"Content-Type": "application/json"})
             else:
                 post(hook, pl.encode(), {"Content-Type": "application/json"})
         except Exception as e:
@@ -293,12 +308,7 @@ def _send_notifications(state: dict, title: str, text: str, ok: bool = False, di
                     post(cfg["ntfy_url"], att[1], {**h, "Filename": att[0], "Message": "=?UTF-8?B?" + base64.b64encode(
                         body[:2000].decode("utf-8", "ignore").encode()).decode() + "?="})
                 except Exception as e:
-                    # (or it hung up in the middle of a report that's too big for it: that came back as a broken pipe, not as
-                    # its answer, and no try ever got through)
-                    import ssl
-                    hung_up = isinstance(e if isinstance(e, ConnectionError) else getattr(e, "reason", None),
-                                         (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError))
-                    if not hung_up and not (isinstance(e, urllib.error.HTTPError) and 400 <= e.code < 500):
+                    if not without_report(e):
                         raise
                     post(cfg["ntfy_url"], body, h)
             else:

@@ -1707,6 +1707,11 @@
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
                 return True
+            gone, at = getattr(self, "_active_ended", (0, 0.0))
+            self._active_ended = (0, 0.0)
+            if gone and time.monotonic() - at < 15:
+                self.set_status(f"The sync you had chosen (PID {gone}) just ended by itself, so nothing was stopped. Choose another one to stop it.")
+                return True
             if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
                 target_job = self.active_jobs[ajt.cursor_row]
                 self.stop_jobs_worker([target_job])

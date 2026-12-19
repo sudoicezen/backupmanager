@@ -432,7 +432,8 @@
             log_activity("Sync", f"{'Paused' if job.get('paused') else 'Resumed'} sync job "
                          f"{job.get('label') or job['id']}", msg)
         self.refresh_all()
-        self._result("⏸ Paused" if job.get("paused") else "▶ Resumed", ok,
+        pause = not old.get("paused")
+        self._result(("⏸ Paused" if ok else "⏸ Pause") if pause else ("▶ Resumed" if ok else "▶ Resume"), ok,
                      (f"'{job.get('label') or job['id']}' is paused: it runs only when you start it (▶ Sync now). "
                       "Its settings are kept — Resume brings its watcher / schedule back." if job.get("paused") else
                       f"'{job.get('label') or job['id']}' runs again as set up.") if ok else msg)
@@ -1006,6 +1007,8 @@
         old = self.active_jobs or []
         pid = old[prev_row]["pid"] if prev_row is not None and 0 <= prev_row < len(old) else None
         self.active_jobs = jobs
+        if pid and pid not in [j["pid"] for j in jobs]:      # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
+            self._active_ended = (pid, time.monotonic())
         ajt.clear()
 
         if not self.active_jobs:

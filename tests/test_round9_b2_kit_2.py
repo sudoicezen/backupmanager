@@ -277,7 +277,7 @@ def test_the_app_knows_the_restore_script_was_cut_off(tmp_path, monkeypatch):
                 app.state["restic_jobs"] = [{"name": "x", "source": str(docs), "repo": "/r"}]
                 app._settings_format_check()       # (would write the job files, and turn their timers on)
                 app.state["backrest_jobs"] = [{"name": "p", "plan_id": "p", "uri": "/r", "paths": [str(docs)], "maps": []}]
-                assert await app._run_backup_with_progress("run", ["false"], {}, tmp_path, "x", False, job_key="br:p") == (1, "busy")
+                assert await app._run_backup_with_progress("run", ["false"], {}, tmp_path, "x", False, job_key="br:p") == (1, "refused")
                 app.state.update(restic_jobs=[], backrest_jobs=[])
             return said
         said = asyncio.run(go())

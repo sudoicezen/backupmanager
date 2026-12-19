@@ -177,7 +177,7 @@ def test_a_full_dvd_is_no_full_disk():
     """r2-alerts-core-5"""
     src = Path(BM.__file__).read_text()
     assert src.count("-x overlay -x efivarfs -x iso9660 -x udf -x erofs") >= 2
-    res = subprocess.run("df --output=pcent,target -x tmpfs -x efivarfs -x iso9660 -x udf -x erofs /", shell=True, capture_output=True, text=True)
+    res = subprocess.run("df --output=pcent,target -x iso9660 -x udf -x erofs /", shell=True, capture_output=True, text=True)
     assert res.returncode == 0 and "/" in res.stdout
 
 

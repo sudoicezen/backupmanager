@@ -9821,7 +9821,7 @@ def test_root_one_way_sync_from_a_snapshot_script():
     assert "bm_view_start bm-view-sync-" in on and on.count("$VIEWRUN rsync") == 5
     # (every rclone that copies, mirrors or moves for a one-way run goes through it - whatever their number)
     import re
-    runs = re.findall(r'(\$VIEWRUN )?rclone (?:"\$MODE"|sync "\$SOURCE"|copy "\$SOURCE"|move "\$K")', on)
+    runs = re.findall(r'(\$VIEWRUN )?rclone (?:"\$MODE"|sync "\$SOURCE"|copy "\$SOURCE"|(?:move|copy) "\$\{A\[@\]\}")', on)
     assert len(runs) >= 3 and all(runs), runs
     # (review of .217: the emptied-source check reads the same snapshot as the copy — an app started again right after
     # the snapshot could write one file live and slip past it)

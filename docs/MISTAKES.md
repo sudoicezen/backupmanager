@@ -18,6 +18,7 @@ Ids are findings in the reviews of December 2026.
 | A warning that never ends, or comes when nothing is wrong | two-way syncs held after a change of time zone | for each warning: what ends it? what harmless thing sets it off? |
 | A test leaves a setting in the worker's shared home folder; a later test there trips on it | a webhook left pointing at a stopped server: a sync test waited minutes on curl's retries, and "who should hear" wasn't asked (alerts looked set up) | put back what you change in the home folder (`finally`); a test that depends on a setting starts from a clean one |
 | Tested only with the newest version of a tool | putting an old version back after a failed sync: right with rclone 1.76, refused by the 1.60 that Ubuntu 24.04 ships | run the whole suite in the copy of GitHub's system (its tools are the distribution's own) with every batch, not just before the release |
+| The restore script changed in `src/`, not its copy in `tools/` | the whole suite failed an hour later on a one-second comparison | change both (`tools/backupmanager-restore.sh`), then `pytest -k restore_kit_embedded` before any long run |
 | Found, noted, not fixed, found again | ST-16, ST-18, LA-18, RN-27 | every finding ends as fixed, decided against with the reason, or on the open list |
 
 ## Before a fix

@@ -355,6 +355,14 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.20.3
+
+**Saving a one-way sync could close the app.** Before it's saved, you're shown what it would copy and delete. With small folders that look
+was sometimes over before its window had opened, and then the whole app stopped. Nothing was copied or deleted, but the sync wasn't
+saved either. If that happened to you, set it up again.
+
+On a slow computer, a long question could open at its last lines. It now always opens at the first. Your jobs stay as they are.
+
 ### 2026.12.20.2
 
 **A mirror on a schedule stops again when most of its files changed.** You can set a mirror to stop and ask when most files suddenly
@@ -539,50 +547,6 @@ never affected. At its first start this version asks to write your job files aga
 - One job file that can't be written no longer stops the others from being rewritten; Proxmox Backup Server jobs are
   rewritten too.
 - Add-on **WireGuard**: setting a host up again through its own tunnel no longer cuts it off.
-
-### 2026.12.15.2
-
-**A safety release: please update.** The whole app was reviewed several times over; this fixes what was found. Some of
-it could lose data. At its first start it asks to write your job files again — say yes: that's what brings these fixes
-to your existing jobs.
-
-**Your data**
-- **A mirror never empties your copy by mistake.** When the source folder turns out empty (an unplugged drive, files
-  deleted by accident), the mirror stops and asks. That check was off with a deletion limit of 0, for a source on
-  another computer, and when counting the deletions failed.
-- **Backups get the same check.** When a job's folders are suddenly empty, its old backups are not thinned that run —
-  for restic, Borg, Kopia, tar and Backrest plans.
-- **Big files to a slow server arrive.** A sync gave a server 1 minute to answer after an upload; one that needs longer
-  (Seafile with files of many GB) got the same file again and again, and the sync never finished. Now 30 minutes.
-- **Mirrors and copy syncs keep what they delete or replace** for 14 days, in a hidden `.backupmanager-kept` folder at the
-  destination (7, 14, 30 days or off, per sync). Nothing is kept on a disk with less than 10% free. Removing a sync, or
-  changing its destination, offers to delete its kept copies.
-- **Changing a repository's password never locks out another job:** the old password stays valid until every job on
-  that repository has the new one, and you're told which one hasn't.
-- **Borg** excludes with a folder in them (`.local/share/Trash`) work; a **Kopia** exclude for one folder no longer
-  applies to the others, and its repository folder is only made when you add the destination.
-- **Restoring a container stack** can no longer write outside its own folders.
-
-**Security**
-- **Shared folders (Samba / NFS): anonymous guests never act as root**, also not in a folder that belongs to root.
-  If you share one, save the share again after updating.
-- **What root runs reads only root's own files:** never one behind a link or in your home folder, and never an rclone
-  setup that starts a program.
-- **Config backups "without passwords" leave out every login:** in any address, and in old copies of your settings.
-- **Restoring a config backup** puts only real SSH keys and saved versions into ordinary folders, never as programs.
-- **Importing a job from a file is gone:** such a file could decide what this computer runs or deletes. Exporting
-  stays, and using an existing repository works as before.
-
-**Also**
-- A restore with the plain-bash kit alone brings back the alert sender, so failed backups are reported at once.
-- Logs no longer grow for ever: 60 days and the newest 200 per job (checks and restore drills 400 days).
-- The Discord test says when the message didn't go. A folder name with a comma is one folder.
-- Add-ons: **Docker/Podman** (works with podman-compose; a stopped stack isn't moved; a volume is emptied only after its
-  backup was read in full), **WireGuard** (setting a host up again keeps its address and its working tunnel),
-  **sharing**, **Backrest importer**, **disk tools** and **rehearsal**.
-
-Everything found, with its fix: [docs/REVIEW-2026-12-15.md](docs/REVIEW-2026-12-15.md); the choices made:
-[docs/DECISIONS.md](docs/DECISIONS.md).
 <!-- recent-changes:end -->
 
 ## License

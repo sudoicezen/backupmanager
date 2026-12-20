@@ -5,6 +5,14 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.20.3
+
+**Saving a one-way sync could close the app.** Before it's saved, you're shown what it would copy and delete. With small folders that look
+was sometimes over before its window had opened, and then the whole app stopped. Nothing was copied or deleted, but the sync wasn't
+saved either. If that happened to you, set it up again.
+
+On a slow computer, a long question could open at its last lines. It now always opens at the first. Your jobs stay as they are.
+
 ### 2026.12.20.2
 
 **A mirror on a schedule stops again when most of its files changed.** You can set a mirror to stop and ask when most files suddenly

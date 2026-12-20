@@ -1843,6 +1843,31 @@ def test_ui_long_question_starts_at_its_top_on_a_slow_computer(monkeypatch):
     _in_app(check, (80, 24))
 
 
+def test_ui_the_working_window_closes_once():
+    """GitHub, 2026-12-20: a mirror's preview was over before its window had opened; the window closed twice, and the app with it."""
+    from textual import events
+
+    async def check(app, pilot):
+        under = app.screen
+        box = BM.WorkingModal("Looking", "…")
+        await app.push_screen(box)
+        box.post_message(events.ScreenResume())      # (the word that it's open, still waiting when the work is over)
+        box.close()
+        await pilot.pause(0.3)
+        assert app.screen is under and app.is_running
+        # (something on top of it: that stays, and the window goes after it)
+        box, top = BM.WorkingModal("Looking", "…"), BM.FormModal("On top", [], "OK")
+        await app.push_screen(box)
+        await app.push_screen(top)
+        box.close()
+        await pilot.pause(0.3)
+        assert app.screen is top
+        top.dismiss(None)
+        await pilot.pause(0.3)
+        assert app.screen is under
+    _in_app(check)
+
+
 def test_password_file_problem(tmp_path):
     """Microscope UI-13: a password file only root can open ended the app."""
     f = tmp_path / "p"

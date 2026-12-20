@@ -11,6 +11,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 - [Tests with the old tools and the newest, from one list (decided 2026-12-20)](#tests-with-the-old-tools-and-the-newest-from-one-list-decided-2026-12-20)
 - [A cloud that doesn't answer is given up on soon (decided 2026-12-19)](#a-cloud-that-doesnt-answer-is-given-up-on-soon-decided-2026-12-19)
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
+- [Two windows that depended on who was faster (decided 2026-12-20)](#two-windows-that-depended-on-who-was-faster-decided-2026-12-20)
 - [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
 - [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
 - [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
@@ -169,6 +170,17 @@ page now: what your own jobs need comes first, programs nobody here uses are hid
 **Never ticked for you:** an update with a warning. **Can't be ticked:** one that would break your jobs.
 **Arch:** one program can't be updated by itself there; the whole system goes along, and the page says so before it starts.
 **Moved:** warnings about the computer itself are in the Setup Doctor. A ⭐ on the old page opens the new one.
+## Two windows that depended on who was faster (decided 2026-12-20)
+
+GitHub's computers have other speeds than ours, and two windows there did something they never did here.
+
+- The window shown while a mirror's preview runs closed itself when the work was over, and again when Textual told it that it was open.
+  When the work was faster, the second time closed the app (since 2026.12.10.223). It now closes once, and only itself.
+- A form put the focus on a button, Textual scrolled to that button, and we scrolled back to the top, in whatever order the computer
+  got to it. A form now gives the focus itself, without scrolling.
+- Both tests make the slow or the fast side happen on purpose, so they don't depend on luck.
+
+Released in 2026.12.20.3. Jobs and settings don't change.
 
 ## Scheduled syncs read the older rclone's log again (decided 2026-12-20)
 

@@ -69,6 +69,12 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                       "secret": secret, "main": main and not secret, "empty_ok": empty_ok})   # (empty_ok: a list that may be empty)
     run, cron, logs = [], [], ""
     cron_unread = False
+    # (the lists beside its script that hold something, going by its settings: only one of those is called empty. Not known: those it can't do without)
+    try:
+        holds = {k for k, text in job_list_texts(state, kind, job).items() if text}
+    except Exception:  # noqa: BLE001 — settings with something odd in them
+        debug_swallowed("job_artifacts: a job's lists")
+        holds = {*BORG_HELPERS_NEVER_EMPTY, "source", "dests", "watch-exclude"}
     sysd = Path("/etc/systemd/system")
     if kind in ("restic", "borg", "kopia", "tar"):
         name = job["name"]
@@ -78,10 +84,10 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         if kind == "restic":
             for hp, what in zip(restic_helper_paths(name), ("its folders to back up, one per line (the script reads them)",
                                                             "what it leaves out, one pattern per line (the script reads them)")):
-                f(hp, what, empty_ok=hp.suffix == ".excludes")
+                f(hp, what, empty_ok=hp.suffix[1:] not in holds)
         if kind in ENGINE_HELPERS:
             for k, what in ENGINE_HELPERS[kind].items():
-                f(helper_path(script, k), f"read by the script: {what}", empty_ok=k not in BORG_HELPERS_NEVER_EMPTY)
+                f(helper_path(script, k), f"read by the script: {what}", empty_ok=k not in holds)
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")
         f(SYSTEMD_USER_DIR / f"{base}.timer", "systemd user timer (the schedule)", unit=f"{base}.timer", scope="user")
@@ -110,16 +116,11 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         script = sync_script_path(state, job)
         trig = job.get("trigger", "manual")
         f(script, "the sync script", root=trig == "cron-root")
-        # (nothing to skip = an empty list, as it should be: only one that ought to hold something is said to be empty)
-        filled = {"own-excludes": False, "skip": False, "places": False}
-        with contextlib.suppress(Exception):
-            filled = {k: bool(text.strip()) for k, text in sync_helper_files(state, job).items()}
-        filled.update(source=True, dests=True, **{"watch-exclude": True})
         for k, what in (("source", "its Path 1"), ("dests", "its Path 2 (one or more)"),
                         ("own-excludes", "its own run folders inside a synced folder (never synced)"),
                         ("skip", "its \"Skip these\" list"), ("watch-exclude", "what the real-time watcher ignores"),
                         ("places", "where its folders led when it was saved")):
-            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root", empty_ok=not filled.get(k, True))
+            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root", empty_ok=k not in holds)
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")

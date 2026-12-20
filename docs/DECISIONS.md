@@ -136,8 +136,11 @@ nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for
 - **Sabotage** (`tools/sabotage.py`): breaks one line at a time in a copy and says which breaks no test notices. Its first run, on the fix of that
   same day with its new test: 9 of 11 unnoticed. Some don't matter (a fallback, a word in a text); each is looked at.
 - **Another order** (`tools/shuffle-tests.sh`): the tests shuffled, or every file on its own. One test turned out to pass only after others.
-- **The walk** (planned): a setup with every kind of job is updated, every page opened, the buttons inside windows pressed, and a Doctor
-  without ❌ required.
+- **The walk, part 1** (`tests/test_walk_healthy.py`): every kind of job, healthy: the Doctor says nothing red, also after all files were written
+  again. And the other way round: each file taken away or emptied is said. Its first run found 17 emptied lists of Borg, Kopia, tar and restic jobs
+  that nobody was told about, among them the one that keeps a backup off the wrong drive. `job_list_texts` now says for every kind what a list
+  ought to hold, and the Doctor asks only that.
+- **The walk, part 2** (planned): the pages opened with that setup, and the buttons inside the windows pressed.
 
 The rules that go with them are 8 to 14 in CLAUDE.md, "Fixing and reviewing". They cost time before a release, not for users.
 

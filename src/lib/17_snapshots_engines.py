@@ -846,6 +846,14 @@ def tar_helper_texts(job: dict) -> dict[str, str]:
             "emptyskip": helper_text(src_empty_skip_args(job, "tar")[0])}
 
 
+def job_list_texts(state: dict, kind: str, job: dict) -> dict[str, str]:
+    """What each small file beside a job's script ought to hold, for every kind that has them: the one place to ask. ("" = empty is right;
+    {} = this kind has none.)"""
+    if kind == "sync":
+        return sync_helper_files(state, job)
+    return {"restic": restic_helpers, "borg": borg_helper_texts, "kopia": kopia_helper_texts, "tar": tar_helper_texts}.get(kind, lambda _j: {})(job)
+
+
 def engine_names_problem(job: dict) -> str:
     """'' or why this job can't be saved with these names (each must fit on one line of a helper file)."""
     repos = restic_repos(job)
@@ -1775,7 +1783,7 @@ def _write_engine_backup_files(job: dict, state: dict) -> tuple[bool, str]:
     bad = engine_names_problem(job)
     if bad:
         return False, bad
-    helpers = {"borg": borg_helper_texts, "kopia": kopia_helper_texts, "tar": tar_helper_texts}[engine](job)
+    helpers = job_list_texts(state, engine, job)
     lists = engine_lists_bash(engine, slug)
     # (SRC_EMPTY_SKIP: read from its .emptyskip file at the top; Borg's and tar's prune list is always the same)
     empty_skip = "" if "emptyprune" in helpers else "SRC_EMPTY_PRUNE=(" + " ".join(shlex.quote(a) for a in src_empty_skip_args(job, engine)[1]) + ")"

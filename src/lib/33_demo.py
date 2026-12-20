@@ -102,6 +102,8 @@ def demo_answer(cmd) -> tuple[int, str]:
             when = (lambda t: str(t)) if "-p" in rest else (lambda t: time.strftime("%a %b %d %H:%M %Y", time.localtime(t)))
             return 0, "".join(f"tank/data@auto-{time.strftime('%Y-%m-%d_%H00', time.localtime(now - h * 3600))}\t"
                               f"{h * 3}M\t412G\t{when(now - h * 3600)}\n" for h in range(1, 13))
+        if "name,mountpoint" in rest:
+            return 0, "tank\t/tank\ntank/data\t/tank/data\n"
         if "avail" in j:
             return 0, "tank\t4540000000000\nbackup\t2440000000000\n"
         return 0, "tank\t3.12T\t4.13T\t/tank\ntank/data\t2.90T\t4.13T\t/tank/data\n"

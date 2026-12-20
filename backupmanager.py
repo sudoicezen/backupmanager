@@ -8025,7 +8025,7 @@ def zfs_destroy_plan(name: str) -> dict:
     rc, out = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name,mountpoint", "-t", "filesystem,volume", name],
                          timeout=120)
     rc2, out2 = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name", "-t", "snapshot", name], timeout=120)
-    sets = [ln.split("\t") for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
+    sets = [ln.split("\t", 1) for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
     return {"children": [n for n, _m in sets if n != name],
             "mounts": [m for m in (_real_mount(n, mp) for n, mp in sets) if m],
             "snapshots": len([x for x in out2.splitlines() if x.strip()]) if rc2 == 0 else 0,
@@ -40012,6 +40012,8 @@ def demo_answer(cmd) -> tuple[int, str]:
             when = (lambda t: str(t)) if "-p" in rest else (lambda t: time.strftime("%a %b %d %H:%M %Y", time.localtime(t)))
             return 0, "".join(f"tank/data@auto-{time.strftime('%Y-%m-%d_%H00', time.localtime(now - h * 3600))}\t"
                               f"{h * 3}M\t412G\t{when(now - h * 3600)}\n" for h in range(1, 13))
+        if "name,mountpoint" in rest:
+            return 0, "tank\t/tank\ntank/data\t/tank/data\n"
         if "avail" in j:
             return 0, "tank\t4540000000000\nbackup\t2440000000000\n"
         return 0, "tank\t3.12T\t4.13T\t/tank\ntank/data\t2.90T\t4.13T\t/tank/data\n"

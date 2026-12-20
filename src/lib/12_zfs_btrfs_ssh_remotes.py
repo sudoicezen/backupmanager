@@ -268,7 +268,7 @@ def zfs_destroy_plan(name: str) -> dict:
     rc, out = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name,mountpoint", "-t", "filesystem,volume", name],
                          timeout=120)
     rc2, out2 = _run_quiet(["zfs", "list", "-H", "-r", "-o", "name", "-t", "snapshot", name], timeout=120)
-    sets = [ln.split("\t") for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
+    sets = [ln.split("\t", 1) for ln in out.splitlines() if "\t" in ln] if rc == 0 else []
     return {"children": [n for n, _m in sets if n != name],
             "mounts": [m for m in (_real_mount(n, mp) for n, mp in sets) if m],
             "snapshots": len([x for x in out2.splitlines() if x.strip()]) if rc2 == 0 else 0,

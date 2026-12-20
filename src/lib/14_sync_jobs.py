@@ -4062,6 +4062,48 @@ bm_read_list() {   # bm_read_list ARRAY FILE — one value per line, exactly as 
 """
 
 
+# `script --check`: can this backup run? It only looks: no backup, no log, no alert, nothing asked over the network. Right after the script has read
+# its lists, before it makes or locks anything. Exit 0: yes; 3: something isn't there (the lines that don't start with OK or --).
+# BM_CHECK_FILES=1 (the Doctor): not at the folders and destinations, where a hung network share would keep whoever asks waiting.
+CHECK_MODE_MARK = 'if [[ "${1:-}" == --check ]]; then   # can this job run?'
+CHECK_MODE_BASH = CHECK_MODE_MARK + r""" (Looks only: no backup, no log, no alert, no network)
+    BM_RC=0
+    bm_ck() { printf '%-8s %s\n' "$1" "$2"; [[ "$1" == OK || "$1" == -- ]] || BM_RC=3; }
+    for W in @@TOOLS@@; do command -v "$W" >/dev/null 2>&1 && bm_ck OK "program $W" || bm_ck MISSING "the program $W isn't installed (or not where a timer looks)"; done
+    if [[ -n "${BM_LIST_BAD:-}${BM_LIST_FAIL:-}" ]]; then bm_ck MISSING "a list file beside this script:${BM_LIST_BAD:-}${BM_LIST_FAIL:-} - save the job again in Backup Manager"
+    elif (( ${#SOURCE_DIRS[@]} == 0 )); then bm_ck MISSING "its list of folders is empty - save the job again in Backup Manager"
+    else bm_ck OK "its lists (${#SOURCE_DIRS[@]} folder(s), ${#REPOS[@]} destination(s))"; fi
+    for I in "${!REPOS[@]}"; do
+        W=$(sed -E 's#(://[^/:@ ]+):[^@]*@#\1:***@#' <<<"${REPOS[I]}")      # (a password in an address is never shown)
+        [[ "${ENABLED[I]:-1}" == 1 ]] || { bm_ck -- "$W: switched off"; continue; }
+        P="${PASS_FILES[I]:-}"
+        if [[ "$P" != /* ]]; then :       # (no password: an archive that isn't encrypted)
+        elif [[ -r "$P" && -s "$P" ]]; then bm_ck OK "password for $W"
+        else bm_ck MISSING "the password for $W: $P is gone, empty or can't be read"; fi
+        [[ -z "${BM_CHECK_FILES:-}" ]] || continue
+        P="${REPOS[I]#local:}"
+        if [[ "$P" != /* ]]; then bm_ck -- "$W is another computer or a cloud: not asked"
+        elif [[ -d "$P" ]]; then bm_ck OK "destination $W"
+        else bm_ck MISSING "$W isn't there: its drive isn't mounted, or this job never ran (the first run makes it)"; fi
+    done
+    if [[ -z "${BM_CHECK_FILES:-}" ]]; then
+        for W in "${SOURCE_DIRS[@]}"; do
+            if [[ -L "${W%/}" ]]; then bm_ck MISSING "folder $W is a link: edit the job to use the folder it leads to"
+            elif [[ -d "$W" && -r "$W" && -x "$W" && ! -f "${W%/}/.sync" ]]; then bm_ck MISSING "folder $W has no .sync marker, so it's left out: Enter on the job > .sync Markers"
+            elif [[ -d "$W" && -r "$W" && -x "$W" ]]; then bm_ck OK "folder $W"
+            elif [[ -e "$W" ]]; then bm_ck MISSING "folder $W can't be read by $(id -un)"
+            else bm_ck MISSING "folder $W isn't there: moved, or its drive isn't mounted"; fi
+        done
+    fi
+    exit $BM_RC
+fi
+"""
+
+
+def check_mode_bash(*tools: str) -> str:
+    return CHECK_MODE_BASH.replace("@@TOOLS@@", " ".join(tools))
+
+
 CRON_RE = re.compile(r"^(@(reboot|yearly|annually|monthly|weekly|daily|midnight|hourly)|(\S+\s+){4}\S+)$")
 
 

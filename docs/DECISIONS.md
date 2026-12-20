@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A backup script answers "can you run?" (2026-12-20)](#a-backup-script-answers-can-you-run-2026-12-20)
 - [What no job covers: stopped containers, and no answer (2026-12-20)](#what-no-job-covers-stopped-containers-and-no-answer-2026-12-20)
 - ["Does Backrest still run these?" is asked once (2026-12-20)](#does-backrest-still-run-these-is-asked-once-2026-12-20)
 - [A stuck run has a reason of its own (2026-12-20)](#a-stuck-run-has-a-reason-of-its-own-2026-12-20)
@@ -130,6 +131,15 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A backup script answers "can you run?" (2026-12-20)
+
+`script --check` (restic, Borg, Kopia, tar; syncs had one for their markers): programs, lists, passwords, folders with their `.sync` marker, and
+destinations on this computer. It only looks, right after reading its lists: no lock, log, alert or network. Exit 0 or 3. A person can run it without
+the app (guide, don't own). The Doctor asks it too, which proves the script itself starts, but only a script that has `--check` and wasn't edited by
+hand (an older one takes the word for "back up now"), and with BM_CHECK_FILES=1: no folders, where a hung network share would hang the Doctor. It
+names only what the Doctor doesn't already say (a missing program), plus a script that doesn't start. Backrest plans (root's) and the marker ids
+(lost or replaced, read at the run) aren't in it.
 
 ## What no job covers: stopped containers, and no answer (2026-12-20)
 

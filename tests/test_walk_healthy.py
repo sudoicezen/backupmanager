@@ -13,6 +13,8 @@ BM = load_bm()
 def _quiet(cmd, **_k):
     """systemctl on a computer where everything is switched on; nothing else answers."""
     words = [str(c) for c in cmd]
+    if words[0] == "bash" and words[-1] == "--check":      # (the script itself: tests/test_check_mode.py; which programs are here isn't this test's)
+        return 0, ""
     if "is-enabled" in words:
         return 0, "enabled"
     if "is-active" in words:

@@ -101,6 +101,7 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
                   f"repository password for {r['repo']}", secret=True)
         run = [f"systemctl --user start {base}.service      # run it now, like the timer does",
                f"bash {shlex.quote(str(script))}               # or run the script directly",
+               f"bash {shlex.quote(str(script))} --check       # only look whether it can run",
                f"systemctl --user list-timers {base}.timer     # when it runs next"]
         logs = f"journalctl --user -u {base}.service   ·   {RESTIC_LOGS_DIR if kind == 'restic' else SCRIPTS_DIR / 'logs'}"
     elif kind == "backrest":

@@ -1315,6 +1315,26 @@ def desktop_alerts_unseen(state: dict) -> str:
     return ""
 
 
+def job_script_says(kind: str, job: dict, db_hashes: dict) -> list[str]:
+    """What a backup's own script finds wrong, asked with --check (it only looks). Only a script that has it and is as written here: an older one
+    would take the word for "make a backup", and one edited by hand may do anything. A file that's gone is the Doctor's own line."""
+    script = backup_script_path(kind, job["name"])
+    try:
+        text = script.read_text(errors="replace")
+    except OSError:
+        return []
+    if CHECK_MODE_MARK not in text or _hand_edited(str(script), db_hashes) or any(
+            not h.is_file() for h in (restic_helper_paths(job["name"]) if kind == "restic" else backup_helper_paths(kind, job["name"]))):
+        return []
+    rc, out = _run_quiet(["bash", str(script), "--check"], timeout=20, env={"BM_CHECK_FILES": "1"})
+    if rc == 0:
+        return []
+    lines = [ln[8:].strip() for ln in out.splitlines() if ln.startswith("MISSING ")]
+    if rc == 3:       # (the password's file, the lists: said already, each with its own way to put it right)
+        return [f"it can't run: {ln}" for ln in lines if ln.startswith("the program ")]
+    return [f"its script doesn't start: {(out.strip().splitlines() or ['it said nothing'])[-1][:200]}"]
+
+
 def doctor_checks(state: dict) -> list[dict]:
     """Is everything still consistent? One item per problem: {sev, job, problem, fix, kind, job_ref, action}."""
     out: list[dict] = []
@@ -1458,6 +1478,9 @@ def doctor_checks(state: dict) -> list[dict]:
                 if kind == "mount" and ac != "active" and job.get("enabled", True):
                     add("⚠️", kind, job, f"the mount isn't running ({ac or 'stopped'})", "Start it",
                         f"start:{x['scope']}:{x['unit']}")
+        if kind in ("restic", "borg", "kopia", "tar") and not DEMO:
+            for why in job_script_says(kind, job, db):
+                add("❌", kind, job, why, "Write the job's files again; a program that's missing: 🧰 Programs", "regen")
         # remotes the job uses
         locs = []
         if kind in ("restic", "borg", "kopia", "tar"):

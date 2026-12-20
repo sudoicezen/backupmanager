@@ -40,6 +40,16 @@ def _stand_ins() -> None:
         for n in names:
             (folder / n).write_text(f"#!/bin/sh\n{body}\n")
             (folder / n).chmod(0o755)
+    # (curl only to this computer: a made-up alert address was really asked, on GitHub, and here each try took two minutes)
+    (folder / "curl").write_text('''#!/bin/bash
+for a in "$@"; do
+    u="${a#url = }"; u="${u#\\"}"
+    [[ "$u" =~ ^https?://(127\\.0\\.0\\.1|localhost|\\[::1\\])([:/]|$) ]] && continue
+    [[ "$u" =~ ^(https?|ftp):// ]] && { echo "curl to $u is disabled in tests" >&2; exit 6; }
+done
+export PATH="${PATH//"$(dirname "$0")":/}"; exec curl "$@"
+''')
+    (folder / "curl").chmod(0o755)
     os.environ["PATH"] = f"{folder}:{os.environ.get('PATH', '/usr/bin:/bin')}"
     for k in ("DISPLAY", "WAYLAND_DISPLAY"):
         os.environ.pop(k, None)
@@ -204,3 +214,20 @@ def _no_damaged_settings_left(request):
         for f in os.listdir(folder):
             if f.startswith("state.corrupt-") or f == ".damaged-said":
                 os.unlink(os.path.join(folder, f))
+
+
+@pytest.fixture(autouse=True)
+def _no_alert_address_left():
+    """An alert address a test saved: gone after it. Every sync and backup of the worker's later tests sent its alerts there."""
+    mod = sys.modules.get("bm_under_test")
+    folder = Path(mod.DEFAULT_CHANNEL_FILE).parent if mod else None
+    before = {f: f.read_bytes() for f in folder.iterdir() if f.is_file()} if folder and folder.is_dir() else {}
+    yield
+    mod = sys.modules.get("bm_under_test")
+    folder = Path(mod.DEFAULT_CHANNEL_FILE).parent if mod else None
+    if folder and "bm-test-home" in str(folder) and folder.is_dir():
+        for f in folder.iterdir():
+            if f.is_file() and f not in before:
+                f.unlink()
+        for f, text in before.items():
+            f.write_bytes(text)

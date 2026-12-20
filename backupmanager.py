@@ -47365,6 +47365,7 @@ class FormModal(ModalScreen[dict | None]):
     # Esc closes it (as Cancel) — once you've typed something, the first Esc asks first: nothing typed is lost by a
     # stray key. Enter in a text box presses OK.
     BINDINGS = [Binding("escape", "esc", "Cancel", show=False)]
+    AUTO_FOCUS = ""      # (on_mount does it: Textual's own scrolls to what it focuses, on a slow computer after we went to the top)
 
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
                  confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None,
@@ -47525,6 +47526,9 @@ class FormModal(ModalScreen[dict | None]):
             pass
 
     def on_mount(self) -> None:
+        first = next((w for w in self.query("*") if w.focusable), None)
+        if first and self.focused is None:
+            self.set_focus(first, scroll_visible=False)
         self._start_values = self.collect()      # (at once: typing that comes before the first refresh still counts)
         self._esc_armed = False
         self.call_after_refresh(self._remember_start)
@@ -47538,7 +47542,7 @@ class FormModal(ModalScreen[dict | None]):
         # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
         if isinstance(self.focused, Checkbox):
             try:
-                self.query_one("#form-ok", Button).focus()
+                self.query_one("#form-ok", Button).focus(scroll_visible=False)
             except Exception:  # noqa: BLE001
                 pass
 
@@ -60175,7 +60179,9 @@ class BackupManagerApp(App):
         warn = [f"{'⛔' if sev == 'block' else '⚠️'} [bold]{escape_markup(t['label'])}:[/bold] {escape_markup(text)}"
                 for t in ((rep or {}).get("rows", []) if whole else [r["tool"] for r in rows if r["tool"] and r["do"] == "update"])
                 for sev, text in t["notes"] if sev in ("block", "warn")]
-        body = ("[bold]Install:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
+        # (without systemd, or on an image-based system, nothing new is installed from here: it said "Install" all the same)
+        cant = (platform_issue() or ("", ""))[0] in ("nosystemd", "immutable")
+        body = (f"[bold]{'Not possible from here' if cant else 'Install'}:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
         body += "\nThese commands run in the terminal, in this order:\n\n[cyan]" + escape_markup(describe_install_plan(steps)) + "[/cyan]"
         if notes:
             body += "\n\n" + "\n".join(f"• {escape_markup(n)}" for n in notes)

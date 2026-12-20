@@ -16,8 +16,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r tests/requirements.txt
-      - name: Real tools for the real-run tests (restic, borg, rclone)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone
+      - name: The distro's own tools (older ones; Kopia isn't in it, so that's the pinned one)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone
+          tools/newest-tools.sh /tmp/newest kopia && sudo install -m 755 /tmp/newest/kopia /usr/local/bin/
       - run: python -m py_compile backupmanager.py modules/*.py
       - name: backupmanager.py matches src/
         run: python tools/build.py --check
@@ -44,30 +46,16 @@ jobs:
         run: python -m venv .venv-tests && .venv-tests/bin/pip install -q -r tests/requirements.txt
       - name: Real tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq restic borgbackup rclone zstd btrfs-progs zfsutils-linux openssh-server
-      - name: Kopia (its own release, checked against the release's checksums)
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: The newest tools (tests/newest-tools.txt; the "screens" group runs everything with the distro's own)
         run: |
-          mkdir -p /tmp/kopia && cd /tmp/kopia
-          gh release download -R kopia/kopia -p 'kopia-*-linux-x64.tar.gz' -p checksums.txt
-          grep -- '-linux-x64.tar.gz$' checksums.txt | sha256sum -c -
-          tar xzf kopia-*-linux-x64.tar.gz && sudo install -m 755 kopia-*/kopia /usr/local/bin/kopia
-          kopia --version
-      - name: rclone (its own release, checked against the release's checksums — two-way sync needs 1.66+; the distro's is older)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p /tmp/rclone && cd /tmp/rclone
-          gh release download -R rclone/rclone -p 'rclone-*-linux-amd64.zip' -p SHA256SUMS
-          grep -- '-linux-amd64.zip$' SHA256SUMS | sha256sum -c -
-          unzip -q rclone-*-linux-amd64.zip && sudo install -m 755 rclone-*-linux-amd64/rclone /usr/local/bin/rclone
-          hash -r; rclone version | head -n 1
+          tools/newest-tools.sh /tmp/newest && sudo install -m 755 /tmp/newest/{rclone,restic,borg,kopia} /usr/local/bin/
+          hash -r; rclone version | head -n 1; restic version; borg --version; kopia --version
       - name: ZFS module
         run: |
           if sudo modprobe zfs; then echo "ZFS $(cat /sys/module/zfs/version)"
           else echo "::warning::no ZFS module on this runner — the ZFS root checks are skipped"; sudo apt-get remove -y -qq zfsutils-linux; fi
       - name: Job scripts, run for real (backup, restore, compare)
-        run: cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=600 -rfs test_real_runs.py
+        run: cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=600 -rfs test_tool_contracts.py test_real_runs.py
       - name: Root checks (throw-away pools and filesystems made from files)
         run: sudo bash tools/root-checks.sh
       - name: Immich plugin — its database dump and restore, with Immich's own Postgres image

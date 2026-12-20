@@ -1,0 +1,8 @@
+# The newest programs the tests run with, beside the distro's own (older) ones: here and on GitHub, from this one list.
+# tools/newest-tools.sh FOLDER fetches them and checks each against the sum below. Raise them on purpose: run
+# tests/test_tool_contracts.py and test_real_runs.py with them, and write what changed in docs/TOOL_CONTRACTS.md.
+# name   version  sha256                                                            address
+rclone   1.76.1   76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31  https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip
+restic   0.20.0   0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2
+borg     1.4.5    c8457f70660064d0f45b38283ab4cc65b342970012013201d3aec713a75898fb  https://github.com/borgbackup/borg/releases/download/1.4.5/borg-linux-glibc231-x86_64
+kopia    0.23.1   416d0f84a3dbb321a8b2d8f0997b1a0a6e915babe79ee76fa6e4d2bd1e1c5178  https://github.com/kopia/kopia/releases/download/v0.23.1/kopia-0.23.1-linux-x64.tar.gz

@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Tests with the old tools and the newest, from one list (decided 2026-12-20)](#tests-with-the-old-tools-and-the-newest-from-one-list-decided-2026-12-20)
 - [A cloud that doesn't answer is given up on soon (decided 2026-12-19)](#a-cloud-that-doesnt-answer-is-given-up-on-soon-decided-2026-12-19)
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
 - [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
@@ -135,6 +136,19 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Tests with the old tools and the newest, from one list (decided 2026-12-20)
+
+The owner's question: why can't GitHub's tests use the same versions as ours? Until now its groups took whatever was newest that
+day, and the distro's own rclone (years older, and what many people have) was tested by accident only.
+
+- `tests/newest-tools.txt` names the newest rclone, restic, Borg and Kopia with their checksums. `tools/newest-tools.sh` fetches them,
+  here and on GitHub. They're raised on purpose, not by the day a test happens to run.
+- On GitHub the "screens" group runs everything with the distro's own tools, "real-tools" the job scripts with the newest.
+- What we rely on in each program is a list with a test for each line: [TOOL_CONTRACTS.md](TOOL_CONTRACTS.md) (the owner's idea).
+- Given up: hearing about a new release the day it comes out. Somebody has to raise the list.
+
+Nothing changes for people using the app.
 
 ## A cloud that doesn't answer is given up on soon (decided 2026-12-19)
 

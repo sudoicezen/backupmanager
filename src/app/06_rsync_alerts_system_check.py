@@ -432,7 +432,9 @@
         warn = [f"{'⛔' if sev == 'block' else '⚠️'} [bold]{escape_markup(t['label'])}:[/bold] {escape_markup(text)}"
                 for t in ((rep or {}).get("rows", []) if whole else [r["tool"] for r in rows if r["tool"] and r["do"] == "update"])
                 for sev, text in t["notes"] if sev in ("block", "warn")]
-        body = ("[bold]Install:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
+        # (without systemd, or on an image-based system, nothing new is installed from here: it said "Install" all the same)
+        cant = (platform_issue() or ("", ""))[0] in ("nosystemd", "immutable")
+        body = (f"[bold]{'Not possible from here' if cant else 'Install'}:[/bold] " + ", ".join(new) + "\n" if new else "") + ("[bold]Update:[/bold] " + ", ".join(old) + "\n" if old else "")
         body += "\nThese commands run in the terminal, in this order:\n\n[cyan]" + escape_markup(describe_install_plan(steps)) + "[/cyan]"
         if notes:
             body += "\n\n" + "\n".join(f"• {escape_markup(n)}" for n in notes)

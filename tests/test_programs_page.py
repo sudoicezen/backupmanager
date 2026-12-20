@@ -64,6 +64,7 @@ def test_tick_several_and_press_one_button(monkeypatch):
         monkeypatch.setattr(BM, "scan_dependencies", lambda ids=None, **k: [d for d in SCAN if ids is None or d["id"] in ids])
         monkeypatch.setattr(BM, "tool_update_report", lambda *a, **k: REPORT)
         monkeypatch.setattr(BM, "detect_package_manager", lambda: ("apt", ["sudo", "apt-get", "install", "-y"]))
+        monkeypatch.setattr(BM, "platform_issue", lambda: None)
         app = BM.BackupManagerApp()
         async with app.run_test(size=(150, 50)) as pilot:
             await close_popups(app, pilot)
@@ -91,6 +92,10 @@ def test_tick_several_and_press_one_button(monkeypatch):
             app._confirm = lambda title, body, *a, **k: asked.append(body)
             app._handle_syscheck_button("btn-prog-go")
             assert "restic-pkg" in asked[0] and "rclone-pkg" in asked[0] and "sudo apt-get" in asked[0]
+            monkeypatch.setattr(BM, "platform_issue", lambda: ("nosystemd", "no systemd here"))
+            app._handle_syscheck_button("btn-prog-go")
+            assert "Not possible from here:[/bold] restic" in asked[1] and "restic-pkg" not in asked[1] and "no systemd here" in asked[1]
+            monkeypatch.setattr(BM, "platform_issue", lambda: None)
             # a click on the box ticks too, one on the name opens its menu
             app._handle_syscheck_button("btn-prog-none")
             await pilot.pause()

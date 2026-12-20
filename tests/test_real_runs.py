@@ -1448,7 +1448,7 @@ def test_two_way_sync_takes_turns_on_a_shared_hub(tmp_path):
     failed read never counts as "no lock"; two computers with the same NAME are still two; a process of another user
     isn't "gone"; only our own token is removed. Real bash, a stand-in rclone working on plain files."""
     src = BM.Path(BM.__file__).read_text()
-    i = src.index('HUB_LOCK_ME=""\nhub_lock_path()')
+    i = src.index('HUB_LOCK_ME="" HUB_AWAY=0\nbm_small()')
     j = src.index("send_sync_warning() {", i)
     fn = src[i:j]
     fake = tmp_path / "bin"

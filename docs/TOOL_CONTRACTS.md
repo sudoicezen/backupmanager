@@ -5,7 +5,8 @@ feature depends on. When a program changes it, that feature breaks, often withou
 
 **Rules**
 - No line without a test. `tests/test_tool_contracts.py` runs the real program for each id; a test checks that the two match.
-- The tests run with the oldest version people get (Ubuntu's own) and with the newest one, and as on a schedule (`INVOCATION_ID` set).
+- The tests run with the oldest version people get (Ubuntu's own) and with the newest one (`tests/newest-tools.txt`, fetched by
+  `tools/newest-tools.sh`; the same list here and on GitHub), and as on a schedule (`INVOCATION_ID` set).
 - Found a new habit of a program? Add the line and its test first, then fix the script.
 - Prefer, in this order: an exit code, output made for programs (`--json`, `--use-json-log`, `--differ FILE`), and only then log text.
 

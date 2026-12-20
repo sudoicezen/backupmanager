@@ -43,3 +43,15 @@ def test_a_cloud_that_goes_silent_at_the_lock_is_an_error_not_another_computer(d
     assert rc not in (0, 12, 112) and took < 90, (rc, took, dav.out[-2000:])
     assert "stopped answering" in log and "another computer" not in dav.out, log[-2000:]
     assert dav.run() == 0, dav.out[-2000:]
+
+
+def test_no_alert_address_is_left_for_the_next_test():
+    """(run after the two above, or alone) curl asks nobody but this computer, and tests/conftest.py removes what a test saved."""
+    import subprocess
+
+    from conftest import load_bm
+    bm = load_bm()
+    r = subprocess.run(["curl", "-s", "https://example.invalid/x"], capture_output=True, text=True)
+    assert r.returncode == 6 and "disabled in tests" in r.stderr, r
+    assert subprocess.run(["curl", "--version"], capture_output=True).returncode == 0
+    assert not bm.DEFAULT_CHANNEL_FILE.exists() or not bm.DEFAULT_CHANNEL_FILE.read_text().strip()

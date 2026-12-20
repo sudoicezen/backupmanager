@@ -5946,7 +5946,7 @@ def test_two_way_baseline_keeps_the_older_copy(tmp_path):
     import pytest
     sh = BM.SYNC_SCRIPT_TEMPLATE
     fn = sh[sh.index("bm_kept_dir() {"):sh.index("bm_glob_literal() {")]
-    stub = """rclone() { [[ "$3" == nomove: ]] && echo '"Copy": false, "Move": false,' || echo '"Move": true,'; }\n"""
+    stub = """bm_small() { rclone "$@"; }; rclone() { [[ "$3" == nomove: ]] && echo '"Copy": false, "Move": false,' || echo '"Move": true,'; }\n"""
     run = lambda *a: subprocess.run(["bash", "-c", stub + 'BISYNC_STATE_DIR=/state; PAIR_HASH=abcdef0123456789\n' + fn +
                                      '\nbm_kept_dir "$@"', "x", *a], capture_output=True, text=True).stdout
     # (a local side with no writable place beside it on the same disk: nothing kept — never the job's state folder in

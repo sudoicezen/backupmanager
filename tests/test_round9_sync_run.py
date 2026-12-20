@@ -45,6 +45,7 @@ def _stand_in(tmp_path, script: Path | None, tool: str, body: str) -> None:
 
 class Sync:
     def __init__(self, tmp_path, monkeypatch, mode: str, tool: str = "rclone", files: int = 300, **more) -> None:
+        _needs(tool)      # (one of GitHub's groups has no rclone)
         monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
         self.a, self.b = tmp_path / "a", tmp_path / "b"
         for d in (self.a, self.b):

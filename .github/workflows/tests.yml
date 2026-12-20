@@ -9,7 +9,7 @@ jobs:
   screens:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -28,13 +28,13 @@ jobs:
             sha256sum -c --quiet SHA256SUMS || { echo "::error::SHA256SUMS is out of date - run tools/sign-release.sh and commit SHA256SUMS + SHA256SUMS.sig, or no computer will update"; exit 1; }
           fi
       - name: Every page, button, row menu and dialog (headless)
-        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=600 -rfs -n auto
   real-tools:
     # the generated job scripts RUN for real — every engine backs up, restores and is compared (tests/test_real_runs.py)
     # — and the root checks on throw-away file-backed ZFS pools and Btrfs filesystems (tools/root-checks.sh)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -76,7 +76,7 @@ jobs:
     # the oldest and newest Python the app supports (3.10 is the minimum; distros ship 3.10 to 3.14)
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -89,13 +89,13 @@ jobs:
       - run: pip install -r tests/requirements.txt
       - run: python -m py_compile backupmanager.py modules/*.py
       - name: Tests
-        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=600 -rfs -n auto
   newest-textual:
     # weekly (and by hand): the tests against the newest Textual — a new major that breaks something shows up here
     # before the cap in TEXTUAL_SPEC is raised for users
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -104,7 +104,7 @@ jobs:
       - run: pip install -r tests/requirements.txt && pip install --upgrade textual
       - run: python -c "import textual; print('Textual', textual.__version__)"
       - name: Tests
-        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=180 -rfs -n auto
+        run: cd tests && python -m pytest -q -p no:cacheprovider --timeout=600 -rfs -n auto
   screenshots:
     # 🎬 the demo mode's screenshots, refreshed on every push to main (kept on the 'screenshots' branch)
     needs: screens

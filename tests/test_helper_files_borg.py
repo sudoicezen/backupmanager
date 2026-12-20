@@ -1,8 +1,10 @@
-"""Helper files for Borg jobs (2026-12-18): a Borg job's folders, destinations, password files and excludes are lines of
-files beside its script (read by bm_read_list), never quoted into it. Kopia and tar still write theirs into the script."""
+"""Helper files for Borg jobs (2026-12-18), Kopia and tar (2026-12-20): a job's folders, destinations, password files and excludes
+are lines of files beside its script (read by bm_read_list), never quoted into it."""
 import os
+import shutil
 import subprocess
 
+import pytest
 from test_helper_files import AWKWARD
 
 
@@ -80,8 +82,12 @@ def test_names_borg_cant_take_are_refused_when_saved(bm, tmp_path, monkeypatch):
     job = _job(tmp_path, "refused", excludes="/data/x/caf\udce9")
     assert "UTF-8" in bm.generate_engine_backup_files(job, _st(job))[1]
     assert bm.borg_names_problem(["/data/ünï cødé", *AWKWARD], "*.iso") == ""
-    # (Kopia and tar don't read helper files yet: nothing changes for them)
     assert bm.borg_names_problem(["/ok"], "", ["/r"], ["/p\n"])
+    for engine in ("kopia", "tar"):      # (not UTF-8: these take it)
+        job = _job(tmp_path, "refused", engine=engine, sources=["/data/Holiday\nPhotos"])
+        ok, msg = bm.generate_engine_backup_files(job, _st(job))
+        assert not ok and "line break" in msg and not bm.backup_script_path(engine, "refused").exists()
+        assert bm.engine_names_problem({**job, "sources": ["/data/caf\udce9"]}) == ""
 
 
 def test_borg_exclude_lines_mean_what_the_command_line_meant(bm):
@@ -94,16 +100,17 @@ def test_borg_exclude_lines_mean_what_the_command_line_meant(bm):
     assert bm.path_as_exclude("restic", "/d/trail ") == "/d/trail?"                # (restic's: unchanged)
 
 
-def test_every_place_that_lists_moves_or_removes_a_borg_job_takes_its_lists(bm, tmp_path, monkeypatch):
+@pytest.mark.parametrize("engine", ["borg", "kopia", "tar"])
+def test_every_place_that_lists_moves_or_removes_a_job_takes_its_lists(bm, tmp_path, monkeypatch, engine):
     monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
-    job = _job(tmp_path)
+    job = _job(tmp_path, engine=engine)
     st = _st(job)
     assert bm.generate_engine_backup_files(job, st)[0]
-    script = bm.backup_script_path("borg", "hf")
-    helpers = [str(bm.helper_path(script, k)) for k in bm.BORG_HELPERS]
-    arts = {x["path"]: x for x in bm.job_artifacts(st, "borg", job)["files"]}
+    script = bm.backup_script_path(engine, "hf")
+    helpers = [str(bm.helper_path(script, k)) for k in bm.ENGINE_HELPERS[engine]]
+    arts = {x["path"]: x for x in bm.job_artifacts(st, engine, job)["files"]}
     assert all(h in arts and arts[h]["main"] and not arts[h]["secret"] for h in helpers)
-    assert set(helpers) <= set(bm._guarded_paths(st, "borg", job))
+    assert set(helpers) <= set(bm._guarded_paths(st, engine, job))
     assert set(helpers) <= set(bm.uninstall_plan(st)["files"])
     # an emptied list (a power cut right after it was saved) is found like an emptied script
     bm.helper_path(script, "sources").write_text("")
@@ -111,15 +118,83 @@ def test_every_place_that_lists_moves_or_removes_a_borg_job_takes_its_lists(bm, 
     bm.helper_path(script, "excludes").write_text("")       # (no excludes: as it should be)
     assert str(bm.helper_path(script, "excludes")) not in [r["path"] for r in bm.emptied_files(st)]
     # a rename takes the old lists away; the job written again has its lists under the new name
-    bm.rename_backup_job(st, "borg", job, "hf2")
+    bm.rename_backup_job(st, engine, job, "hf2")
     assert not [h for h in helpers if os.path.exists(h)]
     assert bm.generate_engine_backup_files(job, st)[0]
-    new = bm.backup_script_path("borg", "hf2")
-    assert all(bm.helper_path(new, k).exists() for k in bm.BORG_HELPERS)
+    new = bm.backup_script_path(engine, "hf2")
+    assert all(bm.helper_path(new, k).exists() for k in bm.ENGINE_HELPERS[engine])
     # removing the job removes them
-    bm.remove_backup_job_files("borg", "hf2", job)
-    assert not new.exists() and not [k for k in bm.BORG_HELPERS if bm.helper_path(new, k).exists()]
-    # a Borg script left behind by a job no longer in the settings: uninstall takes its lists too
+    bm.remove_backup_job_files(engine, "hf2", job)
+    assert not new.exists() and not [k for k in bm.ENGINE_HELPERS[engine] if bm.helper_path(new, k).exists()]
+    # a script left behind by a job no longer in the settings: uninstall takes its lists too
     assert bm.generate_engine_backup_files(job, st)[0]
     plan = bm.uninstall_plan({"backup_jobs": []})
-    assert all(str(bm.helper_path(new, k)) in plan["files"] for k in bm.BORG_HELPERS)
+    assert all(str(bm.helper_path(new, k)) in plan["files"] for k in bm.ENGINE_HELPERS[engine])
+
+
+@pytest.mark.parametrize("engine", ["kopia", "tar"])
+def test_kopia_and_tar_lists_are_files_too(bm, tmp_path, monkeypatch, engine):
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
+    srcs = ["/data" + n if not n.startswith("/") else n for n in AWKWARD]
+    odd = srcs[0].rstrip("/") + "/$(touch x) `y` \"q\""
+    job = _job(tmp_path, engine=engine, sources=srcs, source=srcs[0], excludes="\n".join(["*.iso", odd]),
+               repo="/mnt/b $HOME/`id`", extra_repos=[{"repo": "rclone:nas:it's", "password_file": "/k/it's.pass"}])
+    ok, msg = bm.generate_engine_backup_files(job, _st(job))
+    assert ok, msg
+    script = bm.backup_script_path(engine, "hf")
+    text = script.read_text()
+    for n in srcs + ["touch x", "nas:it's", "it's.pass", "/mnt/b"]:
+        assert n.strip() not in text, n
+    read = lambda k: bm.helper_path(script, k).read_text().split("\n")[:-1]  # noqa: E731
+    assert read("sources") == srcs and read("repos") == ["/mnt/b $HOME/`id`", "rclone:nas:it's"]
+    if engine == "kopia":
+        assert read("folderexcludes") == [srcs[0].rstrip("/"), "/$(touch x) `y` \"q\""] and "*.iso" in read("excludes")
+        assert read("passfiles") == [str(tmp_path / "pw"), "/k/it's.pass"] and "*.iso" in read("emptyprune")
+    else:
+        assert "--exclude=*.iso" in read("excludes") and any(x.endswith("/$(touch x) `y` \"q\"") for x in read("excludes"))
+        assert read("passfiles") == [bm.TAR_NOT_ENCRYPTED]
+    for k in bm.ENGINE_HELPERS[engine]:
+        assert (bm.helper_path(script, k).stat().st_mode & 0o777) == 0o600, k
+    assert subprocess.run(["bash", "-n", str(script)]).returncode == 0
+    # a list that's gone: nothing runs, and it's said
+    bm.helper_path(script, "excludes").unlink()
+    r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "can't be read: excludes" in r.stdout, r.stdout + r.stderr
+
+
+@pytest.mark.parametrize("engine", ["kopia", "tar"])
+def test_awkward_names_are_backed_up_and_left_out_for_real(bm, tmp_path, monkeypatch, engine):
+    if not shutil.which(engine):
+        pytest.skip(f"{engine} isn't installed")
+    monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
+    top = tmp_path / "it's $(id) [x] \"q\" \\b"
+    for d, f in (("keep me", "a"), ("leave $(out)", "b"), ("-dash #", "c"), ("sub/leave $(out)", "d")):
+        (top / d).mkdir(parents=True)
+        (top / d / f).write_text(f)
+    other = tmp_path / "leave $(out)"
+    other.mkdir()
+    (other / "e").write_text("e")
+    for d in (top, other):
+        assert bm.ensure_sync_marker(str(d))[0]
+    (tmp_path / "r").mkdir()
+    for srcs in ([str(top)], [str(top), str(other)]):
+        name = f"real{len(srcs)}"
+        job = _job(tmp_path, name, engine=engine, sources=srcs, source=srcs[0], excludes=bm.path_as_exclude(engine, str(top / "leave $(out)"), str(top)))
+        ok, msg = bm.generate_engine_backup_files(job, _st(job))
+        assert ok, msg
+        script = bm.backup_script_path(engine, name)
+        r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=300)
+        assert r.returncode == 0, r.stdout[-2500:] + r.stderr[-1500:]
+        out = tmp_path / f"out{len(srcs)}"
+        out.mkdir()
+        if engine == "tar":
+            made = max((tmp_path / "r").glob(f"{name}-*.tar*"), key=os.path.getmtime)
+            assert subprocess.run(["tar", "-xf", str(made), "-C", str(out)]).returncode == 0
+        else:
+            import json
+            env = {**os.environ, "KOPIA_CONFIG_PATH": str(bm.kopia_config_path(job, job["repo"])), "KOPIA_PASSWORD": "p", "KOPIA_CHECK_FOR_UPDATES": "false"}
+            for s in json.loads(subprocess.run(["kopia", "snapshot", "list", "--json"], env=env, capture_output=True, text=True).stdout):
+                if s["source"]["path"] in srcs:
+                    assert subprocess.run(["kopia", "snapshot", "restore", s["id"], str(out / str(len(s["source"]["path"])))], env=env, capture_output=True).returncode == 0
+        got = sorted(p.name for p in out.rglob("*") if p.is_file() and not p.name.startswith("."))
+        assert got == ["a", "c", "d"] + (["e"] if len(srcs) == 2 else []), got

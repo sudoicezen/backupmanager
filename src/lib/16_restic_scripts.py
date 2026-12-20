@@ -493,8 +493,8 @@ def path_as_exclude(kind: str, path: str, source: str = "") -> str:
     left out 'Film 2' instead, and itself stayed in every backup.) source: the job's folder it's in."""
     if kind == "borg" and path.startswith("/") and re.search(BORG_INEXACT_RE, path):
         return borg_exact_exclude(path)
-    head = source.rstrip("/") if kind == "kopia" and source and path.startswith(source.rstrip("/") + "/") else ""
-    rest = path[len(head):]      # (Kopia's script looks for the job's folder at the start, as it is)
+    head = source.rstrip("/") if kind in ("kopia", "tar") and source and path.startswith(source.rstrip("/") + "/") else ""
+    rest = path[len(head):]      # (Kopia's and tar's rules are made by looking for the job's folder at the start, as it is)
     rest = borg_fm_literal(rest) if kind == "borg" else restic_literal(rest)
     # (excludes are kept one per line, without spaces around them: such a character matches as "any one")
     return head + re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]|\s$", "?", rest)

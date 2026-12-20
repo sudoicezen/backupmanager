@@ -79,8 +79,8 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
             for hp, what in zip(restic_helper_paths(name), ("its folders to back up, one per line (the script reads them)",
                                                             "what it leaves out, one pattern per line (the script reads them)")):
                 f(hp, what, empty_ok=hp.suffix == ".excludes")
-        if kind == "borg":
-            for k, what in BORG_HELPERS.items():
+        if kind in ENGINE_HELPERS:
+            for k, what in ENGINE_HELPERS[kind].items():
                 f(helper_path(script, k), f"read by the script: {what}", empty_ok=k not in BORG_HELPERS_NEVER_EMPTY)
         f(SYSTEMD_USER_DIR / f"{base}.service", "systemd user service (runs the script)", unit=f"{base}.service",
           scope="user")

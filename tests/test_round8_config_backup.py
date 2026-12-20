@@ -329,6 +329,9 @@ async def test_a_full_disk_never_ends_the_app(env, monkeypatch):
         app._result = lambda title, ok, text: shown.append((ok, text))
         app.push_screen = lambda s, *a, **k: shown.append((None, str(vars(s))))
         monkeypatch.setattr(BM.tempfile, "TemporaryDirectory", Full)
+        # (what's found to back up isn't this test's, and depended on what earlier tests left in the shared home: slow at times)
+        monkeypatch.setattr(BM, "collect_config_files", lambda _st: [])
+        monkeypatch.setattr(BM, "cfgbak_left_outside", lambda *_a: [])
         app._cfgbak_create_worker({"app"}, str(env.out), LOCAL, "")
         await _until(pilot, lambda: shown, "nothing shown")
         assert "No space left" in shown[-1][1]

@@ -2708,7 +2708,8 @@ def test_restic_destination_switch(tmp_path):
 
 
 def test_menu_regrouped_without_duplicates():
-    views = [v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items]
+    # (🧩 Add-ons is filled while the app runs, and ends with a link to 🧩 Plugins on purpose)
+    views = [v for cat, items in BM.CATEGORY_UTILITIES.items() if cat != "cat-addons" for _l, v in items]
     twice = {v for v in views if views.count(v) > 1}
     assert twice <= {"view-doctor"}          # (on purpose: the Doctor is in Backups › Overview and System)
     cats = dict(BM.MENU_CATEGORIES)
@@ -2999,9 +3000,11 @@ def test_debug_report_shows_why_backups_and_syncs_failed():
     assert "newest success:" in sync and "no finished or failed run" in sync     # 'quiet' never ran
 
 
-def test_debug_report_hides_personal_details(tmp_path):
+def test_debug_report_hides_personal_details(tmp_path, monkeypatch):
     import os
     import socket
+    # (the remotes of whatever rclone settings an earlier test left in the shared home: one called "b2" was hidden as a name)
+    monkeypatch.setattr(BM, "get_rclone_remotes_detailed", lambda *a, **k: [])
     home = os.path.expanduser("~")
     r = BM.Redactor(["nas"])
     out = r(f"{BM.getpass_user()} {socket.gethostname()} {home}/x b2:my-family-photos:restic 192.168.1.20 "
@@ -3569,7 +3572,8 @@ async def test_sftp_host_picker_key_browse_and_remote_browser(bm, tmp_path):
         assert not app.screen.query("#fb-select") and app.screen.query_one("#fb-cancel", bm.Button)
         await close_popups(app, pilot)
     entries, err = bm.list_entries(bm.LOCAL_SOURCE, str(ssh))
-    assert not err and entries[0][0] in ("id_ed25519", "id_ed25519.pub")
+    # (what else is in the shared ~/.ssh is up to earlier tests: an authorized_keys left there came first)
+    assert not err and {"id_ed25519", "id_ed25519.pub"} <= {n for n, _d, _s in entries}
 
 
 def test_vmlab_is_a_built_module(tmp_path):
@@ -8237,6 +8241,9 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
     broken = types.SimpleNamespace(PLUGIN={"id": "bad", "title": "Bad"}, page=lambda app: 1 / 0)
     plain = types.SimpleNamespace(PLUGIN={"id": "plain", "title": "Plain"},
                                   actions=lambda app: [("Plain one", lambda: calls.append("plain"))])
+    # (put back whatever happens: a failure in the middle left the add-on entries in the menu for the worker's next tests)
+    monkeypatch.setitem(bm.CATEGORY_UTILITIES, "cat-addons", list(bm.CATEGORY_UTILITIES["cat-addons"]))
+    monkeypatch.setattr(bm, "VIEW_TO_CATEGORY", dict(bm.VIEW_TO_CATEGORY))
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
@@ -8295,8 +8302,6 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
         await pilot.pause(0.4)
         assert isinstance(app.screen, bm.NavMenuModal)
         await close_popups(app, pilot)
-    bm.CATEGORY_UTILITIES["cat-addons"] = []
-    bm.VIEW_TO_CATEGORY.pop("addon:demo.py", None)
 
 
 def test_immich_page(monkeypatch, tmp_path):

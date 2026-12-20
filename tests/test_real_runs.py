@@ -526,7 +526,7 @@ def test_backupmanager_command_launcher(tmp_path, monkeypatch):
     monkeypatch.setattr(BM, "CENTRAL_CMD", cmd)
     monkeypatch.setattr(BM, "VENV_PYTHON", Path(sys.executable))       # (the app's own Python: the test one here)
     assert BM.write_central_launcher() == "" and not cmd.is_symlink() and BM.LAUNCHER_MARK in cmd.read_text()
-    env = {**os.environ, "HOME": os.environ["HOME"]}
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}     # (that one, set by whoever runs the tests, keeps the copy away)
     # (review of 2026.12.10.188: started from a folder holding an importlib.py, that file must never run — under
     # python -c, the current folder comes first on sys.path until the loader moves it)
     trap = tmp_path / "cwd"

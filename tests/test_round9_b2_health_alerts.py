@@ -552,6 +552,7 @@ async def test_doctor_on_a_timer_thats_off_on_purpose(bm, tmp_path, monkeypatch,
         monkeypatch.setattr(bm, n, tmp_path / n)
         (tmp_path / n).mkdir()
     monkeypatch.setattr(bm, "run_systemctl_user", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(bm, "job_script_says", lambda *a, **k: [])   # (about timers: a program missing on this computer is another row)
     (tmp_path / "p").write_text("x")
     job = {"name": "r9j", "engine": kind, "repo": "/r", "password_file": str(tmp_path / "p"), "source": "/x", "sources": ["/x"], "schedule": "daily"}
     st = json.loads(json.dumps(bm.DEFAULT_STATE))

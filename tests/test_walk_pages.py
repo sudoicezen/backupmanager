@@ -23,6 +23,7 @@ def test_the_walk_finds_the_button_that_ended_the_app(tmp_path):
     bad = good[:cut] + good[good.index('        if bid.startswith("f-") and bid.endswith("-add"):', cut):]
     (tmp_path / "backupmanager.py").write_text(bad)
     shutil.copytree(ROOT / "modules", tmp_path / "modules", ignore=shutil.ignore_patterns("__pycache__"))
+    (tmp_path / ".git").mkdir()       # (modules/index.json is trusted only in a git checkout; an add-on newer than the app needs it)
     out = _walk("--app", tmp_path / "backupmanager.py", "view-cfgbak")
     assert "NoMatches" in out and "Back Up Config Now" in out and "Browse" in out, out
     assert "\n0 problem(s)" in "\n" + _walk("view-cfgbak")

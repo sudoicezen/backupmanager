@@ -938,13 +938,17 @@ class WorkingModal(ModalScreen[None]):
 
     def close(self) -> None:
         self._done = True
-        if self.is_attached and self.app.screen is self:
+        self._go()     # (something else is open on top — the command palette, a menu, help: closed as soon as it's back on top)
+
+    def _go(self) -> None:
+        # (once: work that's over in a moment closes it before the word that it's open has come, and that closed it again:
+        # nothing of it was left, and the whole app stopped)
+        if getattr(self, "_done", False) and not getattr(self, "_gone", False) and self.is_attached and self.app.screen is self:
+            self._gone = True
             self.dismiss(None)
-        # (something else is open on top — the command palette, a menu, help: closed as soon as it's back on top)
 
     def on_screen_resume(self) -> None:
-        if getattr(self, "_done", False):
-            self.dismiss(None)
+        self._go()
 
     def on_unmount(self) -> None:
         # (the app closing while it runs: the work is stopped too — never left running behind a closed app)

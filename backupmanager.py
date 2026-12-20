@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.20.2"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.20.3"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -32367,13 +32367,17 @@ class WorkingModal(ModalScreen[None]):
 
     def close(self) -> None:
         self._done = True
-        if self.is_attached and self.app.screen is self:
+        self._go()     # (something else is open on top — the command palette, a menu, help: closed as soon as it's back on top)
+
+    def _go(self) -> None:
+        # (once: work that's over in a moment closes it before the word that it's open has come, and that closed it again:
+        # nothing of it was left, and the whole app stopped)
+        if getattr(self, "_done", False) and not getattr(self, "_gone", False) and self.is_attached and self.app.screen is self:
+            self._gone = True
             self.dismiss(None)
-        # (something else is open on top — the command palette, a menu, help: closed as soon as it's back on top)
 
     def on_screen_resume(self) -> None:
-        if getattr(self, "_done", False):
-            self.dismiss(None)
+        self._go()
 
     def on_unmount(self) -> None:
         # (the app closing while it runs: the work is stopped too — never left running behind a closed app)
@@ -47281,6 +47285,7 @@ class FormModal(ModalScreen[dict | None]):
     # Esc closes it (as Cancel) — once you've typed something, the first Esc asks first: nothing typed is lost by a
     # stray key. Enter in a text box presses OK.
     BINDINGS = [Binding("escape", "esc", "Cancel", show=False)]
+    AUTO_FOCUS = ""      # (on_mount does it: Textual's own scrolls to what it focuses, on a slow computer after we went to the top)
 
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
                  confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None,
@@ -47441,6 +47446,9 @@ class FormModal(ModalScreen[dict | None]):
             pass
 
     def on_mount(self) -> None:
+        first = next((w for w in self.query("*") if w.focusable), None)
+        if first and self.focused is None:
+            self.set_focus(first, scroll_visible=False)
         self._start_values = self.collect()      # (at once: typing that comes before the first refresh still counts)
         self._esc_armed = False
         self.call_after_refresh(self._remember_start)
@@ -47454,7 +47462,7 @@ class FormModal(ModalScreen[dict | None]):
         # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
         if isinstance(self.focused, Checkbox):
             try:
-                self.query_one("#form-ok", Button).focus()
+                self.query_one("#form-ok", Button).focus(scroll_visible=False)
             except Exception:  # noqa: BLE001
                 pass
 

@@ -1477,6 +1477,7 @@ class FormModal(ModalScreen[dict | None]):
     # Esc closes it (as Cancel) — once you've typed something, the first Esc asks first: nothing typed is lost by a
     # stray key. Enter in a text box presses OK.
     BINDINGS = [Binding("escape", "esc", "Cancel", show=False)]
+    AUTO_FOCUS = ""      # (on_mount does it: Textual's own scrolls to what it focuses, on a slow computer after we went to the top)
 
     def __init__(self, title: str, fields: list[dict], confirm_label: str = "OK",
                  confirm_variant: str = "primary", validate=None, agree=None, agree_footer=None,
@@ -1637,6 +1638,9 @@ class FormModal(ModalScreen[dict | None]):
             pass
 
     def on_mount(self) -> None:
+        first = next((w for w in self.query("*") if w.focusable), None)
+        if first and self.focused is None:
+            self.set_focus(first, scroll_visible=False)
         self._start_values = self.collect()      # (at once: typing that comes before the first refresh still counts)
         self._esc_armed = False
         self.call_after_refresh(self._remember_start)
@@ -1650,7 +1654,7 @@ class FormModal(ModalScreen[dict | None]):
         # (the first thing focused is never a tick box: Enter there would untick it instead of going on)
         if isinstance(self.focused, Checkbox):
             try:
-                self.query_one("#form-ok", Button).focus()
+                self.query_one("#form-ok", Button).focus(scroll_visible=False)
             except Exception:  # noqa: BLE001
                 pass
 

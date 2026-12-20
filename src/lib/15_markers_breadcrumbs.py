@@ -658,7 +658,8 @@ check_marker() {
     elif [[ "$P" =~ ^[^/:]+: ]]; then
         if [[ "$P" == *: || "$P" == *:/ ]]; then MF="$P.sync"; else MF="$P/.sync"; fi
         ERR=$(mktemp 2>/dev/null || echo /dev/null)
-        if TEXT=$(rclone cat "$MF" 2>"$ERR"); then PRESENT=1
+        # (one small file: a cloud that doesn't answer is told in two minutes. With rclone's own limits it was half an hour, at each look)
+        if TEXT=$(RCLONE_RETRIES=1 RCLONE_LOW_LEVEL_RETRIES=2 RCLONE_CONTIMEOUT=20s RCLONE_TIMEOUT="${BM_SMALL_WAIT:-60s}" rclone cat "$MF" 2>"$ERR"); then PRESENT=1
         elif [[ "$ERR" != /dev/null ]] && ! grep -qiE "object not found|directory not found|file not found|doesn't exist|does not exist|no such file" "$ERR"; then
             MARKER_INFO="couldn't check its .sync marker ($(tail -n 1 "$ERR" | cut -c1-160))"
             rm -f "$ERR"; declare -F give_back >/dev/null && give_back "$RCLONE_CONFIG"; return 4

@@ -175,7 +175,7 @@ bm_kept_dir() {   # bm_kept_dir SIDE 1|2 TAG → the folder (nothing for a whole
     local KB="$R:$A${D:+$D/}.backupmanager-kept" KC
     KC="$BISYNC_STATE_DIR/keepable-$(printf '%s' "$KB" | md5sum | cut -c1-12)"
     if [[ ! -f "$KC" || -z "$(find "$KC" -mmin -10080 2>/dev/null)" ]]; then
-        rclone mkdir "$KB/$B" >/dev/null 2>&1 || return 0
+        bm_small mkdir "$KB/$B" >/dev/null 2>&1 || return 0
         : > "$KC" 2>/dev/null
     fi
     printf '%s' "$R:$A${D:+$D/}.backupmanager-kept/$B/$3"
@@ -252,7 +252,7 @@ BMPRUNE
             [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
         done
     else
-        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
+        bm_small lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
             KN="${KN%/}"
             [[ ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ || ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}-[0-9a-f]{6}$ && "${KN:18}" == "$JT" ) ) && "${KN:0:10}" < "$CUT" ]] && \
                 rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -342,7 +342,7 @@ bm_both_there() {   # bm_both_there [once] — false: SIDE_GONE is the side, SID
     for S in "$SOURCE" "$DEST"; do
         N=$((N + 1))
         for W in 5 20 ""; do     # (a server that doesn't answer for a moment is asked again)
-            RCLONE_LOW_LEVEL_RETRIES=2 RCLONE_CONTIMEOUT=20s check_marker "$S"; RC=$?
+            check_marker "$S"; RC=$?
             [[ $RC -eq 4 && -n "$W" && "${1:-}" != once ]] || break
             sleep "${BM_LOOK_WAIT:-$W}"
         done
@@ -510,7 +510,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${KB:0:10}" < "$CUT" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
+            bm_small lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ && "${KN:0:10}" < "$CUT" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -541,7 +541,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
+            bm_small lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -719,27 +719,35 @@ json_escape() {
 # --- one two-way sync at a time per hub: several computers syncing with one shared folder at the same moment each
 # copied its own version over the other's — the other edit was only in the kept folder, nobody told. A lock file ON
 # the hub (in .backupmanager-kept/, which every version leaves out of the sync): this computer's name, process, time.
-HUB_LOCK_ME=""
+HUB_LOCK_ME="" HUB_AWAY=0
+bm_small() {   # rclone for one small thing (a lock, a list of one folder): a cloud that doesn't answer is told in two minutes. With rclone's own
+    # limits each of these took up to half an hour, and a run against a dead cloud two hours
+    RCLONE_RETRIES=1 RCLONE_LOW_LEVEL_RETRIES=2 RCLONE_CONTIMEOUT=20s RCLONE_TIMEOUT="${BM_SMALL_WAIT:-60s}" rclone "$@"
+}
 hub_lock_path() { if [[ "$1" == *: ]]; then echo "$1.backupmanager-kept/sync.lock"; else echo "${1%/}/.backupmanager-kept/sync.lock"; fi; }
 hub_machine() {   # this computer, by its machine id (two computers can share a name: raspberrypi, a cloned VM)
     { cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || cat /proc/sys/kernel/hostname; } | sha256sum | cut -c1-12
 }
 hub_lock_read() {   # PATH — prints the lock line; exit 0 read, 1 there is none, 2 couldn't read it (never "none")
     local C RC
-    C=$(rclone cat "$1" 2>/dev/null); RC=$?
+    C=$(bm_small cat "$1" 2>/dev/null); RC=$?
     (( RC == 0 )) && { printf '%s\n' "${C%%$'\n'*}"; return 0; }
     (( RC == 3 || RC == 4 )) && return 1   # (rclone: directory / file not found)
     return 2
 }
-hub_lock() {   # DEST — 0: ours (or the hub can't hold a lock: as before); 1: another run is syncing with it now
+hub_lock() {   # DEST — 0: ours (or the hub can't hold a lock: as before); 1: another run is syncing with it now, or (HUB_AWAY=1) it doesn't answer
     # (a lowered risk, not a guarantee: cloud storage has no atomic "create if missing" — two writes a moment apart
     # are caught by reading back after twice our own write's time)
-    local L C RC M T P N=0 T0 DUR
+    local L C RC M T P N=0 T0 DUR AWAY=0; HUB_AWAY=0
     L=$(hub_lock_path "$1")
     HUB_LOCK_ME="$(hub_machine) $(cat /proc/sys/kernel/random/uuid 2>/dev/null || echo "$$-$RANDOM$RANDOM") $BASHPID $(date +%s)"
     while (( N < ${HUB_LOCK_TRIES:-12} )); do      # (up to 2 minutes for a run elsewhere to finish)
         C=$(hub_lock_read "$L"); RC=$?
-        if (( RC == 2 )); then N=$((N + 1)); sleep "${HUB_LOCK_WAIT:-10}"; continue; fi   # (couldn't read: wait)
+        if (( RC == 2 )); then      # (couldn't read: wait; three times in a row: nobody there)
+            N=$((N + 1)) AWAY=$((AWAY + 1)); (( AWAY < 3 )) || { HUB_AWAY=1; break; }
+            sleep "${HUB_LOCK_WAIT:-10}"; continue
+        fi
+        AWAY=0
         if (( RC == 0 )); then
             read -r M _ P T <<<"$C"
             # (fresh and someone else's: wait — a run of this computer whose process is gone (a crash) is stale)
@@ -749,7 +757,7 @@ hub_lock() {   # DEST — 0: ours (or the hub can't hold a lock: as before); 1: 
             fi
         fi
         T0=$(date +%s%N)
-        printf '%s\n' "$HUB_LOCK_ME" | rclone rcat "$L" 2>/dev/null || { HUB_LOCK_ME=""; return 0; }
+        printf '%s\n' "$HUB_LOCK_ME" | bm_small rcat "$L" 2>/dev/null || { HUB_LOCK_ME=""; return 0; }
         DUR=$(( ($(date +%s%N) - T0) / 1000000000 ))
         sleep "${HUB_LOCK_SETTLE:-$((DUR * 2 + 2))}"
         if [[ "$(hub_lock_read "$L")" == "$HUB_LOCK_ME" ]]; then
@@ -774,13 +782,13 @@ hub_lock_refresh() {   # DEST RUN_PID — while that run goes on, its lock's tim
         (( RC == 2 )) && { N=270; continue; }        # (couldn't read it: tried again in half a minute)
         [[ "${C% *}" == "${HUB_LOCK_ME% *}" ]] || return 0   # (not ours any more)
         HUB_LOCK_ME="${HUB_LOCK_ME% *} $(date +%s)"
-        if printf '%s\n' "$HUB_LOCK_ME" | rclone rcat "$L" 2>/dev/null; then N=0; else N=270; fi
+        if printf '%s\n' "$HUB_LOCK_ME" | bm_small rcat "$L" 2>/dev/null; then N=0; else N=270; fi
     done
 }
 hub_unlock() {   # DEST — only our own (the whole token)
     [[ -n "$HUB_LOCK_ME" ]] || return 0
     local L C; L=$(hub_lock_path "$1")
-    C=$(hub_lock_read "$L") && [[ "${C% *}" == "${HUB_LOCK_ME% *}" ]] && rclone deletefile "$L" >/dev/null 2>&1
+    C=$(hub_lock_read "$L") && [[ "${C% *}" == "${HUB_LOCK_ME% *}" ]] && bm_small deletefile "$L" >/dev/null 2>&1
     HUB_LOCK_ME=""
 }
 
@@ -1276,6 +1284,11 @@ sync_worker() {
                     continue
                 fi
                 if ! hub_lock "$HS"; then
+                    if (( HUB_AWAY )); then
+                        log_msg "ERROR: $HS stopped answering before anything was synced: tried again at the next run"
+                        send_discord_missing_marker "$HS" "$([[ "$HS" == "$SOURCE" ]] && echo "Path 1" || echo "Path 2")" "it stopped answering"
+                        exit 1
+                    fi
                     log_msg "SKIPPED $SOURCE <-> $DEST: another computer (or another sync) is syncing with $HS right now - tried again next time"
                     echo "Skipped: another computer is syncing with $HS right now - tried again next time" >&2
                     exit 12

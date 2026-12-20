@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A cloud that doesn't answer is given up on soon (decided 2026-12-19)](#a-cloud-that-doesnt-answer-is-given-up-on-soon-decided-2026-12-19)
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
 - [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
 - [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
@@ -133,6 +134,16 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## A cloud that doesn't answer is given up on soon (decided 2026-12-19)
+
+Planned for the next release. Torture test: a WebDAV server that took the connection and then said nothing. Nothing was lost, but a two-way sync needed two hours to say so.
+
+- The time went into small things: reading the .sync marker, reading and writing the lock that makes computers take turns, listing the kept folders. With rclone's own limits each took up to half an hour, and each was tried several times.
+- Those small calls now give up after two minutes (`bm_small`: one retry, 20 seconds to connect, 60 seconds of silence).
+- A lock that can't be read three times in a row means nobody is there. The run ends with an error and an alert. Before, it said that another computer was syncing.
+- The copying itself keeps its 30 minutes: some servers need that long to put a big upload together, and giving up sooner sent 9 GB again and again.
+- Existing jobs get it when their files are written again (settings format 45).
 
 ## One page for the programs the app uses (decided 2026-12-19)
 

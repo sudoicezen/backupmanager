@@ -841,7 +841,7 @@ FAILURE_HINTS = [
     (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
      "The rclone settings are encrypted and a run on its own can't type the password — store it for those jobs "
      "(🩺 Doctor → rclone settings), or again if it was changed."),
-    (r"wrong password|no key found|incorrect passphrase|password is incorrect",
+    (r"wrong password|no key found|incorrect passphrase|invalid (repository )?password|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "

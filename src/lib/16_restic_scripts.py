@@ -786,6 +786,41 @@ def names_taken_out(text: str) -> str:
     return "\n".join(out)
 
 
+# bm_why's reasons → what to do now, said at the end of the alert (read on a phone, away from the app: where to go, not only what's wrong).
+# The words on the left are bm_why's own; "" = nothing to do. tests/test_next_steps.py checks that each reason is here. First match first, two at most
+NEXT_STEPS = [
+    ("ost key verification failed", "The server isn't the one this computer knows. Did you reinstall it? Then connect once in a terminal (ssh USER@SERVER) "
+                                    "and read what it says. If you didn't, find out why first."),
+    ("(wrong or missing drive)", "Plug in the right drive, then run the job again."),
+    ("wrong password (", "The backups in there aren't touched. Enter on the job › 🔑 Password & keys, and give it the right one."),
+    ("no space left there (", "Make room there, or keep fewer old versions (✏️ Edit on the job)."),
+    ("not allowed to write or read there (", "Look at who owns that folder (🔐 Ownership & Permissions), and if the drive has become read-only: "
+                                             "that can mean that it's failing."),
+    ("locked by another run - ", ""),
+    ("login rejected - ", "Reconnect it: ☁️ Sync & Cloud › Rclone: Remotes › Enter on it. Then run the job once by hand."),
+    ("can't reach it - ", "Is the drive plugged in, the server on, the network up? A job on a schedule tries again by itself."),
+    ("no repository there - ", "Is the right drive plugged in, or the server's drive mounted? Don't make a new repository: the old one is most likely still there."),
+    ("the repository there is damaged (", "Delete nothing. Look at that drive's health first (🩺 Disk Health)."),
+    ("a folder or file isn't there (", "Is a drive not mounted, or was a folder moved? Look at the job's folders (✏️ Edit)."),
+]
+NEXT_BASH = (r"""
+bm_next() {   # bm_next TEXT → what to do about the reasons in it: "👉 …" lines, two at most
+    local I N=0
+    local -a WORDS=(@@WORDS@@) STEPS=(@@STEPS@@)
+    for I in "${!WORDS[@]}"; do
+        [[ "$1" == *"${WORDS[I]}"* ]] || continue
+        printf '👉 %s\n' "${STEPS[I]}"; N=$((N + 1)); (( N < 2 && I > 0 )) || return 0      # (a server that isn't itself: that alone)
+    done
+    return 0
+}
+bm_step() {   # → the same for what this run's log says last, with an empty line before it (an alert sent before the run's own summary:
+    # the summary is held back then, as a repeat)
+    local S; S=$(bm_next "$(bm_why "$RUN_LOG" "${RUN_SEG:-1}")"); [[ -z "$S" ]] || printf '\n\n%s' "$S"
+}
+""".replace("@@WORDS@@", " ".join(shlex.quote(w) for w, s in NEXT_STEPS if s))
+             .replace("@@STEPS@@", " ".join(shlex.quote(s) for _w, s in NEXT_STEPS if s)))
+
+
 # why a run failed, in plain words — read from the tool's own output for that one destination (the matched line is
 # kept in brackets, so nothing is hidden); and which files couldn't be read
 WHY_BASH = r"""
@@ -806,7 +841,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     }
     if L=$(grep -E '^ERROR: Path [12] \(.*(went away while it ran|looked at after the run)' <<<"$E" | tail -n 1 | cut -c8-400); [[ -n "$L" ]]; then
         echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
-    elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid (repository )?password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
     elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (free )?(storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
@@ -846,6 +881,7 @@ bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't
 """
 WHY_BASH = WHY_BASH.replace("@@LOGIN_REFUSED@@", shlex.quote(LOGIN_REFUSED)).replace("@@NAMES_OUT@@", " ".join(
     "-e " + shlex.quote(f"s~{p}~{r}~" + ("" if "|" in r else "g")) for p, r in NAMES_OUT))
+WHY_BASH += NEXT_BASH
 
 
 # what a run did NOT back up, and why: a report file per run that skipped something (attached to its ⚠️ alert), read
@@ -1189,7 +1225,7 @@ ensure_repo() {{
     if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp" <<< "$CHECK"; then
         log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
         [[ -n "$MODE" ]] && return 1
-        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        notify_discord "❌ Restic: the repository can't be opened" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched.$(bm_step)"
         return 1
     fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
@@ -1214,7 +1250,7 @@ ensure_repo() {{
         return 0
     fi
     log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
-    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK"
+    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK$(bm_step)"
     return 1
 }}
 
@@ -1777,6 +1813,7 @@ SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
 SUMMARY+="$WARN_NOTES"
+NEXT=$(bm_next "$SUMMARY"); [[ -n "$NEXT" ]] && SUMMARY+=$'\\n\\n'"$NEXT"
 if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     log_line "Restic backup '{slug}' finished with errors: $SUMMARY"
     notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"

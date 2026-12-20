@@ -909,11 +909,13 @@ send_discord_error() {
     grep -q "not deleting files as there were IO errors" "$RUN_LOG" 2>/dev/null && \
         LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
     log_msg "$LAST_ERR"
+    local NEXT; NEXT=$(bm_next "$LAST_ERR")
     bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     HOST=$(uname -n)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
-        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
+        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR${NEXT:+$'\n\n'$NEXT}"
     LAST_ERR=$(json_escape "$LAST_ERR")
+    [[ -n "$NEXT" ]] && NEXT=$',\n      { "name": "What to do", "value": "'"$(json_escape "$NEXT")"'", "inline": false }'
     PAYLOAD=$(cat <<EOF
 {
   "username": "Rclone Sync Bot",
@@ -924,7 +926,7 @@ send_discord_error() {
       { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
       { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Exit Code", "value": "\`$CODE\`", "inline": true },
-      { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }
+      { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }$NEXT
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }]

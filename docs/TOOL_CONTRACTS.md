@@ -70,6 +70,7 @@ Oldest we support: 1.2 (Ubuntu 24.04). Borg 2 is another program in many ways an
 | KO-2 | `snapshot list --json` is a list with `id`, `startTime`, `source` | which backups there are, how old | nothing so far |
 | KO-3 | `diff` starts a missing file's line with "removed " | "are files missing since last time?" | nothing so far |
 | KO-4 | With `--show-identical`, `snapshot list --json` has every snapshot, also one equal to the one before | counting and checking them | nothing so far |
+| KO-5 | A wrong password: "invalid repository password" | the alert's reason and what to do | nothing so far |
 
 ## rsync
 

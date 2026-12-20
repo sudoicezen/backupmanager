@@ -741,7 +741,7 @@ def excl_text(items) -> str:
 # Format 44 (after 2026.12.16.1): the advanced choices (a mirror stops by share too, kept copies make room oldest first, reminders), restic's
 # 30-day hold, and a word when a job has almost stopped moving.
 # Format 45 (2026.12.20.2): a sync's programs aren't told that systemd started the run (rclone 1.60 wrote its log another way then).
-# Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes.
+# Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes; a failure alert says what to do next.
 SETTINGS_FORMAT = 46
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
@@ -5034,6 +5034,7 @@ if [ -n "$DRY" ]; then   # (a dry run sends no alert, but never ends well when a
     [ $FAILED -gt 0 ] && {{ echo "!!! $FAILED of $NDEST destination(s) failed the dry run"; exit 1; }}
     exit 0
 fi
+NEXT=$(bm_next "$ALL"); [ -z "$NEXT" ] || ALL="$ALL"$'\n\n'"$NEXT"
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
     if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi
@@ -12081,11 +12082,13 @@ send_discord_error() {
     grep -q "not deleting files as there were IO errors" "$RUN_LOG" 2>/dev/null && \
         LAST_ERR+=" - and because of it nothing was removed in Path 2 this run (rclone's own safety: the mirror catches up once every file can be read)"
     log_msg "$LAST_ERR"
+    local NEXT; NEXT=$(bm_next "$LAST_ERR")
     bm_gate "Sync failed" 15158332 || return 0   # (repeats: the job's "when it keeps failing" setting)
     HOST=$(uname -n)
     send_extras "⚠️ Sync Failed ($MODE, job $JOB_ID) on $HOST" 15158332 \
-        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR"
+        "Path 1: $SRC"$'\n'"Path 2: $DST"$'\n'"Exit code $CODE: $LAST_ERR${NEXT:+$'\n\n'$NEXT}"
     LAST_ERR=$(json_escape "$LAST_ERR")
+    [[ -n "$NEXT" ]] && NEXT=$',\n      { "name": "What to do", "value": "'"$(json_escape "$NEXT")"'", "inline": false }'
     PAYLOAD=$(cat <<EOF
 {
   "username": "Rclone Sync Bot",
@@ -12096,7 +12099,7 @@ send_discord_error() {
       { "name": "Path 1", "value": "\`$(json_escape "$SRC")\`", "inline": false },
       { "name": "Path 2", "value": "\`$(json_escape "$DST")\`", "inline": false },
       { "name": "Exit Code", "value": "\`$CODE\`", "inline": true },
-      { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }
+      { "name": "Last Error", "value": "\`\`\`$LAST_ERR\`\`\`", "inline": false }$NEXT
     ],
     "timestamp": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   }]
@@ -18930,6 +18933,41 @@ def names_taken_out(text: str) -> str:
     return "\n".join(out)
 
 
+# bm_why's reasons → what to do now, said at the end of the alert (read on a phone, away from the app: where to go, not only what's wrong).
+# The words on the left are bm_why's own; "" = nothing to do. tests/test_next_steps.py checks that each reason is here. First match first, two at most
+NEXT_STEPS = [
+    ("ost key verification failed", "The server isn't the one this computer knows. Did you reinstall it? Then connect once in a terminal (ssh USER@SERVER) "
+                                    "and read what it says. If you didn't, find out why first."),
+    ("(wrong or missing drive)", "Plug in the right drive, then run the job again."),
+    ("wrong password (", "The backups in there aren't touched. Enter on the job › 🔑 Password & keys, and give it the right one."),
+    ("no space left there (", "Make room there, or keep fewer old versions (✏️ Edit on the job)."),
+    ("not allowed to write or read there (", "Look at who owns that folder (🔐 Ownership & Permissions), and if the drive has become read-only: "
+                                             "that can mean that it's failing."),
+    ("locked by another run - ", ""),
+    ("login rejected - ", "Reconnect it: ☁️ Sync & Cloud › Rclone: Remotes › Enter on it. Then run the job once by hand."),
+    ("can't reach it - ", "Is the drive plugged in, the server on, the network up? A job on a schedule tries again by itself."),
+    ("no repository there - ", "Is the right drive plugged in, or the server's drive mounted? Don't make a new repository: the old one is most likely still there."),
+    ("the repository there is damaged (", "Delete nothing. Look at that drive's health first (🩺 Disk Health)."),
+    ("a folder or file isn't there (", "Is a drive not mounted, or was a folder moved? Look at the job's folders (✏️ Edit)."),
+]
+NEXT_BASH = (r"""
+bm_next() {   # bm_next TEXT → what to do about the reasons in it: "👉 …" lines, two at most
+    local I N=0
+    local -a WORDS=(@@WORDS@@) STEPS=(@@STEPS@@)
+    for I in "${!WORDS[@]}"; do
+        [[ "$1" == *"${WORDS[I]}"* ]] || continue
+        printf '👉 %s\n' "${STEPS[I]}"; N=$((N + 1)); (( N < 2 && I > 0 )) || return 0      # (a server that isn't itself: that alone)
+    done
+    return 0
+}
+bm_step() {   # → the same for what this run's log says last, with an empty line before it (an alert sent before the run's own summary:
+    # the summary is held back then, as a repeat)
+    local S; S=$(bm_next "$(bm_why "$RUN_LOG" "${RUN_SEG:-1}")"); [[ -z "$S" ]] || printf '\n\n%s' "$S"
+}
+""".replace("@@WORDS@@", " ".join(shlex.quote(w) for w, s in NEXT_STEPS if s))
+             .replace("@@STEPS@@", " ".join(shlex.quote(s) for _w, s in NEXT_STEPS if s)))
+
+
 # why a run failed, in plain words — read from the tool's own output for that one destination (the matched line is
 # kept in brackets, so nothing is hidden); and which files couldn't be read
 WHY_BASH = r"""
@@ -18950,7 +18988,7 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     }
     if L=$(grep -E '^ERROR: Path [12] \(.*(went away while it ran|looked at after the run)' <<<"$E" | tail -n 1 | cut -c8-400); [[ -n "$L" ]]; then
         echo "$L"     # (a sync's own words: what the tool said about it are only the consequences)
-    elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid password|password is incorrect'); [[ -n "$L" ]]; then
+    elif L=$(_bm_pick 'wrong password|no key found|incorrect passphrase|passphrase.*(incorrect|wrong)|invalid (repository )?password|password is incorrect'); [[ -n "$L" ]]; then
         echo "wrong password ($L)"
     elif L=$(_bm_pick 'no space left|quota exceeded|insufficient (free )?(storage|space)|storage quota|disk full|ENOSPC|not enough (free )?space'); [[ -n "$L" ]]; then
         echo "no space left there ($L)"
@@ -18990,6 +19028,7 @@ bm_unreadable() {   # bm_unreadable LOGFILE [FIRST_LINE] → "N file(s) couldn't
 """
 WHY_BASH = WHY_BASH.replace("@@LOGIN_REFUSED@@", shlex.quote(LOGIN_REFUSED)).replace("@@NAMES_OUT@@", " ".join(
     "-e " + shlex.quote(f"s~{p}~{r}~" + ("" if "|" in r else "g")) for p, r in NAMES_OUT))
+WHY_BASH += NEXT_BASH
 
 
 # what a run did NOT back up, and why: a report file per run that skipped something (attached to its ⚠️ alert), read
@@ -19333,7 +19372,7 @@ ensure_repo() {{
     if grep -qiE "dial tcp|connection (refused|reset|timed out)|no such host|network is unreachable|i/o timeout|context deadline|no route to host|x509|unauthorized|access ?denied|permission denied|Resolving password|wrong password|could not resolve|connection closed|kex_exchange|host key verification failed|not found in known_hosts|unexpected eof|unable to start the sftp" <<< "$CHECK"; then
         log_line "ERROR: can't open $(bm_hide_pw <<< "$RESTIC_REPOSITORY"): $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
         [[ -n "$MODE" ]] && return 1
-        notify_discord "❌ Restic: the repository can't be reached" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched."
+        notify_discord "❌ Restic: the repository can't be opened" 15158332 "Nothing was backed up there: $(bm_hide_pw <<< "$CHECK" | grep -v '^$' | grep -viE 'Is there a repository|^/|following location' | tail -n 2 | cut -c1-400). The backups in it aren't touched.$(bm_step)"
         return 1
     fi
     if [[ $RC -eq 10 ]] || grep -qiE "does not exist|Is there a repository at the following location" <<< "$CHECK"; then
@@ -19358,7 +19397,7 @@ ensure_repo() {{
         return 0
     fi
     log_line "ERROR: cannot open repository $RESTIC_REPOSITORY (exit $RC): $CHECK"
-    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK"
+    notify_discord "⚠️ Restic Repository Unreachable" 15158332 "$CHECK$(bm_step)"
     return 1
 }}
 
@@ -19921,6 +19960,7 @@ SUMMARY="Backed up to ${{#OK_REPOS[@]}} of ${{#REPOS[@]}} repositories."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
 SUMMARY+="$WARN_NOTES"
+NEXT=$(bm_next "$SUMMARY"); [[ -n "$NEXT" ]] && SUMMARY+=$'\\n\\n'"$NEXT"
 if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     log_line "Restic backup '{slug}' finished with errors: $SUMMARY"
     notify_discord "⚠️ Restic Backup Partly Failed" 15158332 "$SUMMARY"
@@ -21211,6 +21251,7 @@ SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
 SUMMARY+="$NOTES"
+NEXT=$(bm_next "$SUMMARY"); [[ -n "$NEXT" ]] && SUMMARY+=$'\\n\\n'"$NEXT"
 if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     log_line "{label} backup '$JOB_SLUG' finished with errors: $SUMMARY"
     notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
@@ -21420,7 +21461,7 @@ repo_ready() {{
         return 1
     fi
     log_line "ERROR: cannot open Borg repository $BORG_REPO (exit $RC): $OUT"
-    notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT"
+    notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT$(bm_step)"
     return 1
 }}
 
@@ -21659,7 +21700,7 @@ repo_ready() {{
         return 1
     fi
     log_line "ERROR: cannot connect to Kopia repository $REPO_SPEC: $OUT"
-    notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT"
+    notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT$(bm_step)"
     return 1
 }}
 
@@ -44893,7 +44934,7 @@ FAILURE_HINTS = [
     (r"set RCLONE_CONFIG_PASS|unable to decrypt configuration|couldn.t decrypt configuration",
      "The rclone settings are encrypted and a run on its own can't type the password — store it for those jobs "
      "(🩺 Doctor → rclone settings), or again if it was changed."),
-    (r"wrong password|no key found|incorrect passphrase|password is incorrect",
+    (r"wrong password|no key found|incorrect passphrase|invalid (repository )?password|password is incorrect",
      "The password doesn't open this repository — Enter on the job → 🔑 Password & keys."),
     (r"already locked|repository is locked",
      "Another run (or one that was cut off) holds a lock — wait a minute and run it again, or Enter on the job → "

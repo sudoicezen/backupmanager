@@ -710,6 +710,7 @@ SUMMARY="Backed up to ${{#OK_REPOS[@]}} of $N_REPOS destination(s)."
 for R in "${{OK_REPOS[@]}}"; do SUMMARY+=$'\\n'"✓ $R"; done
 for R in "${{FAILED_REPOS[@]}}"; do SUMMARY+=$'\\n'"✗ $R"; done
 SUMMARY+="$NOTES"
+NEXT=$(bm_next "$SUMMARY"); [[ -n "$NEXT" ]] && SUMMARY+=$'\\n\\n'"$NEXT"
 if (( ${{#FAILED_REPOS[@]}} > 0 )); then
     log_line "{label} backup '$JOB_SLUG' finished with errors: $SUMMARY"
     notify_discord "⚠️ {label} Backup Partly Failed" 15158332 "$SUMMARY"
@@ -919,7 +920,7 @@ repo_ready() {{
         return 1
     fi
     log_line "ERROR: cannot open Borg repository $BORG_REPO (exit $RC): $OUT"
-    notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT"
+    notify_discord "⚠️ Borg Repository Unreachable" 15158332 "$OUT$(bm_step)"
     return 1
 }}
 
@@ -1158,7 +1159,7 @@ repo_ready() {{
         return 1
     fi
     log_line "ERROR: cannot connect to Kopia repository $REPO_SPEC: $OUT"
-    notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT"
+    notify_discord "⚠️ Kopia Repository Unreachable" 15158332 "$OUT$(bm_step)"
     return 1
 }}
 

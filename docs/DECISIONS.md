@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [An alert says what to do next (decided 2026-12-20)](#an-alert-says-what-to-do-next-decided-2026-12-20)
 - [Tests with the old tools and the newest, from one list (decided 2026-12-20)](#tests-with-the-old-tools-and-the-newest-from-one-list-decided-2026-12-20)
 - [A cloud that doesn't answer is given up on soon (decided 2026-12-19)](#a-cloud-that-doesnt-answer-is-given-up-on-soon-decided-2026-12-19)
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
@@ -137,6 +138,18 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## An alert says what to do next (decided 2026-12-20)
+
+An alert is read on a phone, away from the app. It said what went wrong, not where to go. The app's windows already did.
+
+- `NEXT_STEPS` (src/lib/16_restic_scripts.py) has one step for each reason `bm_why` gives. Syncs, backup jobs and Backrest plans all use it.
+- Two steps at most. None when there's nothing to do (a lock goes by itself). A server that isn't the one it was is said alone: "try again" would
+  be the wrong advice beside it.
+- A step never says to delete or to make something new. Where that's tempting (no repository there), it says not to.
+- A new reason without a step fails `tests/test_next_steps.py`.
+
+Planned for the next release. Job files are written again once (settings format 46, not released yet).
 
 ## Tests with the old tools and the newest, from one list (decided 2026-12-20)
 

@@ -986,6 +986,7 @@ if [ -n "$DRY" ]; then   # (a dry run sends no alert, but never ends well when a
     [ $FAILED -gt 0 ] && {{ echo "!!! $FAILED of $NDEST destination(s) failed the dry run"; exit 1; }}
     exit 0
 fi
+NEXT=$(bm_next "$ALL"); [ -z "$NEXT" ] || ALL="$ALL"$'\n\n'"$NEXT"
 if [ $FAILED -gt 0 ]; then
     echo "!!! $FAILED of $NDEST destination(s) failed"
     if [ "$NDEST" -gt 1 ]; then T="❌ Backup failed for $FAILED of $NDEST destinations"; else T="❌ Backup failed"; fi

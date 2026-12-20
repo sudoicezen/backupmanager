@@ -360,6 +360,12 @@ def test_ko_4_two_the_same(ko):
     assert len(json.loads(ko("snapshot", "list", "--show-identical", "--json", "a")[1])) == 2
 
 
+def test_ko_5_a_wrong_password(ko):
+    ko("repository", "disconnect")
+    code, _, said = ko("repository", "connect", "filesystem", "--path", str(Path("repo").resolve()), KOPIA_PASSWORD="two")
+    assert code != 0 and "invalid repository password" in said, said
+
+
 # ---- rsync
 
 @pytest.fixture()

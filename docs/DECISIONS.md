@@ -8,6 +8,8 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [An empty list is only wrong when it ought to hold something (decided 2026-12-20)](#an-empty-list-is-only-wrong-when-it-ought-to-hold-something-decided-2026-12-20)
+- [A form's own buttons are looked at first (decided 2026-12-20)](#a-forms-own-buttons-are-looked-at-first-decided-2026-12-20)
 - [A test's pause counts only the time the app could work (decided 2026-12-20)](#a-tests-pause-counts-only-the-time-the-app-could-work-decided-2026-12-20)
 - [Two windows that depended on who was faster (decided 2026-12-20)](#two-windows-that-depended-on-who-was-faster-decided-2026-12-20)
 - [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
@@ -116,6 +118,25 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## An empty list is only wrong when it ought to hold something (decided 2026-12-20)
+
+The Doctor looks for files a power cut left empty. For syncs it looked at every list beside the script, and "Skip these" is empty for most
+people: after the update to 2026.12.20.3 the owner's server showed two red rows for each healthy sync, and "Write the job's files again" couldn't
+take them away. Restic and Borg had this right. Now the Doctor works out what each list should hold (`sync_helper_files`) and only calls one
+empty when it shouldn't be. So a "Skip these" list that really was emptied is still said, and that one matters: skipped files
+would be copied or deleted.
+
+Released in 2026.12.20.4. Jobs and settings don't change.
+
+## A form's own buttons are looked at first (decided 2026-12-20)
+
+Reported by the owner: 📂 Browse in "Back Up Config Now" closed the app. Beside a text box `x`, a form puts a button `f-x-browse`; this form's own
+button had the id `browse`, so `f-browse` was read as "the Browse of a box called f". Broken since 2026.12.07.56. Not renamed but put right in
+`FormModal`: the buttons a form brings itself are looked up first, so no id can be mistaken any more. The test that presses every button on
+every page now also presses the buttons in the windows those open; before, it only opened and closed them.
+
+Released in 2026.12.20.4. Jobs and settings don't change.
 
 ## A test's pause counts only the time the app could work (decided 2026-12-20)
 

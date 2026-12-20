@@ -2363,3 +2363,39 @@ def test_ui_a_pause_waits_for_a_busy_computer():
         await pilot.pause(0.4)
         assert done
     _in_app(check, (80, 24))
+
+
+@pytest.mark.parametrize("name", ["browse", "add", "my-browse", "my-add"])
+def test_ui_a_forms_own_button_does_its_own_thing(name):
+    """The owner, 2026-12-20: 📂 Browse in "Back Up Config Now" ended the app (its button's id, f-browse, read as "the Browse of box f")."""
+    async def check(app, pilot):
+        pressed = []
+        app.push_screen(BM.FormModal("Look", [{"kind": "button", "id": name, "label": "Go", "on_press": lambda modal: pressed.append(modal)}]))
+        await pilot.pause(0.5)
+        app.screen.query_one(f"#f-{name}").press()
+        await pilot.pause(0.3)
+        assert pressed == [app.screen]
+    _in_app(check, (100, 40))
+
+
+def test_ui_the_config_backup_is_saved_where_you_browse_to(tmp_path, monkeypatch):
+    """The whole way: the page's button, 📂 Browse, a folder picked, Create: the backup goes there."""
+    made = []
+    monkeypatch.setattr(BM.BackupManagerApp, "_cfgbak_create_worker", lambda self, cats, folder, src, pw: made.append(folder))
+    monkeypatch.setattr(BM.BackupManagerApp, "_cfgbak_sudo_first", lambda self, cats: None)
+
+    async def check(app, pilot):
+        app.cfgbak_entries = [{"cat": next(iter(BM.CFGBAK_CATEGORIES))[0], "root": False, "readable": True, "path": "x"}]
+        app._cfgbak_create()
+        await pilot.pause(0.5)
+        form = app.screen
+        form.query_one("#f-browse").press()
+        await pilot.pause(0.5)
+        assert isinstance(app.screen, BM.FolderBrowserModal)
+        app.screen.dismiss(str(tmp_path))
+        await pilot.pause(0.3)
+        form.query_one("#f-encrypt").value = "none"
+        form.query_one("#form-ok").press()
+        await pilot.pause(0.5)
+        assert made == [str(tmp_path)]
+    _in_app(check, (120, 50))

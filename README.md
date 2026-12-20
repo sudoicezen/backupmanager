@@ -351,6 +351,14 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.20.4
+
+**You can choose the folder for your config backup again.** When you pressed "📂 Browse for the folder…" in 💾 Back Up Config Now…, the whole
+app closed. Nothing was saved, and nothing was lost.
+
+**The Setup Doctor no longer calls healthy syncs broken.** Since 2026.12.20.1 it showed red rows for a sync that has nothing to skip: a file was
+"empty" and the sync "doesn't run". It did run. You don't have to do anything: the rows go away with this update. Your jobs stay as they are.
+
 ### 2026.12.20.3
 
 **Saving a one-way sync could close the app.** Before it's saved, you're shown what it would copy and delete. With small folders that look
@@ -513,36 +521,6 @@ replaced the newer one. The replaced copies are in `.backupmanager-kept` for the
   Kopia's check, which read its own cache; a check whose alert never arrived; "Test" for notifications with nothing set up.
 
 Existing jobs: their files are written again once, after you say yes (settings format 43). Everything found, and what's still open: docs/REVIEW-2026-12-15.md.
-
-### 2026.12.15.3
-
-**Please update: two serious bugs with restic jobs.**
-
-**1. A restic job saved from its form was named "Yearly"**, whatever you typed (since 2026.12.10.138). A second job
-replaced the first one, and editing a job made a second one next to it. **If you have a job called "Yearly" (or "the Last
-N"):** open 🛟 Backups › Restic and check which folders it backs up. Jobs it replaced no longer run: add them again, with
-their old repository and password (the password is kept as `Yearly.pass.old-<date>` in
-`~/.config/backupmanager/restic-secrets`, and the backups themselves aren't touched). Jobs made with the first-backup
-guide, and Borg, Kopia, tar and Backrest jobs, were never affected.
-
-**2. A restic job with every "keep" number at 0 could lose all its backups.** With 0 for daily, weekly,
-monthly and yearly there is no rule for what to keep. restic then keeps everything, and so did this app — until
-2026.12.10.195. Since then one run removed **every** backup of that job and reported success. Now nothing is removed, the
-log says why, and the form asks for at least one number (or -1 to keep them all). Jobs with any number above 0 were
-never affected. At its first start this version asks to write your job files again: say yes, that brings the fix to them.
-
-**Also fixed**
-- **Updating while a backup was running** could break that run without an alert: scripts are now swapped in whole.
-- **Real-time syncs** no longer miss a file saved during a long first run, or while ▶ Sync now was running.
-- **Two-way syncs:** a folder that couldn't be listed for a moment was taken for an empty one, so an older copy could
-  win over a newer file. Now nothing is changed, and the next run tries again.
-- **tar backups to a slow server** get 30 minutes for its answer too, instead of being sent again and again.
-- Restore drills wait for a repository that's in use instead of reporting a failed restore. A first backup that takes
-  days is no longer "overdue" while it runs.
-- Merging a converted Backrest plan into another job keeps its own rules for what to keep.
-- One job file that can't be written no longer stops the others from being rewritten; Proxmox Backup Server jobs are
-  rewritten too.
-- Add-on **WireGuard**: setting a host up again through its own tunnel no longer cuts it off.
 <!-- recent-changes:end -->
 
 ## License

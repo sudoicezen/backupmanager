@@ -1576,6 +1576,11 @@ class FormModal(ModalScreen[dict | None]):
             self.dismiss(None)
             return
         bid = event.button.id or ""
+        # (the form's own buttons first: one with the id "browse" was taken for the 📂 Browse beside a text box)
+        btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
+        if btn:
+            btn["on_press"](self)
+            return
         if bid.startswith("f-") and bid.endswith("-add"):
             add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
             return
@@ -1601,10 +1606,6 @@ class FormModal(ModalScreen[dict | None]):
             self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
                                                     title="📂 Choose a Folder" if folder else "📄 Choose a File",
                                                     files=not folder), chosen)
-            return
-        btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
-        if btn:
-            btn["on_press"](self)
             return
         if bid != "form-ok":
             return

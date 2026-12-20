@@ -5,6 +5,14 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.20.4
+
+**You can choose the folder for your config backup again.** When you pressed "📂 Browse for the folder…" in 💾 Back Up Config Now…, the whole
+app closed. Nothing was saved, and nothing was lost.
+
+**The Setup Doctor no longer calls healthy syncs broken.** Since 2026.12.20.1 it showed red rows for a sync that has nothing to skip: a file was
+"empty" and the sync "doesn't run". It did run. You don't have to do anything: the rows go away with this update. Your jobs stay as they are.
+
 ### 2026.12.20.3
 
 **Saving a one-way sync could close the app.** Before it's saved, you're shown what it would copy and delete. With small folders that look

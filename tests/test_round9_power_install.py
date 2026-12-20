@@ -208,6 +208,7 @@ def test_saving_flushes_each_file_once(world, monkeypatch):
     """A slow disk takes 10 to 60 ms for a flush: a save stays under two dozen of them, and saving again without a change makes no file anew."""
     w, n = world, []
     job, st, real = w.job("r"), {}, os.fsync
+    assert BM.generate_restic_backup_files(w.job("first"), st)[0]      # (the very first save also makes the app's own files: two more, once)
     with monkeypatch.context() as m:
         m.setattr(BM.os, "fsync", lambda fd: (n.append(1), real(fd))[1])
         assert BM.generate_restic_backup_files(job, st)[0]
@@ -547,3 +548,30 @@ def test_restore_script_flushes_before_it_moves(tmp_path):
     said = log.read_text().splitlines()
     assert r.returncode == 0 and dest.read_text() == "new", r.stderr
     assert [x.split()[0] for x in said] == ["sync", "mv", "sync"] and "restoring" in said[0] and said[2].startswith("sync -f"), said
+
+
+@pytest.mark.parametrize("skip", [[], ["*.tmp"]])
+def test_a_sync_with_nothing_to_skip_isnt_broken(world, tmp_path, skip):
+    """The owner's server, 2026-12-20, after the update: two red rows for every sync. Its "Skip these" list was empty because nothing is skipped."""
+    for d in ("a", "b"):
+        (tmp_path / d).mkdir()
+    cloud = {"id": "clouds", "label": "clouds", "source": "one:x", "dest": "two:y", "mode": "oneway", "trigger": "manual"}       # (no folder here at all)
+    job = {"id": "pics", "label": "pics", "source": str(tmp_path / "a"), "dest": str(tmp_path / "b"), "mode": "oneway", "trigger": "manual", "skip": skip}
+    st = {"syncs": [job, cloud], "mounts": [], "scripts_dir": str(world.scripts)}
+    for j in st["syncs"]:
+        script = BM.sync_script_path(st, j)
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text(BM.render_sync_script(st, j))
+        for k, text in BM.sync_helper_files(st, j).items():
+            BM.helper_path(script, k).write_text(text)
+
+    def said():
+        return [r["problem"] for r in BM.doctor_checks(st) if EMPTY in r["problem"]]
+    assert said() == []
+    lists = BM.sync_script_path(st, job)
+    for k in ("source", "dests", "watch-exclude", "places", *(["skip"] if skip else [])):       # (what ought to hold something still is said)
+        f = BM.helper_path(lists, k)
+        text = f.read_text()
+        f.write_text("")
+        assert len(said()) == 1 and f.name in said()[0], (k, said())
+        f.write_text(text)

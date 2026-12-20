@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Snapshot schedules keep their names in the script (decided 2026-12-20)](#snapshot-schedules-keep-their-names-in-the-script-decided-2026-12-20)
 - [Two backups within one second (decided 2026-12-20)](#two-backups-within-one-second-decided-2026-12-20)
 - [Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)](#pre-backup-steps-and-imported-plans-keep-their-names-in-the-script-decided-2026-12-20)
 - [Kopia's and tar's folders live in files beside the script too (decided 2026-12-20)](#kopias-and-tars-folders-live-in-files-beside-the-script-too-decided-2026-12-20)
@@ -123,6 +124,13 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Snapshot schedules keep their names in the script (decided 2026-12-20)
+
+Backup jobs read their folders from small files beside the script, because they have lists of them. A snapshot schedule has one name, or
+two on Btrfs, each quoted in one place, and root runs it: a file more would be one more thing root has to trust. So they stay in
+the script, as with pre-backup steps. Proven by real runs with quotes, `$(…)`, line breaks and the like in both folder names
+(tests/test_awkward_steps.py), with a stand-in for the `btrfs` and `zfs` commands. Existing schedules don't change.
 
 ## A test's pause counts only the time the app could work (decided 2026-12-20)
 

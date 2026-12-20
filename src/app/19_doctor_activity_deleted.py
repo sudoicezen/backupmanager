@@ -151,6 +151,13 @@
                 self._doctor_refresh_safe()
             items.append(("✅ It's saved now (somewhere that isn't this computer)", saved))
             return items
+        if act == "brmoved":
+            def moved() -> None:
+                plans = {br_plan_key(j) for j in self.state.get("backrest_jobs") or [] if j.get("timer_enabled", True)}
+                self.state["br_moved_ok"] = sorted(plans | set(self.state.get("br_moved_ok") or []))
+                save_state(self.state)
+                self._doctor_refresh_safe()
+            return items + [("✅ Backrest doesn't run these plans any more", moved)]
         if act:
             items.append(((f"🔀 {r['fix']}…" if act.startswith(("merge:", "msync:", "markers")) else f"🔧 {r['fix']}"),
                           lambda: self._doctor_fix(kind, job, act)))

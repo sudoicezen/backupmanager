@@ -146,6 +146,11 @@ def backrest_running() -> bool:
         return False
 
 
+def br_plan_key(job: dict) -> str:
+    """A moved plan as Backrest knows it (its name here may change)."""
+    return str(job.get("plan_id") or job.get("name") or "")
+
+
 def map_to_host(path: str, mounts: list[dict]) -> str | None:
     """Container path → host path through the longest matching mount (None = not on any mount)."""
     p = path.rstrip("/") or "/"

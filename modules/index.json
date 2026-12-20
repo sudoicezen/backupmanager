@@ -4,10 +4,10 @@
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
-   "version": 14,
-   "sha256": "98ef2982f15b341a3babc16fc7f8a0ea0c7ac8bc91b04d3d2ef7fff939e32b9f",
+   "version": 15,
+   "sha256": "7ff41b655661cbd882d0a8767b312432ddd5a48dbfc2402f2bf25610dbaf6715",
    "core_min": "2026.12.20.1",
-   "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so"
+   "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so; a plan moved again is asked about again"
   },
   "container_common.py": {
    "id": "container_common",

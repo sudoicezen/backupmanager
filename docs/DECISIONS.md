@@ -8,6 +8,8 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- ["Does Backrest still run these?" is asked once (2026-12-20)](#does-backrest-still-run-these-is-asked-once-2026-12-20)
+- [A stuck run has a reason of its own (2026-12-20)](#a-stuck-run-has-a-reason-of-its-own-2026-12-20)
 - [Three checks on the work itself (decided 2026-12-20)](#three-checks-on-the-work-itself-decided-2026-12-20)
 - [Snapshot schedules keep their names in the script (decided 2026-12-20)](#snapshot-schedules-keep-their-names-in-the-script-decided-2026-12-20)
 - [Two backups within one second (decided 2026-12-20)](#two-backups-within-one-second-decided-2026-12-20)
@@ -127,6 +129,12 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## "Does Backrest still run these?" is asked once (2026-12-20)
+
+The Doctor's line about Backrest still running came on every visit on the owner's server, where Backrest has no plans left. Whether it still has them
+can only be read in its settings, which belong to root and whose place isn't kept. So it's a question, answered with Enter, kept for exactly those plans
+(`br_moved_ok`); a plan moved later, or moved again, is asked about. The wrong answer costs history, so nothing is assumed.
 
 ## A stuck run has a reason of its own (2026-12-20)
 

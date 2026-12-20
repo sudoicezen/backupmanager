@@ -912,6 +912,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                         cok, cmsg, _sc = install_check("backrest", job, self.state)
                         msg += f" Repository checks: {cmsg}"
                 (moved if ok else left).append(view["plan_id"])
+                # (moved now: whether Backrest still runs it is asked anew)
+                self.state["br_moved_ok"] = [x for x in self.state.get("br_moved_ok") or [] if x != view["plan_id"]]
                 notes.append(("✅ " if ok else "❌ ") + f"{view['plan_id']}: {msg}")
             save_state(self.state)
             if opts.get("stop") and container and left:

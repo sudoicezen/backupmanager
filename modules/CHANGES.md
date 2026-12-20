@@ -70,6 +70,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## Backrest importer (`backrestimport`)
 
+- **15** (next) — after moving a plan here again, the Setup Doctor asks again whether Backrest still runs it.
 - **14** (2026-12-20) — after an import where a plan failed, only the plans that moved are named to turn off in Backrest, and the failed ones are said to stay on; "every 18 hours" (or any step that doesn't fit a day) runs every 12 hours (the nearest even step, more often) and says so — it ran at 00:00 and 18:00.
 - **13** (2026-12-20) — a plan with a folder that's away, or not compared yet, is run before it's converted; backups it keeps on purpose are still let go when their days are over.
 - **12** (2026-12-20) — a converted job's password is on the disk before the plan is switched off.

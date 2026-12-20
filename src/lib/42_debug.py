@@ -1742,14 +1742,15 @@ def doctor_checks(state: dict) -> list[dict]:
                 "sudocheck")
     # (plans moved here from Backrest while Backrest itself still runs: both back up, both thin the same snapshots —
     # "keep the last 30" then covers half the time, and Backrest's repository rule thins this app's snapshots too)
-    br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True)]
+    # (from here it can't be seen which plans Backrest still has: asked, and the answer kept for exactly these plans)
+    said = set(state.get("br_moved_ok") or [])
+    br_jobs = [j for j in state.get("backrest_jobs") or [] if j.get("timer_enabled", True) and br_plan_key(j) not in said]
     if br_jobs and backrest_running():
-        # (ℹ️, not ⚠️: from here it can't be seen whether Backrest still runs THESE plans or only others now)
         add("ℹ️", "backrest", br_jobs[0],
-            f"Backrest is still running on this computer, and {len(br_jobs)} of its plans now run here too — if it still "
-            "runs them, both back up and both remove old snapshots (each keeps half the history it should).",
-            "In Backrest, turn those plans' schedules off (or stop its container once nothing else needs it). If "
-            "Backrest only runs other plans now, this is fine.")
+            f"Backrest is still running on this computer. Does it still run the {len(br_jobs)} plan(s) you moved here? Then both back up, "
+            "and both remove old snapshots: you'd keep about half the history you asked for.",
+            "Look in Backrest: if those plans are gone or switched off there, all is well. Say so with Enter on this line, and it isn't "
+            "asked again. If they still run there, switch them off there.", "brmoved")
     return out
 
 

@@ -37,9 +37,9 @@
       "notes": "a folder or description with the word \"error\" in it can be shared; what the firewall box does when no network is given is said as it is"
     },
     "backrestimport": {
-      "version": 14,
+      "version": 15,
       "core_min": "2026.12.10.254",
-      "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so"
+      "notes": "a plan that failed to import is never said to turn off in Backrest; an hour step that doesn't fit a day runs evenly, more often, and says so; a plan moved again is asked about again"
     },
     "disktools": {
       "version": 7,

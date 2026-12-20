@@ -10472,9 +10472,34 @@ def test_backrest_findings_227_merge_note_and_backrest_still_running(monkeypatch
     monkeypatch.setattr(BM, "backrest_running", lambda: True)
     rows = BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]})
     assert any("Backrest is still running" in r["problem"] for r in rows)
+    # answered for this plan: not asked again; for one moved later it is, and only about that one
+    said = {"backrest_jobs": [dict(a, timer_enabled=True)], "br_moved_ok": ["daily"]}
+    assert not any("Backrest is still running" in r["problem"] for r in BM.doctor_checks(said))
+    said["backrest_jobs"].append(dict(b, timer_enabled=True))
+    assert any("the 1 plan(s)" in r["problem"] and r["ref"]["name"] == "b" for r in BM.doctor_checks(said) if r["kind"] == "backrest")
     monkeypatch.setattr(BM, "backrest_running", lambda: False)
     assert not any("Backrest is still running" in r["problem"]
                    for r in BM.doctor_checks({"backrest_jobs": [dict(a, timer_enabled=True)]}))
+
+
+async def test_the_answer_about_backrest_is_kept(bm, monkeypatch):
+    """The owner's server: Backrest ran on without these plans, and the Doctor asked about them on every visit."""
+    monkeypatch.setattr(bm, "backrest_running", lambda: True)
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(200, 60)) as pilot:
+        await pilot.pause(0.3)
+        await close_popups(app, pilot)
+        plan = {"name": "p", "plan_id": "plan-1", "uri": "/r", "paths": ["/d"], "maps": [], "tags": [], "schedule": "daily", "timer_enabled": True}
+        app.state["backrest_jobs"] = [plan]
+        app._doctor_rows = [r for r in bm.doctor_checks(app.state) if r["action"] == "brmoved"]
+        assert len(app._doctor_rows) == 1
+        monkeypatch.setattr(app, "_table_row", lambda _t, rows: rows[0])
+        menu = dict(app._doctor_row_menu())
+        assert any("Read the whole" in x for x in menu)
+        menu["✅ Backrest doesn't run these plans any more"]()
+        await pilot.pause(0.3)
+        assert bm.load_state()["br_moved_ok"] == ["plan-1"]
+        assert not [r for r in bm.doctor_checks(app.state) if r["action"] == "brmoved"]
 
 
 async def test_backrest_reimport_keeps_what_you_set_here(bm, monkeypatch):

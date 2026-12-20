@@ -74,7 +74,7 @@ bm_flush() {   # bm_flush PATH: what was written there is on the disk (0), or BM
         fuse.rclone) bm_rclone_settle "$1" ;;      # ("copied" means arrived: a mount uploads after the copy said done)
         fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.curlftpfs|fuse.davfs*|fuse.gvfsd-fuse|fuse.glusterfs|fuse.ceph*) return 0 ;;
         fuse|fuse.*)      # (which disks are under it isn't known: every one of this computer)
-            while IFS= read -r T; do bm_flush_one "$(printf '%b' "$T")" || return; done < <(
+            while IFS= LC_ALL=C read -r T; do bm_flush_one "$(printf '%b' "$T")" || return; done < <(
                 findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs,bcachefs,jfs,vfat,exfat,ntfs,ntfs3,fuseblk 2>/dev/null) ;;
         *) bm_flush_one "$1" ;;
     esac
@@ -102,7 +102,7 @@ WAS=(); for d in "${UP[@]}"; do [[ -d "$d" && ! -L "$d" ]] && WAS+=("$(stat -c '
 # permissions — a folder you closed since was open to others again)
 for t in "${IN[@]}"; do
     [[ -d "$t" && ! -L "$t" ]] || continue
-    while IFS= read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
+    while IFS= LC_ALL=C read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
 done
 up_back() {
     local w i o m d I O M
@@ -330,7 +330,7 @@ bm_flush_tree() {   # bm_flush_tree FOLDER: its filesystem, and those of this co
     bm_flush "$1" || return
     D=$(realpath -e -- "$1" 2>/dev/null) || return 0
     D=$(printf '%s' "${D%/}" | sed 's/\\/\\134/g; s/ /\\040/g; s/\t/\\011/g')
-    while IFS= read -r T; do bm_flush "$(printf '%b' "$T")" || return; done < <(
+    while IFS= LC_ALL=C read -r T; do bm_flush "$(printf '%b' "$T")" || return; done < <(
         BM_D="$D/" LC_ALL=C awk 'BEGIN { d = ENVIRON["BM_D"] } { t = ""; for (i = 7; i < NF; i++) if ($i == "-") { t = $(i + 1); break }
             if (index($5, d) == 1 && $5 != d && t !~ /^(nfs4?|cifs|smb3|autofs|proc|sysfs|tmpfs|devtmpfs|ramfs|squashfs|iso9660|cgroup2?|devpts|fuse[.].*)$/) print $5 }' /proc/self/mountinfo 2>/dev/null)
     return 0
@@ -388,7 +388,7 @@ bm_last_stop() {   # bm_last_stop SINCE: how this computer went off since then: 
     # of starts is missing, or leaves this out). Not the last time alone: a power cut, then a proper shutdown before the sync ran again
     local L K T N="" NT="" NEWEST="" CRASH="" DOWN=0 D
     L=$(LC_ALL=C last -x --time-format iso shutdown reboot 2>/dev/null) || L=$(LC_ALL=C last -x shutdown reboot 2>/dev/null)
-    while read -r K T; do
+    while LC_ALL=C read -r K T; do
         [[ "$K" == shutdown ]] && DOWN=1
         if [[ "$N" == reboot && "$K" == reboot ]]; then      # (two starts and no shutdown between them)
             D=""; [[ "$NT" == ????-??-??T* ]] && D=$(date -d "$NT" +%s 2>/dev/null)
@@ -415,13 +415,13 @@ bm_fat() { case "$(stat -f -c %T -- "$1" 2>/dev/null)" in msdos|vfat|exfat|fat) 
 bm_cut_files() {   # bm_cut_files SIDE SINCE: files there that changed since then, by name (NUL after each). Change time: no tool can set it back.
     # (a time of its own, not "so long ago": right also where the clock is behind now)
     local A=() M T F
-    while IFS= read -r M; do [[ -n "$M" ]] && A+=(-o -path "$(bm_glob_literal "$M")"); done < <(bm_net_mounts "$1")
+    while IFS= LC_ALL=C read -r M; do [[ -n "$M" ]] && A+=(-o -path "$(bm_glob_literal "$M")"); done < <(bm_net_mounts "$1")
     A=("${1%/}/" \( -name .backupmanager-kept -o -name .rsync-partial "${A[@]}" \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json)
     if bm_fat "$1"; then
         # (FAT and exFAT keep no change time: after a restart it's the file's own date. They keep when a file was made, and a copy is always
         # a new file. A system that can't tell: every file)
         ( cd -- "$1" && find "${A[@]}" -printf '%P\0' 2>/dev/null | sed -z 's|^|./|' | xargs -0 -r stat --printf '%W %Z %n\0' -- 2>/dev/null ) |
-            while read -r -d '' T M F; do
+            while LC_ALL=C read -r -d '' T M F; do
                 [[ "$T" =~ ^[1-9][0-9]*$ ]] && (( T < $2 && M < $2 )) || printf '%s\0' "${F#./}"
             done
     else find "${A[@]}" -newerct "@$2" -printf '%P\0' 2>/dev/null; fi
@@ -438,7 +438,7 @@ bm_cut_first() {   # bm_cut_first SIDE: of the files in $CT/w, only those that a
     ( cd -- "$1" && sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x" | xargs -0 -r head -q -c 1 -- 2>/dev/null ) | od -An -v -w1 -tu1 > "$CT/y"
     (( $(sed -z '/^0 /d' < "$CT/x" | tr -dc '\0' | wc -c) == $(wc -l < "$CT/y") )) || return 0      # (one couldn't be read: each by itself)
     sed -z -n 's|^0 \./||p' < "$CT/x" > "$CT/w"
-    while IFS= read -r -d '' F <&3 && read -r B <&4; do (( B == 0 )) && printf '%s\0' "${F#./}"; done 3< <(sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x") 4< "$CT/y" >> "$CT/w"
+    while IFS= LC_ALL=C read -r -d '' F <&3 && read -r B <&4; do (( B == 0 )) && printf '%s\0' "${F#./}"; done 3< <(sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x") 4< "$CT/y" >> "$CT/w"
 }
 bm_cut_compare() {   # bm_cut_compare X Y: X's files (names in $CT/w) against Y's, both folders here. → $CT/fix (X's is
     # damaged, Y's is good), $CT/orig (Y's is the damaged one), $CT/unsure (nobody can tell). Uses CSINCE CBOOT CLIGHT CSURE
@@ -452,7 +452,7 @@ for n in sys.stdin.buffer.read().split(b"\0"):
     try: os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
     except OSError: pass
     os.close(f)' < "$CT/w" ) 2>/dev/null; then      # (read from the disk, not from memory. Without Python: a program for each file)
-        while IFS= read -r -d '' F; do dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null; done < "$CT/w"
+        while IFS= LC_ALL=C read -r -d '' F; do dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null; done < "$CT/w"
     fi
     if (( CLIGHT && MANY )); then bm_cut_first "${X:-/}"
     elif (( MANY )); then
@@ -461,7 +461,7 @@ for n in sys.stdin.buffer.read().split(b"\0"):
         ( cd -- "${Y:-/}" && xargs -0 -r md5sum -zb -- < "$CT/w" 2>/dev/null | LC_ALL=C sort -z ) > "$CT/y"
         if [[ -s "$CT/x" && -s "$CT/y" ]]; then LC_ALL=C comm -z -23 "$CT/x" "$CT/y" | cut -z -b35- > "$CT/w"; fi
     fi
-    while IFS= read -r -d '' F; do
+    while IFS= LC_ALL=C read -r -d '' F; do
         [[ -f "$Y/$F" && ! -L "$Y/$F" ]] || continue
         read -r SX TX CX < <(bm_cut_stat $XF "$X/$F") && read -r SY TY CY < <(bm_cut_stat $YF "$Y/$F") || continue
         if (( CLIGHT )); then      # (no run was cut off: only what looks like zeros is worth a look - its first and last block are read)
@@ -504,7 +504,7 @@ bm_cut_far() {   # bm_cut_far X Y: X a folder here, Y a place rclone reaches →
     ( set -o pipefail; bm_cut_listed "$X" ) > "$CT/x" && ( set -o pipefail; bm_cut_listed "$Y" ) > "$CT/y" || return 1
     LC_ALL=C join -t $'\t' "$CT/x" "$CT/y" > "$CT/j"        # (name, size and date here, size and date there)
     : > "$CT/same"; : > "$CT/d"
-    while IFS=$'\t' read -r F SX TX SY TY; do
+    while IFS=$'\t' LC_ALL=C read -r F SX TX SY TY; do
         [[ "$SX" =~ ^[0-9]+$ && "$SY" =~ ^[0-9]+$ ]] || continue
         if (( SX == SY )) && { (( CSURE )) || [[ "${TX:0:19}" == "${TY:0:19}" ]]; }; then
             (( CLIGHT )) && ! bm_zeros "${X%/}/$F" "$SX" && continue
@@ -530,7 +530,7 @@ bm_cut_by_rsync() {   # bm_cut_by_rsync X Y: one of them on a server → $CT/fix
     local F RC S
     bm_cut_rsync "$2" "$1" "$CT/w" -n -c --out-format='%i %n'; RC=$?
     (( RC == 0 || RC == 23 || RC == 24 )) || return 1
-    while IFS= read -r F; do
+    while IFS= LC_ALL=C read -r F; do
         F="${F#./}"
         if [[ "$2" == /* ]] && S=$(stat -c %s -- "${2%/}/$F" 2>/dev/null) && bm_zeros "${2%/}/$F" "$S"; then printf '%s\0' "$F" >> "$CT/orig"
         else printf '%s\0' "$F" >> "$CT/fix"; fi
@@ -561,6 +561,13 @@ bm_list_opts() {   # → LIST_OPTS: the job's rclone settings (password prompt o
             *) LIST_OPTS+=("$O") ;; esac
     done
 }
+bm_move_back() {   # bm_move_back KEPT SIDE NAMES: the old versions in KEPT back to SIDE, where none is (LIST_OPTS: bm_list_opts). What rclone said
+    local N A=("$1" "$2" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$3" --retries=1 -v)
+    N=$(JOURNAL_STREAM="" @@VR@@rclone move "${A[@]}" 2>&1)
+    # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy. The kept one stays as well)
+    grep -q 'overlapping remotes' <<<"$N" && N=$(JOURNAL_STREAM="" @@VR@@rclone copy "${A[@]}" 2>&1)
+    printf '%s\n' "$N"
+}
 bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good side. What's replaced is kept aside. → $CT/done: their names
     local A="$1" B="$2" RC K=() CO=() LIST_OPTS
     if [[ "$SYNC_TOOL" == rsync ]]; then
@@ -578,7 +585,7 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
     # (rclone moves the damaged one aside BEFORE the good one has arrived: cut short, a file was in neither place, and missing counts as
     # deleted. The damaged one goes back - this repair is still owed and is tried again - and a good one that did arrive stays)
-    [[ -n "$CKEEP" ]] && @@VR@@rclone move "$CKEEP" "$B" "${CO[@]}" --ignore-existing --files-from-raw "$CT/done" --retries=1 >/dev/null 2>&1
+    [[ -n "$CKEEP" ]] && bm_move_back "$CKEEP" "$B" "$CT/done" >/dev/null
     return 1
 }
 bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each
@@ -588,7 +595,7 @@ bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync 
 }
 bm_cut_odd() {   # names in $CT/fix that can't be given to rclone (a line break, or bytes that aren't UTF-8)
     local F
-    while IFS= read -r -d '' F; do
+    while IFS= LC_ALL=C read -r -d '' F; do
         [[ "$F" != *$'\n'* ]] && iconv -f UTF-8 -t UTF-8 <<<"$F" >/dev/null 2>&1 || printf '%q\n' "$F"
     done < "$CT/fix"
 }
@@ -597,7 +604,7 @@ bm_lists() {   # where rclone keeps its saved lists of this pair (without .path1
     [[ "$SOURCE" == /* ]] && N=$(bm_list_name "$SOURCE"); [[ "$DEST" == /* ]] && M=$(bm_list_name "$DEST")
     for A in "" local__; do for B in "" local__; do      # (a folder here is named either way: by the options it was opened with)
         [[ ( "$N" == '*' && -n "$A" ) || ( "$M" == '*' && -n "$B" ) ]] && continue
-        while IFS= read -r -d '' L; do F+=("$L"); done < <(find "$D" -maxdepth 1 -type f -name "$A$N..$B$M.path1.lst" -print0 2>/dev/null)
+        while IFS= LC_ALL=C read -r -d '' L; do F+=("$L"); done < <(find "$D" -maxdepth 1 -type f -name "$A$N..$B$M.path1.lst" -print0 2>/dev/null)
     done; done
     (( ${#F[@]} == 1 )) && printf '%s' "${F[0]%.path1.lst}"
 }
@@ -636,7 +643,7 @@ bm_stumps() {   # two ways with a cloud or server only rclone reaches: an upload
         log_msg "Couldn't look for half-sent files on $R after a run that didn't finish"; rm -rf -- "$CT"; return 1
     fi
     : > "$CT/fix"
-    while IFS=$'\t' read -r S N; do
+    while IFS=$'\t' LC_ALL=C read -r S N; do
         if [[ "$S" != 0 ]]; then
             rclone cat "${R%/}$([[ "$R" == *: ]] || echo /)$N" 2>/dev/null </dev/null | cmp -s -n "$S" -- - "$L/$N"
             [[ "${PIPESTATUS[*]}" == "0 0" ]] || continue      # (something else than its beginning, or it can't be read: both versions stay, as ever)

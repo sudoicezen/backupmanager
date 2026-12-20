@@ -9,6 +9,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ## Contents
 
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
+- [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
 - [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
 - [A restic that waits for itself is stopped (decided 2026-12-19)](#a-restic-that-waits-for-itself-is-stopped-decided-2026-12-19)
 - [restic works without its cache when this computer's own disk is almost full (decided 2026-12-19)](#restic-works-without-its-cache-when-this-computers-own-disk-is-almost-full-decided-2026-12-19)
@@ -127,6 +128,7 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 
 - A real-time sync no longer gives up on a change. After its ten quick tries it looks every 5 minutes whether the missing side is back, and only then runs: no run, no log line and no alert in between. A run that failed for another reason (a full disk) is tried again after 6 hours. A new change still starts a run at once.
 - rclone moves the old version of a file aside before the new one has arrived. One file it couldn't read was then missing in the copy, at every run. After a failed run the old versions whose new ones never came go back. What the run deleted stays deleted. rsync never had this.
+- rclone 1.60 (Ubuntu 24.04's own) moves nothing out of a folder inside the one it goes to, so there the old version is copied back, and the kept one stays as well. It's tidied away with the other kept copies. One shared function does this for the sync and its check after a power cut; the restore kit does the same.
 - In a two-way sync such an old version isn't asked about afterwards, but only while it's untouched and the other side's is newer. Edited since, it's asked about like any other file that differs. On a side that isn't a local folder it's always asked about.
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
@@ -141,6 +143,16 @@ page now: what your own jobs need comes first, programs nobody here uses are hid
 **Never ticked for you:** an update with a warning. **Can't be ticked:** one that would break your jobs.
 **Arch:** one program can't be updated by itself there; the whole system goes along, and the page says so before it starts.
 **Moved:** warnings about the computer itself are in the Setup Doctor. A ⭐ on the old page opens the new one.
+
+## Every loop in the scripts reads names as plain bytes (decided 2026-12-19)
+
+Released in 2026.12.20.1. Found by the whole test suite on a second computer, where the files happened to lie in another order.
+
+- bash 5.2 (Ubuntu 24.04, Debian 12) in a UTF-8 language: a name that ends in a broken letter (an old-style "é" from a Windows disk or an old archive) swallows the name after it when a script reads a list, ended by a line break or by NUL. bash 5.3 is right again.
+- What it did: after a power cut, a damaged copy whose name came right after such a name wasn't looked at, and nothing said so. In a list of folders, two became one that doesn't exist.
+- Every `while ... read` in the job scripts and the restore script now says `LC_ALL=C read`: for that one command only. Names keep their letters, and the rest of the script keeps its language. Cost: 10 seconds for a million names.
+- `tests/test_code_rules.py` refuses a loop without it. Not chosen: LC_ALL=C for the whole script, which changes what other tools print and how letters are counted.
+- Existing jobs get it when their files are written again after the update (settings format 44).
 
 ## A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)
 

@@ -176,7 +176,7 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
                   '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
         for tag, src in plan.get("rep_holds") or []:
             L += [f"sudo zfs list -H -t snapshot -o name -d 1 {q(src)} 2>/dev/null | grep '@{REP_PREFIX}-' | "
-                  f"while read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
+                  f"while LC_ALL=C read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",

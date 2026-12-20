@@ -244,6 +244,16 @@ def install_demo_fakes() -> None:
         {"path": "/etc", "why": "system settings (/etc)", "partly": [], "holds_backups": False},
         {"path": "/var/lib/docker/volumes", "why": "Docker volumes", "partly": [], "holds_backups": False},
         {"path": "/home/alex/Pictures", "why": "a pictures folder", "partly": [], "holds_backups": False}]
+    # (two programs with a newer version, so the Programs page shows what it's for)
+    real_report = g["tool_update_report"]
+
+    def report(*a, **kw):
+        rep = real_report(*a, **kw)
+        for r in rep["rows"]:
+            if new := {"rclone": "1.71.0", "restic": "0.18.1"}.get(r["id"]):
+                r.update(repo=new, update="pkg", blocked=False, severity=1, notes=[])
+        return rep
+    g["tool_update_report"] = report
 
 
 def demo_seed() -> None:
@@ -404,7 +414,7 @@ SCREENSHOTS = [
     ("docker", "view-docker", None),
     ("setup-doctor", "view-doctor", None), ("notifications", "view-notify", None),
     ("home-windows95", "view-home", "win95"), ("virtual-machines", "view-vms", None),
-    ("changed-files", "view-files", None),
+    ("changed-files", "view-files", None), ("programs", "view-syscheck", None),
 ]
 
 

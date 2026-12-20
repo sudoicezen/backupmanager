@@ -34,6 +34,7 @@ def _bare(monkeypatch, **state):
     monkeypatch.setattr(app, "set_status", lambda t: app.said.append(t))
     monkeypatch.setattr(app, "_result", lambda title, ok, text: app.said.append(text))
     monkeypatch.setattr(app, "_prime_sudo", lambda: True)
+    monkeypatch.setattr(app, "require_dep_ids", lambda *a, **k: True)      # (WireGuard isn't on every computer these run on)
     monkeypatch.setattr(BM, "save_state", lambda st: None)
     return app
 

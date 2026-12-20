@@ -601,7 +601,11 @@ def test_a_damaged_borg_cache_is_set_aside(tmp_path, monkeypatch, lost, what):
     time.sleep(1.1)
     r = run()
     assert r.returncode == 0, r.stdout + r.stderr
-    assert bool(list(cache.parent.glob("*.damaged-*"))) == (lost != "files") and "Unreachable" not in r.stdout
+    aside, own = list(cache.parent.glob("*.damaged-*")), what == b"\0" and "chunks" in lost
+    # (own: Borg 1.4.4 makes those anew by itself, older ones crash and it's set aside. Either way the backup has to be whole)
+    assert (own or bool(aside) == (lost != "files")) and "Unreachable" not in r.stdout
+    c = subprocess.run(["borg", "check", "--verify-data", str(tmp_path / "repo")], capture_output=True, text=True, env={**env, "BORG_PASSPHRASE": "pw"})
+    assert c.returncode == 0, c.stdout + c.stderr
     n = subprocess.run(["borg", "list", "--short", str(tmp_path / "repo")], capture_output=True, text=True, env={**env, "BORG_PASSPHRASE": "pw"})
     assert len(n.stdout.split()) == 2, n.stdout + n.stderr
     assert all(p.exists() for p in sec)
@@ -813,6 +817,23 @@ def test_names_rclone_cant_be_given_are_said(tmp_path, monkeypatch):
     _note(s)
     assert s.run() == 0, s.out
     assert "can't be given names like these" in s.log() and "new\\nline" in s.log(), s.log()
+
+
+def test_a_name_that_ends_in_a_broken_letter_hides_no_other_file(tmp_path, monkeypatch):
+    """bash 5.2 in a UTF-8 language: such a name swallowed the one after it in a list. That file stayed damaged, and nothing said so."""
+    _needs("rclone")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    s = Sync(tmp_path, monkeypatch, "oneway", files=30)
+    for i in range(12):
+        Path(os.fsdecode(os.fsencode(s.a) + b"/d%d/odd%d\xe9" % (i % 10, i))).write_text("good")
+    assert s.run() == 0, s.out
+    fine = [p for p in s.b.rglob("*") if p.is_file() and not p.name.startswith((".", "odd"))]
+    assert len(fine) == 30
+    for p in [*fine, *s.b.rglob("odd*")]:
+        _lose(p)
+    _note(s)
+    assert s.run() == 0, s.out
+    assert not [p.name for p in fine if p.read_bytes().strip(b"\0") == b""], s.log()[-3000:]
 
 
 def test_the_light_look_at_very_many_files(tmp_path, monkeypatch):

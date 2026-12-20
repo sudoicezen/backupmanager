@@ -679,7 +679,7 @@ NOW=$(date +%s)
 # oldest first: name <tab> creation (epoch)
 SNAPS=()
 # only this job's snapshots: "auto-<job>-" followed by exactly a timestamp (so job "web" never touches "web-2")
-while IFS= read -r L; do
+while IFS= LC_ALL=C read -r L; do
     [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
 N=${{#SNAPS[@]}}
@@ -720,7 +720,7 @@ fi
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
 SNAPS=()
-while IFS= read -r L; do
+while IFS= LC_ALL=C read -r L; do
     [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(find . -mindepth 1 -maxdepth 1 -type d -name "${{PREFIX}}*" -printf '%f\\n' | sort)
 N=${{#SNAPS[@]}}

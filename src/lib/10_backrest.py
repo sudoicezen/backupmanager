@@ -399,9 +399,9 @@ BR_LEFT_OUT_BASH = r"""
 bm_left_out() {   # bm_left_out [inner] → NETX: what's mounted inside the plan's folders and isn't this computer's files
     local M
     NETX=()
-    while IFS= read -r M; do bm_leave_out "$M" "a network / cloud mount, not this computer's files"; done < <(bm_net_mounts "${PATHS[@]}")
+    while IFS= LC_ALL=C read -r M; do bm_leave_out "$M" "a network / cloud mount, not this computer's files"; done < <(bm_net_mounts "${PATHS[@]}")
     [ "$1" = inner ] || return 0
-    while IFS= read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
+    while IFS= LC_ALL=C read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
 }
 bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itself (NAMED): that one was chosen, whatever it is on
     local M="$1" N D E KEEP=() TODO=() NAMES
@@ -426,7 +426,7 @@ bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itse
             E="$D/${E%%/*}"      # (a folder on the way — unless it's named itself: then all of it is wanted)
             bm_one_of "$E" "${KEEP[@]}" "${TODO[@]}" || TODO+=("$E")
         done
-        while IFS= read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
+        while IFS= LC_ALL=C read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
     done
 }
 bm_one_of() { local N="$1" X; shift; for X in "$@"; do [ "$X" = "$N" ] && return 0; done; return 1; }   # ITEM LIST…
@@ -678,7 +678,7 @@ repo_show() {{   # the repository without a password in it (rest:https://user:pw
 bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / temporary filesystems, automount points, and
     # FUSE mounts someone mounted as themselves (root can't read a locked vault either). Real disks stay in.
     command -v findmnt >/dev/null 2>&1 || return 0
-    findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null | while read -r M T O; do
+    findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null | while LC_ALL=C read -r M T O; do
         M=$(printf '%b' "$M")
         case "$T" in
             proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|\
@@ -829,10 +829,10 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${{P#*not its files: }}"; LINKAWAY+=("${{P%% leads to *}}"); LINKSAY+=("$P (a link: only the link was saved, not the files. $LINKTIP)")
     done < <(grep "^    only the link itself is saved, not its files: /" "$DLOG")
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${{P#*left out: }}"; LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: it can't be shown at the plan's path, so it was left out. Map the folder it's in instead, or take that mapping out: ✏️ Edit)")
     done < <(grep "^    a single file, left out: /" "$DLOG")
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')

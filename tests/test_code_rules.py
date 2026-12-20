@@ -105,3 +105,15 @@ def test_nothing_reaches_the_real_desktop_session_or_root():
         r = subprocess.run(["bash", "-c", f"command -v {n}"], capture_output=True, text=True, timeout=30)
         assert r.stdout.startswith(os.environ["HOME"]), (n, r.stdout)
     assert "DISPLAY" not in os.environ and "WAYLAND_DISPLAY" not in os.environ
+
+
+def test_loops_read_names_as_bytes():
+    """bash 5.2 in a UTF-8 language: a name that ends in a broken letter (an old-style e-acute) swallows the line after it, in lists
+    ended by NUL too. LC_ALL=C for the `read` alone cures it (docs/DECISIONS.md)."""
+    import re
+    root = Path(__file__).resolve().parents[1]
+    bad = [f"{f.name}:{n}" for f in [*sorted((root / "src" / "lib").glob("*.py")), root / "tools" / "backupmanager-restore.sh"]
+           if f.name != "46_rehearsal.py"      # (its own lists, of names it made itself)
+           for n, line in enumerate(f.read_text().splitlines(), 1)
+           if re.search(r"\bwhile (IFS=\S* ?(?:'\\t'\)\")? ?)?read -r", line) and "read -r -p" not in line]
+    assert not bad, f"write `while IFS= LC_ALL=C read -r …`: {bad}"

@@ -1222,7 +1222,10 @@ def put_back(j, src, L, root):    # after a copy back that failed: rclone moves 
     with os.fdopen(fd, "w") as f: f.write("".join(n + "\n" for n in sorted(moved)))
     try:
         a = ["rclone", "move", k, src, "--ignore-existing", "--files-from-raw", lst, "--ask-password=false", "--contimeout=30s", "--retries=1", "-v"]
-        r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for how in ("move", "copy"):      # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy)
+            a[1] = how
+            r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if b"overlapping remotes" not in r.stderr: break
         if r.returncode: SAID.append(f"{src}: files may be missing until the job runs once more; their earlier versions are in {k}")
     finally:
         os.unlink(lst)
@@ -1763,7 +1766,7 @@ fstab_out() {   # fstab_out LINE: the line just added goes out again
 }
 fstab_mount() {   # fstab_mount add|later: these lines, now. (later: only looked at) What doesn't work never stays in /etc/fstab, where it could stop the next start
     local how mp line m
-    while read -r how mp line; do
+    while LC_ALL=C read -r how mp line; do
         [ "$how" = "$1" ] || continue
         m=${mp//\\040/ }; m=${m//\\011/$'\t'}; m=${m//\\012/$'\n'}; m=${m//\\134/\\}
         if [ "$DRY" = 1 ]; then asroot mkdir -p "$m"; continue; fi
@@ -1842,7 +1845,7 @@ for who in user root; do
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
         H remap "$CT" || { warn "Couldn't change the old home folder's path in the $who crontab lines: left out."; continue; }
     fi
-    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
+    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= LC_ALL=C read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     # root's crontab: only backupmanager's own sync lines (marked), and only if you say yes — never anything else
     # an archive brings along
     # (the syncs' lines: after their folders were looked at, in step 6)
@@ -1860,7 +1863,7 @@ if [ -z "$AGAIN" ] && { [ -n "${SKIP_FILES:-}" ] || ! ask "Turn on the timers / 
 fi
 UNITS=""
 [ -n "${SKIP_UNITS:-}" ] || UNITS=$(H units) || die "Couldn't read the list of timers: your files are back, but none was turned on. Run this again."
-[ -z "${SKIP_UNITS:-}" ] && H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
+[ -z "${SKIP_UNITS:-}" ] && H mountpoints | while LC_ALL=C read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
 run systemctl --user daemon-reload 2>/dev/null
 asroot systemctl daemon-reload 2>/dev/null
 ON=0; LATER=(); NEEDAPP=""; declare -A TURNED
@@ -1889,7 +1892,7 @@ fi
 # (a backup or sync job, known to the settings or not: a new empty folder backed up or mirrored before its files are back
 # would push the good copies out)
 is_job() { case "$1" in restic-backup-*|borg-backup-*|kopia-backup-*|tar-backup-*|rclone-sync-*|rclone-sync.*|rclone-copy*|backupmanager-sync-*|backupmanager-backrest-*) return 0 ;; esac; return 1; }
-while IFS=$'\t' read -r unit sys state; do
+while IFS=$'\t' LC_ALL=C read -r unit sys state; do
     [ "$state" = enabled ] || continue
     # (made for another user number: it would deliver to somebody else here, or to nobody)
     case "$unit" in backupmanager-outbox-"$(id -u)".*) ;; backupmanager-outbox-*) OTHERBOX=1; continue ;; esac
@@ -1907,7 +1910,7 @@ step "6. Your jobs: is everything there?"
 JOBS=$(D jobs) || die "Couldn't read your jobs from the saved settings: no backup or sync was turned on. Run this again."
 declare -A PLAN WHATIS UNITS_OF KINDOF NOFD WHY FINE
 KEYS=(); ONJOBS=0
-while IFS=$'\t' read -r key kind name what nd us new; do
+while IFS=$'\t' LC_ALL=C read -r key kind name what nd us new; do
     [ -n "$key" ] || continue
     [ -n "$new" ] || { [ -n "$AGAIN" ] && ! sed -n '3,$p' "$LAST" | grep -qxF -- "$key"; } || KEYS+=("$key")
     KINDOF[$key]=$kind; WHATIS[$key]="$kind '$name': $what"; NOFD[$key]=$nd; UNITS_OF[$key]=$us
@@ -1935,7 +1938,7 @@ off() {   # off KEY UNIT ROOT: written down first, then off
 }
 hold() {
     local k u x
-    while IFS= read -r k; do
+    while IFS= LC_ALL=C read -r k; do
         [ -n "$k" ] && [ -z "${HELDK[$k]:-}" ] || continue
         for u in ${UNITS_OF[$k]:-}; do for x in timer path service; do
             systemctl --user is-enabled --quiet "$u.$x" 2>/dev/null && off "$k" "$u.$x" 0
@@ -2045,7 +2048,7 @@ for key in "${KEYS[@]}"; do
     [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ] && {
         if E=$(D marker "$key"); then [ -z "$E" ] || say "$E" | sed 's/^/   /'
         else warn "Couldn't put the .sync marker back for ${WHATIS[$key]}: $E"; fi; }
-    while IFS=$'\t' read -r unit sys state; do
+    while IFS=$'\t' LC_ALL=C read -r unit sys state; do
         [ -n "$unit" ] && [ "$state" = enabled ] || continue
         case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) ;; *) continue ;; esac
         WASON=1
@@ -2091,7 +2094,7 @@ done
 if [ "$DRY" = 1 ]; then :; elif [ ${#STILLOFF[@]} -gt 0 ]; then printf '%s\n' "${STILLOFF[@]}" > "$OFF"; else rm -f "$OFF"; fi
 [ ${#PSYNC[@]} -gt 0 ] && [ "$DRY" = 0 ] && [ -z "${SKIP_FILES:-}" ] && { D pause "${PSYNC[@]}" || warn "Couldn't note the paused syncs in the settings."; }
 to_disk
-ORPHAN=$([ -n "$AGAIN" ] || while IFS=$'\t' read -r unit sys state; do
+ORPHAN=$([ -n "$AGAIN" ] || while IFS=$'\t' LC_ALL=C read -r unit sys state; do
     [ "$state" = enabled ] && is_job "$unit" || continue
     for key in "${KEYS[@]}"; do case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) continue 2 ;; esac; done; echo "$unit"; done <<<"$MYUNITS")
 say ""

@@ -74,7 +74,7 @@ echo "(history protected: the copy on {job['host']} keeps every snapshot — thi
         else:
             keep_there = f"""# keep the newest $KEEP there too (never the one just sent)
 "${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
-    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
+    while LC_ALL=C read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
 """
         body = f"""# a transfer cut off last time (a network drop): carried on from where it stopped instead of starting over (-s keeps
 # what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
@@ -186,13 +186,13 @@ SNAP_MADE=""   # it's there now: the base for the next run (and its bookmark, sh
 HOLD={q(REP_PREFIX + '-job-' + job['name'])}
 if zfs hold "$HOLD" "$SRC@$NOW" 2>/dev/null; then   # (its earlier base let go only once this one is held)
     zfs list -H -t snapshot -o name -d 1 "$SRC" | grep "@{REP_PREFIX}-" | grep -vxF "$SRC@$NOW" | \\
-        while read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
+        while LC_ALL=C read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
 else
     echo "(couldn't hold $SRC@$NOW for this job — another replication of $SRC could prune it; its bookmark stays)"
 fi
 # keep the newest $KEEP here (never the one just sent); a snapshot another replication still needs (held) stays
 zfs list -H -t snapshot -o name -s createtxg -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
-    while read -r s; do
+    while LC_ALL=C read -r s; do
         zfs destroy "$s" 2>/dev/null && continue
         if [ -n "$(zfs holds -H "$s" 2>/dev/null)" ]; then echo "(kept $s: another replication still needs it)"
         else echo "(couldn't remove $s — see: zfs destroy $s)"; fi
@@ -200,7 +200,7 @@ zfs list -H -t snapshot -o name -s createtxg -d 1 "$SRC" | grep "@{REP_PREFIX}-"
 # bookmarks are tiny: many more are kept — a replication whose base snapshot went (another job's pruning before
 # holds, a rollback, by hand) carries on from its bookmark instead of sending everything again
 zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -500 | \\
-    while read -r s; do zfs destroy "$s"; done
+    while LC_ALL=C read -r s; do zfs destroy "$s"; done
 {keep_there}"""
     else:
         # (recorded where the folder really is: one swapped for a link later would send something else)
@@ -281,7 +281,7 @@ by_age() {{ ls -1 . | grep "^{REP_PREFIX}-" | LC_ALL=C sort | LC_ALL=C awk -v no
 [ -f ./.sent-ok ] && [ -z "$(find ./.sent-ok -mtime -30 2>/dev/null)" ] && rm -f ./.sent-ok
 NEEDED=$(for f in ./.sent-ok ./.sent-ok-*; do [ -f "$f" ] && tail -n 1 "$f"; done)
 by_age | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
-    while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
+    while LC_ALL=C read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
 if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
     grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
@@ -490,7 +490,7 @@ def remove_replication(job: dict, renamed_to: str = "") -> None:
         # — another replication's runs, or yours, prune them)
         tag, src = shlex.quote(f"{REP_PREFIX}-job-{job['name']}"), shlex.quote(job["source"])
         subprocess.run(["sudo", "-n", "sh", "-c", f"zfs list -H -t snapshot -o name -d 1 {src} | grep '@{REP_PREFIX}-' | "
-                        f"while read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
+                        f"while LC_ALL=C read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
     if job.get("fs") == "btrfs" and not rep_names_problem(job):   # (its own list of what it sent)
         src = job["source"].rstrip("/")
         for snapdir in (os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}"),

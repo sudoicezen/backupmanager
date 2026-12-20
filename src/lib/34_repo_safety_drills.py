@@ -220,7 +220,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             sig="" run="" sumr=0 sumc=0 sumw=0
             # progress = reading (files, network replies) or computing, by ANY of them (a busy parent counts); a hung
             # tool may still WRITE (progress lines, keepalives), so writes don't count
-            while read -r p leaf c; do
+            while LC_ALL=C read -r p leaf c; do
                 io=$(awk '/^rchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null)
                 sent=$(awk '/^wchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null); sumw=$(( sumw + ${sent:-0} ))
                 cpu=$(awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$p/stat" 2>/dev/null)
@@ -265,7 +265,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             "$logf" "ERROR: no progress for $min minutes in ${names% } - nothing read or computed (a hung network connection, share or disk?). Stopping that step; the job reports it and the next run starts afresh."
             # (only the stuck working programs — never a parent: it sees its step end and reports it)
             ids=""
-            while read -r p leaf c; do ids+="$p:$(started "$p") "; done <<<"$leaves"
+            while LC_ALL=C read -r p leaf c; do ids+="$p:$(started "$p") "; done <<<"$leaves"
             kill -TERM $(awk '{ print $1 }' <<<"$leaves") 2>/dev/null
             sleep "$tick" & wait $!
             for x in $ids; do   # (only what is still that same process: a number reused meanwhile is never touched)

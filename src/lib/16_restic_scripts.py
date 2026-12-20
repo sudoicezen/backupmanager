@@ -24,7 +24,7 @@ bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its 
     if [[ -z "${SRC_NOT[*]:-}" ]]; then
         local M
         SRC_NOT=("${SRC_EMPTY_PRUNE[@]:--false}")
-        while IFS= read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
+        while IFS= LC_ALL=C read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
             < <(bm_dests_inside "${SOURCE_DIRS[@]%/}"; bm_net_mounts "${SOURCE_DIRS[@]%/}")
     fi
     [[ -z "$(find "${1%/}/" -mindepth 1 \( -type d \( "${SRC_NOT[@]}" \) -prune \) -o \( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \) 2>/dev/null)" ]]
@@ -90,11 +90,11 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
     [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
     SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
-    while IFS= read -r S; do
+    while IFS= LC_ALL=C read -r S; do
         # (one taken out of the job meanwhile isn't "back")
         [[ -n "$S" ]] && ! printf '%s\n' "${BAD[@]}" | grep -qxF -- "$S" && printf '%s\n' "${SOURCE_DIRS[@]}" | grep -qxF -- "$S" && BACK+="$S"$'\n'
     done <<< "$OLD"
-    while IFS= read -r S; do
+    while IFS= LC_ALL=C read -r S; do
         [[ -n "$S" ]] && ! grep -qxF -- "$S" <<< "$OLD" && SAY=1
     done < <(printf '%s\n' "${BAD[@]}")
     if (( ${#BAD[@]} )); then
@@ -566,14 +566,14 @@ bm_since_maybe() {   # FILE LAST_SEEN FOLDER → it's there now; was it away in 
 bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
     local F="$1" L S TAB=$'\t'; shift
     [[ -s "$F" ]] || return 0
-    while IFS= read -r L; do
+    while IFS= LC_ALL=C read -r L; do
         for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
     done < "$F"
     return 0      # (else a last line about another folder made the answer look like a failure)
 }
 bm_since_drop() {   # FILE FOLDER: without its line
     local L OUT="" TAB=$'\t'
-    while IFS= read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
+    while IFS= LC_ALL=C read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
     printf '%s' "$OUT" > "$1"
 }
 bm_away_over() {   # FILE FOLDER… → true: clean up although these are away or empty (AWAY_DAYS: 0 = never, -1 = always, else after that many days)
@@ -612,7 +612,7 @@ bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositorie
 bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside them, one per line
     local S M T
     command -v findmnt >/dev/null 2>&1 || return 0
-    findmnt -rn -o TARGET,FSTYPE 2>/dev/null | while read -r M T; do
+    findmnt -rn -o TARGET,FSTYPE 2>/dev/null | while LC_ALL=C read -r M T; do
         M=$(printf '%b' "$M")   # (findmnt -r writes a space as \x20)
         case "$T" in
             fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|\
@@ -634,7 +634,7 @@ bm_release_held() {   # bm_release_held "TAGS" due|all → "RELEASED LEFT"; due:
     local T L ID U W N=0 LEFT=0 BAD=0 RM X
     for T in $1; do
         L=$(restic "${BM_RF[@]}" --no-lock snapshots --tag "$T" "${BM_HOSTF[@]}" --json 2>>"${RUN_LOG:-/dev/null}") || { BAD=1; LEFT=$((LEFT + 1)); continue; }
-        while read -r W ID U; do
+        while LC_ALL=C read -r W ID U; do
             [[ "$W" == keep ]] && { LEFT=$((LEFT + 1)); continue; }
             [[ -n "$ID" ]] || continue
             RM=(); for X in $U; do RM+=(--remove "$X"); done
@@ -942,7 +942,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
                        echo "backup may hold it." ;;
               other)   echo "== Other problems ($(wc -l <<<"$S")) ==" ;;
             esac
-            printf '%s\n' "$S" | while IFS="$(printf '\t')" read -r _ P M; do
+            printf '%s\n' "$S" | while IFS="$(printf '\t')" LC_ALL=C read -r _ P M; do
                 N=$((N + 1))
                 if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
                     I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
@@ -960,7 +960,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
     chmod 600 -- "$R" 2>/dev/null
     BM_SKIP_FILE="$R"
     # rotation: this job's newest @@KEEP@@; anything in the folder older than @@DAYS@@ days (a removed job's too)
-    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= read -r M; do rm -f -- "$M"; done
+    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= LC_ALL=C read -r M; do rm -f -- "$M"; done
     find "$D" -maxdepth 1 -type f -name '*--20[0-9][0-9]-*.txt' -mtime +@@DAYS@@ -delete 2>/dev/null
     return 0
 }
@@ -1480,12 +1480,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         NETX=()
-        while IFS= read -r M; do
+        while IFS= LC_ALL=C read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
-        while IFS= read -r M; do
+        while IFS= LC_ALL=C read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (this job's own repository): $M"
             NETX+=(--exclude "$(bm_literal "$M")")

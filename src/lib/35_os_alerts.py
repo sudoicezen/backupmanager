@@ -102,7 +102,7 @@ if [[ "$DISK_PCT" -gt 0 ]]; then
         'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     NEW=""
-    while IFS= read -r line; do
+    while IFS= LC_ALL=C read -r line; do
         [[ -z "$line" ]] && continue
         KEY=$(echo "${line% is *}" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk

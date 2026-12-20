@@ -781,7 +781,7 @@ def test_a_full_disk_waits_in_the_run_that_sees_the_jump(tmp_path, monkeypatch, 
 def test_a_skipped_name_with_a_tab_is_really_left_out(tmp_path, monkeypatch, mode):
     """rclone matches a TAB in a name by a stand-in (␉): a skip line with the TAB itself matched nothing, so the folder was
     copied all the same — and what the other side had under that name was deleted by a mirror."""
-    _needs("rclone")
+    _two_way() if mode == "bisync" else _needs("rclone")
     tab = "my\tprivate"
     s = Sync(tmp_path, monkeypatch, mode, files=5, skip=[tab, "*\t.log"])
     (s.a / tab).mkdir()

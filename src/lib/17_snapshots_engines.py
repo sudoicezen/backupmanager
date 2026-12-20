@@ -430,7 +430,7 @@ opened_before() {{
 BM_MODE="${{1:-}}"     # (--list, --restore, --test, --prune-only: not a backup run)
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
-    while IFS= read -r M; do
+    while IFS= LC_ALL=C read -r M; do
         [[ -n "$M" ]] || continue
         # (only in a backup: listing or testing archives made a log of its own with it, which counted as the job's newest run)
         [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2
@@ -936,9 +936,9 @@ backup_current() {{
         log_line "Couldn't tell Borg to keep $BORG_ROOM free on that drive: $OUT"
         grep -qiE 'no space left|quota exceeded' <<< "$OUT" && return 2
     fi
-    while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
+    while IFS= LC_ALL=C read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
     # (Borg leaves out only the repository it writes to: this job's other ones were saved into it, whole, at every run)
-    while IFS= read -r M; do
+    while IFS= LC_ALL=C read -r M; do
         [[ -n "$M" ]] || continue
         log_line "Left out (this job's own repository): $M"
         NETX+=(--exclude "pp:$M")
@@ -1010,7 +1010,7 @@ others_here() {{   # the other computers whose archives carry this job's names (
     # (couldn't ask: nothing removed — the safe side)
     OUT=$(borg list --lock-wait 600 --format '{{hostname}}{{NL}}' --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null) || \
         {{ echo "unknown (couldn't list the archives)"; return 0; }}
-    printf '%s\n' "$OUT" | sort -u | while read -r H; do
+    printf '%s\n' "$OUT" | sort -u | while LC_ALL=C read -r H; do
         if [[ -n "$H" && -n "$ME" && "${{H%%.*}}" != "$ME" ]] && ! grep -qxF -- "${{H%%.*}}" "$OWN" 2>/dev/null; then echo "$H"; fi
     done | head -n 3 | paste -sd ' '
     return 0
@@ -1214,12 +1214,12 @@ backup_current() {{
         }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
         KOK=1
         if [[ "$WAS" != /dev/null ]]; then
-            while IFS= read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
+            while IFS= LC_ALL=C read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
                 < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$WAS") "$NOW")
         else
             kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
-        while IFS= read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        while IFS= LC_ALL=C read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
         # (rules that aren't this job's — yours, or ones an earlier version left in this destination — stay, but they're
         # said: what they leave out isn't in the backup. In the log at every run, in the alert the first time)
         FOREIGN=$(kopia policy show --json "$S" 2>/dev/null | python3 -I -c 'import json, sys
@@ -1511,7 +1511,7 @@ prune_current() {{
 clock_odd() {{ :; }}     # (tar: by the order they were made, never by date)
 back_times() {{   # this computer's archives, by the date in their names
     local A D
-    while IFS= read -r A; do
+    while IFS= LC_ALL=C read -r A; do
         D="${{A#"$PREFIX-"}}"
         printf '%s\\t%s\\n' "$(date -d "${{D:0:10}} ${{D:11:2}}:${{D:14:2}}:${{D:17:2}}" +%s 2>/dev/null)" "$A"
     done < <(grep -Fxf <(list_archives) "$(made_list)" 2>/dev/null)
@@ -1552,11 +1552,11 @@ fi
 NETX=()
 TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
 BM_SKIP_BASE="$TAR_BASE"   # (tar names what it couldn't read relative to this: the report gives full paths)
-while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
+while IFS= LC_ALL=C read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
 # (this job's own archives, when they go inside a folder it backs up: each one held all the ones before it. Only they are
 # left out — what else is in that folder is yours)
 OWNX=()
-while IFS= read -r M; do
+while IFS= LC_ALL=C read -r M; do
     [[ -n "$M" ]] || continue
     [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (this job's own archives): $M" >&2
     R="${{M#"$TAR_BASE"}}"; R=$(bm_literal "${{R#/}}")
@@ -1596,7 +1596,7 @@ backup_current() {{
     # (the note is on the disk before the archive is begun: a power cut took it along, and the half one stayed for good)
     local HALF HL LEFT="" HRC
     HL="$(made_list).partial"
-    while IFS= read -r HALF; do
+    while IFS= LC_ALL=C read -r HALF; do
         [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]] || continue
         if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; HRC=$?; (( HRC == 3 || HRC == 4 )) && HRC=0      # (3, 4: it isn't there)
         else rm -f -- "$(dest_path "$HALF")"; HRC=$?; fi
@@ -1605,7 +1605,7 @@ backup_current() {{
     printf '%s%s\n' "$LEFT" "$NAME.partial" > "$HL" 2>/dev/null
     bm_flush_one "$HL" file && bm_flush_one "$LOG_DIR" file || log_line "NOTE: $HL isn't safely on the disk ($BM_FLUSH_WHY) - after a power cut now, a half archive would stay in $DEST"
     if ! is_remote; then      # (from before that, or another computer's: which, nobody can tell)
-        while IFS= read -r HALF; do
+        while IFS= LC_ALL=C read -r HALF; do
             log_line "NOTE: $HALF is the half of an archive that was cut off - if no other computer is writing it, delete it by hand"
         done < <(find "$DEST/" -maxdepth 1 -type f -name "$(bm_literal "$PREFIX")-[0-9][0-9][0-9][0-9]-*.partial" ! -name "*.pwcheck.*" -mtime +1 2>/dev/null)
     fi

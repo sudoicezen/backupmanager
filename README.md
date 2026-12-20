@@ -300,6 +300,10 @@ Made by the demo mode (`./backupmanager.py --screenshots`): a made-up home serve
 
 ![The Setup Doctor: problems found, each with its fix](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/16-setup-doctor.svg)
 
+**Programs: what's missing or old, ticked and installed in one go**
+
+![Programs: what's missing or old, ticked and installed in one go](https://raw.githubusercontent.com/sudoicezen/backupmanager/screenshots/20-programs.svg)
+
 More: **[every screen, large, in the gallery](https://github.com/sudoicezen/backupmanager/tree/screenshots#backupmanager-screenshots)**.
 
 ## Coming from Backrest?
@@ -383,6 +387,8 @@ backups carry them. A folder name with a line break in it can't be used: you're 
   stopped within the hour, you get an alert, and the next backup starts as usual.
 - A copy is finished only when it's really on the disk, also after a power cut. What a cut-off run left half-written is compared by
   content and made again.
+- If a file name has a broken letter at the end (an old-style "é", for example), the check after a power cut could skip the file that came
+  after it, so a damaged copy stayed. Now every file is checked.
 - A drive or a folder that's away is never taken for "you deleted everything": nothing old is removed until it's back and compared,
   for every kind of backup. A drive that goes away while a backup runs is a failed backup, not a ✅.
 - A restic folder that disappears just before the backup starts fails that destination instead of being left out silently.
@@ -407,6 +413,8 @@ backups carry them. A folder name with a line break in it can't be used: you're 
 - When a two-way sync deletes a file, it keeps a copy for a while, in case you want it back. For some cloud drives, the app didn't show
   you those copies. Now it does.
 - A sync goes on by itself once a drive that was away is back.
+- When a sync can't read the new version of a file, its earlier version stays in the copy. Until now that file could be missing there until
+  the sync went through.
 - A sync that waits for your answer reminds you every week, also when its alerts are set to "once".
 - A "Skip these" line with a TAB in the name is really skipped. Until now rclone copied that folder all the same.
 - If you choose a running sync to stop and it ends by itself first, the app no longer stops the next one in the list.

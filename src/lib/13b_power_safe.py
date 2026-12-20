@@ -561,6 +561,13 @@ bm_list_opts() {   # → LIST_OPTS: the job's rclone settings (password prompt o
             *) LIST_OPTS+=("$O") ;; esac
     done
 }
+bm_move_back() {   # bm_move_back KEPT SIDE NAMES: the old versions in KEPT back to SIDE, where none is (LIST_OPTS: bm_list_opts). What rclone said
+    local N A=("$1" "$2" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$3" --retries=1 -v)
+    N=$(JOURNAL_STREAM="" @@VR@@rclone move "${A[@]}" 2>&1)
+    # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy. The kept one stays as well)
+    grep -q 'overlapping remotes' <<<"$N" && N=$(JOURNAL_STREAM="" @@VR@@rclone copy "${A[@]}" 2>&1)
+    printf '%s\n' "$N"
+}
 bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good side. What's replaced is kept aside. → $CT/done: their names
     local A="$1" B="$2" RC K=() CO=() LIST_OPTS
     if [[ "$SYNC_TOOL" == rsync ]]; then
@@ -578,7 +585,7 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
     # (rclone moves the damaged one aside BEFORE the good one has arrived: cut short, a file was in neither place, and missing counts as
     # deleted. The damaged one goes back - this repair is still owed and is tried again - and a good one that did arrive stays)
-    [[ -n "$CKEEP" ]] && @@VR@@rclone move "$CKEEP" "$B" "${CO[@]}" --ignore-existing --files-from-raw "$CT/done" --retries=1 >/dev/null 2>&1
+    [[ -n "$CKEEP" ]] && bm_move_back "$CKEEP" "$B" "$CT/done" >/dev/null
     return 1
 }
 bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each

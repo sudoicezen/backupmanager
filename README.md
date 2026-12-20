@@ -407,6 +407,8 @@ backups carry them. A folder name with a line break in it can't be used: you're 
 - When a two-way sync deletes a file, it keeps a copy for a while, in case you want it back. For some cloud drives, the app didn't show
   you those copies. Now it does.
 - A sync goes on by itself once a drive that was away is back.
+- When a sync can't read the new version of a file, its earlier version stays in the copy. Until now that file could be missing there until
+  the sync went through.
 - A sync that waits for your answer reminds you every week, also when its alerts are set to "once".
 - A "Skip these" line with a TAB in the name is really skipped. Until now rclone copied that folder all the same.
 - If you choose a running sync to stop and it ends by itself first, the app no longer stops the next one in the list.

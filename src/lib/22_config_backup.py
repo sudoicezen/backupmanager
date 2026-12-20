@@ -1296,7 +1296,10 @@ def put_back(j, src, L, root):    # after a copy back that failed: rclone moves 
     with os.fdopen(fd, "w") as f: f.write("".join(n + "\n" for n in sorted(moved)))
     try:
         a = ["rclone", "move", k, src, "--ignore-existing", "--files-from-raw", lst, "--ask-password=false", "--contimeout=30s", "--retries=1", "-v"]
-        r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for how in ("move", "copy"):      # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy)
+            a[1] = how
+            r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if b"overlapping remotes" not in r.stderr: break
         if r.returncode: SAID.append(f"{src}: files may be missing until the job runs once more; their earlier versions are in {k}")
     finally:
         os.unlink(lst)

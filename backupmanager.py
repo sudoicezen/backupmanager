@@ -10895,6 +10895,13 @@ bm_list_opts() {   # → LIST_OPTS: the job's rclone settings (password prompt o
             *) LIST_OPTS+=("$O") ;; esac
     done
 }
+bm_move_back() {   # bm_move_back KEPT SIDE NAMES: the old versions in KEPT back to SIDE, where none is (LIST_OPTS: bm_list_opts). What rclone said
+    local N A=("$1" "$2" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$3" --retries=1 -v)
+    N=$(JOURNAL_STREAM="" @@VR@@rclone move "${A[@]}" 2>&1)
+    # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy. The kept one stays as well)
+    grep -q 'overlapping remotes' <<<"$N" && N=$(JOURNAL_STREAM="" @@VR@@rclone copy "${A[@]}" 2>&1)
+    printf '%s\n' "$N"
+}
 bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good side. What's replaced is kept aside. → $CT/done: their names
     local A="$1" B="$2" RC K=() CO=() LIST_OPTS
     if [[ "$SYNC_TOOL" == rsync ]]; then
@@ -10912,7 +10919,7 @@ bm_cut_put() {   # bm_cut_put GOOD DAMAGED: the files in $CT/fix, from the good 
     log_msg "rclone: $(grep -aE 'ERROR|CRITICAL' "$CT/e" | tail -n 2 | paste -sd ' ' | cut -c1-300)"
     # (rclone moves the damaged one aside BEFORE the good one has arrived: cut short, a file was in neither place, and missing counts as
     # deleted. The damaged one goes back - this repair is still owed and is tried again - and a good one that did arrive stays)
-    [[ -n "$CKEEP" ]] && @@VR@@rclone move "$CKEEP" "$B" "${CO[@]}" --ignore-existing --files-from-raw "$CT/done" --retries=1 >/dev/null 2>&1
+    [[ -n "$CKEEP" ]] && bm_move_back "$CKEEP" "$B" "$CT/done" >/dev/null
     return 1
 }
 bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync carries at all; a line for each
@@ -11502,13 +11509,13 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
          sub(/: Moved into backup dir$/, "") { delete A[$0]; next }
          sub(/: (Moved|Copied) \(server-side( copy)?\)$/, "") { A[$0] = 1 } END { for (F in A) print F }' "$RUN_LOG" > "$L" 2>/dev/null
     if [[ -s "$L" ]] && ( check_marker "$S" ) >/dev/null 2>&1; then
-        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
+        N=$(bm_move_back "$K" "$S" "$L")
         # (none kept there: the other side's, or they all arrived)
         if grep -q ' ERROR ' <<<"$N" && ! grep -q 'directory not found' <<<"$N"; then
             log_msg "WARNING: files may be missing in $S until a run goes through - their earlier versions are in $K"
             echo "ERROR: files may be missing in $S until a run goes through: their earlier versions are in $K" >> "$RUN_LOG"
         fi
-        N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \(server-side( copy)?\)$/\1/p' <<<"$N")
+        N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \((server-side( copy)?|new)\)$/\1/p' <<<"$N")
         [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= read -r F; do
             printf '%s %s\n' "$(stat -c '%s %Y' -- "${S%/}/$F" 2>/dev/null)" "$F" >> "$3"
         done <<<"$N"
@@ -27642,7 +27649,10 @@ def put_back(j, src, L, root):    # after a copy back that failed: rclone moves 
     with os.fdopen(fd, "w") as f: f.write("".join(n + "\n" for n in sorted(moved)))
     try:
         a = ["rclone", "move", k, src, "--ignore-existing", "--files-from-raw", lst, "--ask-password=false", "--contimeout=30s", "--retries=1", "-v"]
-        r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for how in ("move", "copy"):      # (Ubuntu 24.04's rclone, 1.60, moves nothing out of a folder inside the one it goes to; it does copy)
+            a[1] = how
+            r = subprocess.run((SUDO if root else []) + ["bash", "-c", sync_env(j) + 'exec "$@"', "kit", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if b"overlapping remotes" not in r.stderr: break
         if r.returncode: SAID.append(f"{src}: files may be missing until the job runs once more; their earlier versions are in {k}")
     finally:
         os.unlink(lst)

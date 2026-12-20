@@ -396,13 +396,13 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
          sub(/: Moved into backup dir$/, "") { delete A[$0]; next }
          sub(/: (Moved|Copied) \(server-side( copy)?\)$/, "") { A[$0] = 1 } END { for (F in A) print F }' "$RUN_LOG" > "$L" 2>/dev/null
     if [[ -s "$L" ]] && ( check_marker "$S" ) >/dev/null 2>&1; then
-        N=$(JOURNAL_STREAM="" @@VR@@rclone move "$K" "$S" "${LIST_OPTS[@]}" --ignore-existing --files-from-raw "$L" --retries=1 -v 2>&1)
+        N=$(bm_move_back "$K" "$S" "$L")
         # (none kept there: the other side's, or they all arrived)
         if grep -q ' ERROR ' <<<"$N" && ! grep -q 'directory not found' <<<"$N"; then
             log_msg "WARNING: files may be missing in $S until a run goes through - their earlier versions are in $K"
             echo "ERROR: files may be missing in $S until a run goes through: their earlier versions are in $K" >> "$RUN_LOG"
         fi
-        N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \(server-side( copy)?\)$/\1/p' <<<"$N")
+        N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \((server-side( copy)?|new)\)$/\1/p' <<<"$N")
         [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= read -r F; do
             printf '%s %s\n' "$(stat -c '%s %Y' -- "${S%/}/$F" 2>/dev/null)" "$F" >> "$3"
         done <<<"$N"

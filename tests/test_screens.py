@@ -10800,6 +10800,9 @@ def test_root_syncs_get_protect_home_where_it_cant_break_them():
     in or holding a home folder, no before-sync steps; read-only for other one-way / copy syncs that write nothing into
     a home folder (a mirror of / sees /home as it is — never empty — and root's own keys still read); as before for
     two-way syncs (their saved listings) and anything that writes into a home folder."""
+    import shutil
+    if not shutil.which("rclone"):
+        pytest.skip("needs rclone: without it nobody can tell where a remote leads, and the job stays as it was")
     j = lambda **k: {"id": "x", "trigger": "cron-root", "source": "/srv/a", "dest": "/mnt/b", "mode": "oneway", **k}  # noqa: E731
     assert BM.sync_protect_home(j()) == "yes"
     assert BM.sync_protect_home(j(source="/")) == "read-only"                # (holds /home: never shown empty)

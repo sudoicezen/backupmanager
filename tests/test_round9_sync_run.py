@@ -45,6 +45,7 @@ def _stand_in(tmp_path, script: Path | None, tool: str, body: str) -> None:
 
 class Sync:
     def __init__(self, tmp_path, monkeypatch, mode: str, tool: str = "rclone", files: int = 300, **more) -> None:
+        _needs(tool)      # (one of GitHub's groups has no rclone)
         monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
         self.a, self.b = tmp_path / "a", tmp_path / "b"
         for d in (self.a, self.b):
@@ -62,7 +63,7 @@ class Sync:
         # (what other tests with the same job name left: log() reads every log, held() every question)
         for p in [*Path(BM.sync_run_dirs(self.job)["log"]).glob("sync-*.log"), *BM.sync_status_files(self.job, "held.*", "emptied")]:
             p.unlink()
-        self.env = {**os.environ, "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
+        self.env = {**os.environ, "INVOCATION_ID": "as-on-a-schedule", "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
 
     def run(self, *args: str, **env) -> int:
         r = subprocess.run(["bash", str(self.script), *args], capture_output=True, text=True, errors="replace", timeout=250,

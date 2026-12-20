@@ -3217,7 +3217,8 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
         pol = subprocess.run(["kopia", "policy", "show", str(src), "--json"], env=env, capture_output=True, text=True,
                              timeout=120)
         return json.loads(pol.stdout)["retention"]["keepLatest"]
-    assert latest() == 999999 and after[0]["id"] in [s["id"] for s in snaps()] and BM.kept_notes("kopia", job)
+    assert latest() == 999999 and after[0]["id"] in [s["id"] for s in snaps()] and BM.kept_notes("kopia", job), \
+        max(BM.job_log_files("kopia", job), key=lambda p: p.stat().st_mtime).read_text()[-4000:]      # (failed once on GitHub, 2026-12-20: why?)
     # …until released: the folder's own policy again (keep the latest one, plus the daily / weekly … ones)
     for f in BM.kept_notes("kopia", job):
         f.unlink()
@@ -5440,7 +5441,8 @@ def _mirror(tmp_path, n=40, **k):
         time.sleep(1.1)      # (kept copies are named by the second: two runs in one would share a folder)
         sc.write_text(write_sync_script(BM, sc, {"syncs": [job], "mounts": []}, job).replace("\nsend_discord_error() {", "\nsend_discord_error_() {", 1).replace(
             "\nbm_warn() {", f"\nsend_discord_error() {{ echo \"ERR $4\" >> {tmp_path}/said; }}\nbm_warn() {{ echo \"WARN $1 | $2\" >> {tmp_path}/said; return; ", 1))
-        r = subprocess.run(["bash", str(sc), *a], capture_output=True, text=True, env={**os.environ, **(env or {})}, timeout=200)
+        r = subprocess.run(["bash", str(sc), *a], capture_output=True, text=True, timeout=200,
+                           env={**os.environ, "INVOCATION_ID": "as-on-a-schedule", **(env or {})})
         said = (tmp_path / "said").read_text() if (tmp_path / "said").exists() else ""
         (tmp_path / "said").unlink(missing_ok=True)
         return r, said

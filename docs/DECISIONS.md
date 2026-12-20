@@ -10,6 +10,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 - [A cloud that doesn't answer is given up on soon (decided 2026-12-19)](#a-cloud-that-doesnt-answer-is-given-up-on-soon-decided-2026-12-19)
 - [One page for the programs the app uses (decided 2026-12-19)](#one-page-for-the-programs-the-app-uses-decided-2026-12-19)
+- [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
 - [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
 - [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
 - [A restic that waits for itself is stopped (decided 2026-12-19)](#a-restic-that-waits-for-itself-is-stopped-decided-2026-12-19)
@@ -143,7 +144,7 @@ Planned for the next release. Torture test: a WebDAV server that took the connec
 - Those small calls now give up after two minutes (`bm_small`: one retry, 20 seconds to connect, 60 seconds of silence).
 - A lock that can't be read three times in a row means nobody is there. The run ends with an error and an alert. Before, it said that another computer was syncing.
 - The copying itself keeps its 30 minutes: some servers need that long to put a big upload together, and giving up sooner sent 9 GB again and again.
-- Existing jobs get it when their files are written again (settings format 45).
+- Existing jobs get it when their files are written again (settings format 46).
 
 ## One page for the programs the app uses (decided 2026-12-19)
 
@@ -154,6 +155,15 @@ page now: what your own jobs need comes first, programs nobody here uses are hid
 **Never ticked for you:** an update with a warning. **Can't be ticked:** one that would break your jobs.
 **Arch:** one program can't be updated by itself there; the whole system goes along, and the page says so before it starts.
 **Moved:** warnings about the computer itself are in the Setup Doctor. A ⭐ on the old page opens the new one.
+
+## Scheduled syncs read the older rclone's log again (decided 2026-12-20)
+
+Released in 2026.12.20.2. Found by GitHub's tests, which run as a system service.
+
+- rclone 1.60 (what Ubuntu 24.04 and 26.04 install) looks at INVOCATION_ID, which systemd sets for everything it starts. With it, rclone writes "<5>NOTICE: ..." without a date. The scripts look for the usual form. Newer rclones go by JOURNAL_STREAM, which was covered.
+- What it did, only on a schedule and only with that rclone: "most files of a mirror changed" was never noticed, so a mirror set to stop for it didn't. The put-back of an earlier version worked, but wasn't said.
+- A sync's script no longer passes either of the two on to the programs it starts (`export -n`). Not chosen: patterns for both forms at every place, which the next new place would forget.
+- The tests now run every sync as on a schedule.
 
 ## Every loop in the scripts reads names as plain bytes (decided 2026-12-19)
 

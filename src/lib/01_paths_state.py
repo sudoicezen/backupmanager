@@ -118,7 +118,9 @@ def excl_text(items) -> str:
 # keeps every snapshot on a run whose source is empty.
 # Format 44 (after 2026.12.16.1): the advanced choices (a mirror stops by share too, kept copies make room oldest first, reminders), restic's
 # 30-day hold, and a word when a job has almost stopped moving.
-SETTINGS_FORMAT = 45
+# Format 45 (2026.12.20.2): a sync's programs aren't told that systemd started the run (rclone 1.60 wrote its log another way then).
+# Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes.
+SETTINGS_FORMAT = 46
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

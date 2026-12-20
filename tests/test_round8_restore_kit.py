@@ -220,7 +220,8 @@ def test_bringing_back_as_root_leaves_the_owner(tmp_path, tool):
     ns = ["unshare", "-r", "--map-auto"]
     # (in a container it can hang for good instead of failing)
     if not shutil.which("unshare") or not shutil.which("timeout") or \
-            subprocess.run(["timeout", "-k", "2", "20", *ns, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+            subprocess.run(["timeout", "-k", "2", "20", *ns, "sh", "-c", 'f=$(mktemp) && chown 5:5 "$f" && chown 0:0 "$f" && rm "$f"'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         # (no pipes: the one that hangs keeps them open, and they were waited for)
         pytest.skip("needs user namespaces with more than one user")
     src, dst = tmp_path / "docs", tmp_path / "stick"

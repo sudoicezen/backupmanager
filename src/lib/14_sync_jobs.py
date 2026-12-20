@@ -604,6 +604,9 @@ else
 fi
 
 umask 022
+# (rclone 1.60, Ubuntu's own, writes its lines another way when systemd started the run: without a date, and a check here then found none
+# of them. The programs a run starts aren't told)
+export -n INVOCATION_ID JOURNAL_STREAM
 # (a sync doesn't make the computer sluggish: lower CPU priority, and lower disk priority where the disk's scheduler
 # supports it (many SSDs and NVMe drives use none) — not the "idle" class, which a busy disk could starve for hours)
 renice -n 10 -p $$ >/dev/null 2>&1; ionice -c 2 -n 7 -p $$ >/dev/null 2>&1

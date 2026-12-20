@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from conftest import load_bm
+from test_round9_sync_run import _two_way
 
 BM = load_bm()
 
@@ -146,6 +147,7 @@ def seconds_mount(tmp_path):
 def test_a_two_way_sync_with_a_mounted_cloud_is_no_ransomware(seconds_mount, tmp_path, monkeypatch):
     """Torture test 2026-12-19: the mount showed exact times first and whole seconds later, so at the second run every file
     "had changed", and the sync stopped for good. A file really changed, or deleted, still goes across."""
+    _two_way()
     monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
     a, b = tmp_path / "a", seconds_mount / "b"
     for d in (a, b):

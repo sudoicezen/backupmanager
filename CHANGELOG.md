@@ -5,6 +5,15 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.20.2
+
+**A mirror on a schedule stops again when most of its files changed.** You can set a mirror to stop and ask when most files suddenly
+changed, which can mean ransomware. With the older rclone that Ubuntu 24.04 and 26.04 install, it only stopped when you started the sync
+yourself. On a schedule it went on, and you weren't told. Now it stops both ways.
+
+A scheduled sync also tells you again when it put back the earlier version of a file it couldn't replace. With a newer rclone, both already
+worked. Your job files are written again once, after you say yes (settings format 45).
+
 ### 2026.12.20.1
 
 **A safety release. Please update.** Two full reviews read every part of the program line by line and ran it, and then read the fixes

@@ -355,6 +355,15 @@ job.
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.20.2
+
+**A mirror on a schedule stops again when most of its files changed.** You can set a mirror to stop and ask when most files suddenly
+changed, which can mean ransomware. With the older rclone that Ubuntu 24.04 and 26.04 install, it only stopped when you started the sync
+yourself. On a schedule it went on, and you weren't told. Now it stops both ways.
+
+A scheduled sync also tells you again when it put back the earlier version of a file it couldn't replace. With a newer rclone, both already
+worked. Your job files are written again once, after you say yes (settings format 45).
+
 ### 2026.12.20.1
 
 **A safety release. Please update.** Two full reviews read every part of the program line by line and ran it, and then read the fixes
@@ -574,24 +583,6 @@ to your existing jobs.
 
 Everything found, with its fix: [docs/REVIEW-2026-12-15.md](docs/REVIEW-2026-12-15.md); the choices made:
 [docs/DECISIONS.md](docs/DECISIONS.md).
-
-### 2026.12.15.1
-
-**A nightly config backup no longer fails over root's job scripts.** A scheduled 🛡 Config Backup runs as you, with no
-password, so the scripts root runs for your jobs (Backrest plans, their checks and restore drills, disk health — kept
-root-only on purpose) couldn't be read, and every night ended "made, but files were left out".
-- Those scripts are made from your settings, which are in the backup. So now they're listed as "made again from your
-  settings on restore", not as missing files, and the run is ✅ (anything else that can't be read is still a ⚠️, and
-  without the settings in the archive they're still counted as missing).
-- **After a restore** the app names them and opens 🩺 Setup Doctor › 🔄 Rewrite All Job Files, which writes them again
-  (it asks for your password). The plain-bash restore kit lists them and says the same (no settings rewrite needed
-  for it: every config backup carries its own copy of the kit, so the next one has it).
-- 🔄 Rewrite All Job Files now also brings back the daily disk-health check on a new computer (only its timer came back
-  from the backup; its script was rewritten only when it was already there).
-
-**Version numbers carry the real date again:** `2026.12.15.1` is the first release of December 15 (the date part had
-stayed `2026.12.10` since the 10th). Same shape as before, so every installed copy still sees it as newer and shows
-these notes. Versions are git tags; GitHub releases only for milestones.
 <!-- recent-changes:end -->
 
 ## License

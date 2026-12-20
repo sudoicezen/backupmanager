@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.20.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.20.2"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -740,7 +740,9 @@ def excl_text(items) -> str:
 # keeps every snapshot on a run whose source is empty.
 # Format 44 (after 2026.12.16.1): the advanced choices (a mirror stops by share too, kept copies make room oldest first, reminders), restic's
 # 30-day hold, and a word when a job has almost stopped moving.
-SETTINGS_FORMAT = 45
+# Format 45 (2026.12.20.2): a sync's programs aren't told that systemd started the run (rclone 1.60 wrote its log another way then).
+# Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes.
+SETTINGS_FORMAT = 46
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -11774,6 +11776,9 @@ else
 fi
 
 umask 022
+# (rclone 1.60, Ubuntu's own, writes its lines another way when systemd started the run: without a date, and a check here then found none
+# of them. The programs a run starts aren't told)
+export -n INVOCATION_ID JOURNAL_STREAM
 # (a sync doesn't make the computer sluggish: lower CPU priority, and lower disk priority where the disk's scheduler
 # supports it (many SSDs and NVMe drives use none) — not the "idle" class, which a busy disk could starve for hours)
 renice -n 10 -p $$ >/dev/null 2>&1; ionice -c 2 -n 7 -p $$ >/dev/null 2>&1

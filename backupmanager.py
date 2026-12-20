@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.20.3"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.20.4"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -47542,6 +47542,11 @@ class FormModal(ModalScreen[dict | None]):
             self.dismiss(None)
             return
         bid = event.button.id or ""
+        # (the form's own buttons first: one with the id "browse" was taken for the 📂 Browse beside a text box)
+        btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
+        if btn:
+            btn["on_press"](self)
+            return
         if bid.startswith("f-") and bid.endswith("-add"):
             add_folder_to_textarea(self, self.query_one(f"#{bid[:-4]}", TextArea))
             return
@@ -47567,10 +47572,6 @@ class FormModal(ModalScreen[dict | None]):
             self.app.push_screen(FolderBrowserModal(LOCAL_SOURCE, "Local disk", start,
                                                     title="📂 Choose a Folder" if folder else "📄 Choose a File",
                                                     files=not folder), chosen)
-            return
-        btn = next((f for f in self.fields if f.get("kind") == "button" and bid == f"f-{f.get('id')}"), None)
-        if btn:
-            btn["on_press"](self)
             return
         if bid != "form-ok":
             return
@@ -47773,11 +47774,16 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         script = sync_script_path(state, job)
         trig = job.get("trigger", "manual")
         f(script, "the sync script", root=trig == "cron-root")
+        # (nothing to skip = an empty list, as it should be: only one that ought to hold something is said to be empty)
+        filled = {"own-excludes": False, "skip": False, "places": False}
+        with contextlib.suppress(Exception):
+            filled = {k: bool(text.strip()) for k, text in sync_helper_files(state, job).items()}
+        filled.update(source=True, dests=True, **{"watch-exclude": True})
         for k, what in (("source", "its Path 1"), ("dests", "its Path 2 (one or more)"),
                         ("own-excludes", "its own run folders inside a synced folder (never synced)"),
                         ("skip", "its \"Skip these\" list"), ("watch-exclude", "what the real-time watcher ignores"),
                         ("places", "where its folders led when it was saved")):
-            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root")
+            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root", empty_ok=not filled.get(k, True))
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")

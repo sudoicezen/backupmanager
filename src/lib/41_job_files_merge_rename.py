@@ -110,11 +110,16 @@ def job_artifacts(state: dict, kind: str, job: dict) -> dict:
         script = sync_script_path(state, job)
         trig = job.get("trigger", "manual")
         f(script, "the sync script", root=trig == "cron-root")
+        # (nothing to skip = an empty list, as it should be: only one that ought to hold something is said to be empty)
+        filled = {"own-excludes": False, "skip": False, "places": False}
+        with contextlib.suppress(Exception):
+            filled = {k: bool(text.strip()) for k, text in sync_helper_files(state, job).items()}
+        filled.update(source=True, dests=True, **{"watch-exclude": True})
         for k, what in (("source", "its Path 1"), ("dests", "its Path 2 (one or more)"),
                         ("own-excludes", "its own run folders inside a synced folder (never synced)"),
                         ("skip", "its \"Skip these\" list"), ("watch-exclude", "what the real-time watcher ignores"),
                         ("places", "where its folders led when it was saved")):
-            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root")
+            f(helper_path(script, k), f"{what} — one per line, read by the script", root=trig == "cron-root", empty_ok=not filled.get(k, True))
         if trig == "realtime" and not job.get("paused"):
             u = sync_unit_name(job)
             f(SYSTEMD_USER_DIR / u, "systemd user service (watches for changes)", unit=u, scope="user")

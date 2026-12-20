@@ -31,6 +31,24 @@ async def close_popups(app, pilot) -> None:
         await pilot.pause(0.05)
 
 
+async def press_the_forms_buttons(bm, app, pilot) -> None:
+    """The window that just opened: each of its own buttons (📂 Browse, 📍 Choose, ⚙️ Advanced…), not its OK or Cancel. (2026-12-20: 📂 Browse
+    in "Back Up Config Now" ended the app, since 2026.12.07.56: windows were opened and closed, nothing in them was pressed.)"""
+    form = app.screen
+    if not isinstance(form, bm.FormModal):
+        return
+    for bid in [b.id for b in form.query(bm.Button) if (b.id or "").startswith("f-") and not b.disabled]:
+        if app.screen is not form or not form.query(f"#{bid}"):
+            return
+        form.query_one(f"#{bid}", bm.Button).press()
+        await pilot.pause(0.15)
+        for _ in range(12):
+            if app.screen is form or form not in app.screen_stack:
+                break
+            app.pop_screen()
+            await pilot.pause(0.05)
+
+
 async def start(bm):
     app = bm.BackupManagerApp()
     return app
@@ -59,6 +77,7 @@ async def test_page_and_its_buttons(bm, view):
                 continue
             btn.press()
             await pilot.pause(0.15)
+            await press_the_forms_buttons(bm, app, pilot)
             await close_popups(app, pilot)
         # row menus: Enter on the first row of every table on the page
         for t in pane.query(bm.DataTable):

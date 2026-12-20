@@ -996,18 +996,19 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
 
 def test_restic_backup_after_a_killed_prune(home):
     """Test campaign, 2026-12-11: a prune killed halfway (a power cut) leaves its lock — the next backup must still
-    run (restic's own rule, or the script's stale unlock). On GitHub's runners restic kept waiting on such a lock
-    (.195/.196), reason unknown: then the lock's details are reported (an expected failure) instead of a red run."""
+    run (restic's own rule, or the script's stale unlock). Killed while it held the whole repository, the backup waits until the
+    lock is surely nobody's (about 6 minutes; seconds here). See test_lock_left_by_a_cut.py."""
     if not shutil.which("restic"):
         pytest.skip("restic isn't installed")
-    import json
-    import socket
     import time
+
+    from test_lock_left_by_a_cut import quick
     tmp_path, src, pw = home
     repo = tmp_path / "repo"
     job = _job(tmp_path, src, pw, repo=str(repo), name="lockjob")
     BM.generate_restic_backup_files(job, {"restic_jobs": [job], "backup_jobs": [], "backrest_jobs": [], "syncs": []})
     script = BM.SCRIPTS_DIR / "restic-backup-lockjob.sh"
+    script.write_text(quick(script.read_text()))
     _run(script)
     env = {**os.environ, "RESTIC_REPOSITORY": str(repo), "RESTIC_PASSWORD_FILE": str(pw)}
     p = subprocess.Popen(["restic", "prune"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1018,18 +1019,8 @@ def test_restic_backup_after_a_killed_prune(home):
         time.sleep(0.01)
     os.killpg(p.pid, 9)
     p.wait()
-    try:
-        _run(script, timeout=120)
-    except AssertionError as e:
-        info = []
-        for lid in subprocess.run(["restic", "--no-lock", "list", "locks"], env=env, capture_output=True, text=True,
-                                  timeout=60).stdout.split():
-            j = json.loads(subprocess.run(["restic", "--no-lock", "cat", "lock", lid], env=env, capture_output=True,
-                                          text=True, timeout=60).stdout or "{}")
-            alive = os.path.exists(f"/proc/{j.get('pid')}")
-            info.append(f"lock host={j.get('hostname')} (here {socket.gethostname()}) pid={j.get('pid')} "
-                        f"(killed {p.pid}, alive={alive}) exclusive={j.get('exclusive')}")
-        pytest.xfail("the backup waited on the killed prune's lock: " + "; ".join(info) + f" | {str(e)[-300:]}")
+    r = subprocess.run(["bash", str(script)], env={**os.environ, "BM_LOCK_POLL": "1"}, capture_output=True, text=True, timeout=240)
+    assert r.returncode == 0, r.stdout[-1500:] + r.stderr[-1500:]
 
 
 def test_outbox_notes_never_readable_by_a_shared_group(tmp_path, monkeypatch):

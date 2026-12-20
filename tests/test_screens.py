@@ -7701,7 +7701,10 @@ def test_vm_overlay_excluded_only_by_the_job_that_makes_it():
     import subprocess
     vm = [{"type": "vm", "vm": "web", "mode": "snapshot"}]
     base = {"name": "j", "repo": "/r", "source": "/srv", "sources": ["/srv"], "password_file": "/p", "keep_daily": 7}
-    for body in (BM._borg_script_body, BM._kopia_script_body, BM._tar_script_body):
+    # (Kopia's rule is in its .excludes, a file beside the script)
+    def kopia(j: dict) -> str:
+        return "X=" + BM.shlex.quote(BM.kopia_helper_texts(j)["excludes"]) + "\n" + BM._kopia_script_body(j)
+    for body in (BM._borg_script_body, kopia, BM._tar_script_body):
         plain, with_vm = body(dict(base)), body(dict(base, pre_steps=vm))
         assert "*.bm-backup" not in plain and "*.bm-backup" in with_vm, body.__name__
         assert "*.bm-backup" not in body(dict(base, pre_steps=[dict(vm[0], mode="pause")]))

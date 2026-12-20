@@ -38,6 +38,10 @@ to run or restore their backups.
   availability, safe flags, the top traps. **Before building something, check whether a tool already does it** (e.g.
   `diff -u` for the Conflicts view) and read its traps there; claims marked [m] are unverified — check before relying.
 
+- `docs/TOOL_CONTRACTS.md` (owner's idea, 2026-12-20): what the scripts rely on in rclone, restic, Borg, Kopia and rsync, each
+  line with a real test in `tests/test_tool_contracts.py`. Look there before using a program's output; a new habit found → the line
+  and its test first, then the fix.
+
 ## Tests and CI
 
 - **Test environment:** the system python has no pytest. Use the project's git-ignored venv `.venv-tests/`

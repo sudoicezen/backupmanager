@@ -850,6 +850,9 @@ FAILURE_HINTS = [
      "Something in this Borg repository is broken (a drive that was full or is failing). Check the drive's health and free some "
      "space. Then, in a terminal: borg check --repair REPOSITORY — it takes out what's broken and keeps the rest. Copy the "
      "repository's folder first if you can."),
+    (r"no progress for \d+ minutes in|it got stuck and was stopped",
+     "It did nothing for a long time and was stopped — is this computer's own disk full, or does the drive, server or network not "
+     "answer? Put that right, then run it again."),
     (r"no space left|quota exceeded|disk full|insufficient free space", "The destination is full — free space there, or keep fewer snapshots."),
     (r"invalid_grant|refresh token.*(expired|invalid)|AADSTS70008|AADSTS700082",
      "The cloud login ran out (unused for a long time, or the app's access was withdrawn) — reconnect it in a terminal: "

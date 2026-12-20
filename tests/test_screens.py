@@ -5893,6 +5893,11 @@ def test_failure_reasons_in_plain_words(tmp_path):
         "Fatal: repository does not exist: has not been initialised yet": "no repository there",
         "Kopia: repository not initialized": "no repository there",
         "ERROR : attempt 1: i/o timeout\nERROR : attempt 3: write x: no space left on device": "no space left there",
+        # the watchdog's question about a full disk isn't what restic said; what the tool did say comes first
+        "Sun Dec 20 12:21:43 CST 2026: ERROR: no progress for 30 minutes in restic - restic was stuck: Is this computer's own disk full? Free "
+        "some space there.\nsignal interrupt received, cleaning up": "it got stuck and was stopped (no progress for 30 minutes",
+        "write /r: no space left on device\nERROR: no progress for 30 minutes in restic - restic was stuck": "no space left there",
+        "ERROR: no progress for 30 minutes in rclone - nothing read. Not stopped: stop it by hand\nFatal: frobnicate failed": "frobnicate failed",
         "": "see the log",
     }
     for text, want in cases.items():

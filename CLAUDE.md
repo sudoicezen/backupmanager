@@ -188,6 +188,8 @@ completely, and 26 were made by an earlier patch.
 13. **Break it on purpose:** `tools/sabotage.py` on the changed lines of anything that deletes, restores, alerts or judges a job. For each break
     nobody noticed: a test, or a word why it doesn't matter.
 14. **Another order:** `tools/shuffle-tests.sh` (and `--alone`) before a release.
+15. **A new check proves itself on a known fault:** put one back, the check has to find it. Before a release `tools/walk.py` presses everything in
+    the demo (about an hour); `tools/before-push.sh` asks for its log, sabotage's and shuffle's, for the very app file that's pushed.
 
 **The finish line:** release when a check of only the new changes finds nothing critical or high and all four test setups
 pass. A full line-by-line review only before big releases. Numbers given to the owner are counted, not estimated.

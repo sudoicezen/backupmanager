@@ -20,6 +20,12 @@ def _quiet(cmd, **_k):
     return (0, "") if "systemctl" in words else (1, "")
 
 
+@pytest.fixture(autouse=True)
+def _systemd(monkeypatch):
+    """The made-up computer runs systemd, whatever this one does (a container has none, and the Doctor says so in red)."""
+    monkeypatch.setattr(BM, "platform_issue", lambda: None)
+
+
 def _jobs(w) -> dict:
     """Every engine with and without a list of what to leave out; every sync by mode, start and tool, with and without "Skip these"."""
     src, dst = w.top / "data", w.top / "copy"

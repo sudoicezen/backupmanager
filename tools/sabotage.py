@@ -8,6 +8,7 @@ Each of those is a missing test, or a line that does nothing. Nothing in your ow
 
 -k takes what pytest's -k takes; --files narrows it to test files (faster). Exit 1 when something went unnoticed."""
 import argparse
+import hashlib
 import os
 import random
 import re
@@ -52,6 +53,7 @@ def main() -> int:
     first, _, last = span.partition("-")
     src = REPO / name
     lines = src.read_text().splitlines(keepends=True)
+    app = hashlib.sha256((REPO / "backupmanager.py").read_bytes()).hexdigest()[:16]
     todo = breaks_of(lines, int(first or 1), int(last or len(lines)))
     random.Random(a.seed).shuffle(todo)
     py = os.environ.get("PY") or sys.executable
@@ -63,7 +65,8 @@ def main() -> int:
             b = subprocess.run([py, "tools/build.py"], cwd=tree, capture_output=True, text=True)
             if b.returncode:
                 return 1, "doesn't build"
-            cmd = [py, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", f"--timeout={a.timeout}", *(["-k", a.k] if a.k else []), *a.files]
+            cmd = [py, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", f"--timeout={a.timeout}", *(["-k", a.k] if a.k else []),
+                   *[f.removeprefix("tests/") for f in a.files]]
             r = subprocess.run(cmd, cwd=tree / "tests", capture_output=True, text=True)
             return r.returncode, (r.stdout.strip().splitlines() or [""])[-1]
         rc, said = run()
@@ -81,6 +84,7 @@ def main() -> int:
             else:
                 print(f"✅ {n + 1} ({what})", flush=True)
         print(f"{missed} of {min(a.max, len(todo))} breaks went unnoticed")
+        print(f"checked app {app}: sabotage")     # (tools/before-push.sh reads it)
         return 1 if missed else 0
 
 

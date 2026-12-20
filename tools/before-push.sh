@@ -14,6 +14,17 @@ if ! grep -q -- '--timeout=' .github/workflows/tests.yml; then no "no time limit
 elif [ -n "$SHORT" ]; then no "GitHub gives a test less time than the local runs do: $SHORT seconds, here $LEAST (.github/workflows/tests.yml)"
 else ok "GitHub's time limits are the local ones"; fi
 
+# The three checks on the work itself were run on this very app file (their logs end with a line that names it): $BM_CHECKS holds the logs.
+# (A push that leaves the app as GitHub has it, tests only, needs none.)
+APP=$(sha256sum backupmanager.py | cut -c1-16)
+if [ "$(git show origin/main:backupmanager.py 2>/dev/null | sha256sum | cut -c1-16)" = "$APP" ]; then ok "the app itself is what GitHub has: tests or texts only"
+else
+    for C in walk sabotage shuffle; do
+        if grep -rqsx "checked app $APP: $C" "${BM_CHECKS:-/nonexistent}"; then ok "$C: done on this app file"
+        else no "$C: not run (or not finished clean) on this app file; keep its output in the folder \$BM_CHECKS names"; fi
+    done
+fi
+
 LAST=$(gh run list --branch main --workflow tests.yml --limit 1 --json status,conclusion,databaseId -q '.[0] | "\(.status) \(.conclusion) \(.databaseId)"' 2>/dev/null)
 case "$LAST" in
     "completed success "*) ok "GitHub's last run on main was green" ;;

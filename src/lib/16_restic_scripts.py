@@ -803,6 +803,7 @@ NEXT_STEPS = [
     ("can't reach it - ", "Is the drive plugged in, the server on, the network up? A job on a schedule tries again by itself."),
     ("no repository there - ", "Is the right drive plugged in, or the server's drive mounted? Don't make a new repository: the old one is most likely still there."),
     ("the repository there is damaged (", "Delete nothing. Look at that drive's health first (🩺 Disk Health)."),
+    ("it got stuck and was stopped (", "Does this computer have free space, and do that drive, server and network answer? Then run the job again."),
     ("a folder or file isn't there (", "Is a drive not mounted, or was a folder moved? Look at the job's folders (✏️ Edit)."),
 ]
 NEXT_BASH = (r"""
@@ -836,6 +837,9 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
     E=$(grep -vE '^\[|^ *[0-9.]+ *(B|KiB|MiB|GiB|TiB)|INFO *:|NOTICE *: ([^F]|F[^a]|Fa[^i]|Fai[^l]|Fail[^e]|Faile[^d]|Failed[^ ]|Failed [^t])|Transferred:|Checks:|Elapsed time|^[<>.ch*][fdLDS]' <<<"$T" |
         grep -iE 'error|fatal|fail|denied|refused|unable|cannot|can.t|couldn.t|invalid|expired|forbidden|unauthori[sz]ed|no space|quota|timed out|timeout|no such|not found|does not exist|lock|not (been )?initiali[sz]ed|(status|code|response|http)[ :="(/0-9.]*[ (:"=](401|403)([^a-z0-9_/-]|$)|unreachable|reset by peer')
     E=$(grep -vE '^(sys\.argv|Platform|SSH_ORIGINAL_COMMAND|Borg|PID|Linux): ' <<<"$E")     # (what Borg prints about itself)
+    # (the watchdog's own words, last of all: its "is the disk full?" was taken for what restic said)
+    local STUCK; STUCK=$(grep -oE 'ERROR: no progress for [0-9]+ minutes in .*' <<<"$E" | grep -v 'Not stopped: ' | tail -n 1 | cut -c8-400)
+    E=$(grep -v 'ERROR: no progress for [0-9]* minutes in ' <<<"$E")
     _bm_pick() { grep -iE -- "$1" <<<"$E" | tail -n 1 | sed -E 's/^[^A-Za-z]*(ERROR|NOTICE|INFO|Fatal)? *:? *//' | cut -c1-160; }
     _bm_login() {   # the last line that says the login was refused (looked for with the names of files and folders taken out of it)
         local N; N=$(sed -E @@NAMES_OUT@@ <<<"$E" | grep -niE -- @@LOGIN_REFUSED@@ | tail -n 1 | cut -d: -f1)
@@ -864,6 +868,8 @@ bm_why() {   # bm_why LOGFILE [FIRST_LINE] → why it failed, in plain words
         echo "the repository there is damaged ($L)"
     elif L=$(_bm_pick 'no such file or directory|does not exist|directory not found'); [[ -n "$L" ]]; then
         echo "a folder or file isn't there ($L)"
+    elif [[ -n "$STUCK" ]]; then
+        echo "it got stuck and was stopped ($STUCK)"
     elif L=$(tail -n 1 <<<"$E" | cut -c1-200); [[ -n "$L" ]]; then
         echo "$L"
     else

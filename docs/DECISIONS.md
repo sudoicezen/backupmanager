@@ -128,6 +128,13 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 ---
 
 
+## A stuck run has a reason of its own (2026-12-20)
+
+A test run on a busy computer failed once: restic had been stopped as stuck, and the alert said "no space left there". The watchdog's own sentence
+asks whether the disk is full, and `bm_why` took that for restic's answer. Now the watchdog's lines are kept apart: what the tool itself said decides
+first, then "it got stuck and was stopped". The job files change (settings format 46, not released yet). The test gave restic four
+seconds for a sign of life; now twelve.
+
 ## Three checks on the work itself (decided 2026-12-20)
 
 The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
@@ -140,7 +147,10 @@ nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for
   again. And the other way round: each file taken away or emptied is said. Its first run found 17 emptied lists of Borg, Kopia, tar and restic jobs
   that nobody was told about, among them the one that keeps a backup off the wrong drive. `job_list_texts` now says for every kind what a list
   ought to hold, and the Doctor asks only that.
-- **The walk, part 2** (planned): the pages opened with that setup, and the buttons inside the windows pressed.
+- **The walk, part 2** (`tools/walk.py`): the demo's made-up home server, every page, every button, row menu, window and the buttons inside it,
+  OK and a typed "I agree", window after window. `tests/test_walk_pages.py` puts the Browse fault back and the walk has to find it. Its first
+  version didn't: it skipped buttons that leave a window ("Back"), and so every "Back Up…" button. A check is tried on a known fault first.
+- **Asked for before a push** (`tools/before-push.sh`): when the app file changed, the logs of all three for exactly that file.
 
 The rules that go with them are 8 to 14 in CLAUDE.md, "Fixing and reviewing". They cost time before a release, not for users.
 

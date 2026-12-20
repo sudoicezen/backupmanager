@@ -5725,11 +5725,12 @@ def test_backup_jobs_stall_alert_and_message_for_real(home, eng, monkeypatch):
     sc = BM.backup_script_path(eng, job["name"])
     # (a program that crawls, in the place of a step: at the very end of the script's own set-up)
     crawl = tmp_path / "crawl"
-    crawl.write_text("#!/usr/bin/env python3\nimport time\nfor i in range(12):\n    open('/etc/hostname').read(); time.sleep(1)\n")
+    crawl.write_text("#!/usr/bin/env python3\nimport time\nfor i in range(36):\n    open('/etc/hostname').read(); time.sleep(1)\n")
     crawl.chmod(0o755)
     line = next(x for x in sc.read_text().splitlines() if x.startswith("bm_watchdog log_line"))
     sc.write_text(sc.read_text().replace(line, line + f"\n{crawl}", 1))
-    r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=200, env={**os.environ, "BM_WATCHDOG_TICK": "1", "BM_WATCHDOG_SECS": "4"})
+    r = subprocess.run(["bash", str(sc)], capture_output=True, text=True, timeout=200, env={**os.environ, "BM_WATCHDOG_TICK": "1", "BM_WATCHDOG_SECS": "12"})
+    # (4 seconds was too short for restic itself on a busy computer, 2026-12-20: rightly called stuck, and the run failed)
     msgs = said()                      # (json.loads of what was posted: a broken message fails here)
     assert r.returncode == 0 and any("almost stopped moving" in t for t, _d in msgs), (r.stdout[-900:], r.stderr[-400:], msgs)
     assert len(msgs) >= 2, "and the run's own result"

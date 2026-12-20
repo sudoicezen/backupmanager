@@ -255,3 +255,12 @@ def _patient_pauses() -> None:
 
 
 _patient_pauses()
+
+
+def pytest_collection_modifyitems(items) -> None:
+    """BM_SHUFFLE=NUMBER: the tests in another order, the same one for the same number (tools/shuffle-tests.sh). One that only passes after
+    another, or breaks the next, shows up. (2026-12-20: a test passed in every full run and failed on its own.)"""
+    seed = os.environ.get("BM_SHUFFLE")
+    if seed:
+        import random
+        random.Random(seed).shuffle(items)

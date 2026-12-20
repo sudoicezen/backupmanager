@@ -179,6 +179,16 @@ completely, and 26 were made by an earlier patch.
 7. **Turn a rule into a test where a test can check it,** and keep one test per rule: look for an existing one to extend
    first, and fold duplicates together. A failure names the rule, the file and every place. The text here then only says why.
 
+8. **List who uses it before changing it** (2026-12-20): a new file, setting or id touches the script, the Doctor, the job-files view, the
+   restore script and the config backup. `grep` each, and say in the commit which were looked at.
+9. **Healthy must look healthy.** Every check that can say ❌ or ⚠️ has a test on a healthy setup where it says nothing.
+10. **A window's test goes the whole way:** press its own buttons, fill it in, press OK. Opening and closing it proves little.
+11. **A test that failed once is a finding** until its cause is known and written down, also when it passes the next time.
+12. **Only a result that was read counts:** its own last line with the number passed, for this commit. A run that was cut off is no result.
+13. **Break it on purpose:** `tools/sabotage.py` on the changed lines of anything that deletes, restores, alerts or judges a job. For each break
+    nobody noticed: a test, or a word why it doesn't matter.
+14. **Another order:** `tools/shuffle-tests.sh` (and `--alone`) before a release.
+
 **The finish line:** release when a check of only the new changes finds nothing critical or high and all four test setups
 pass. A full line-by-line review only before big releases. Numbers given to the owner are counted, not estimated.
 

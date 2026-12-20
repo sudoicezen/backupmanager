@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Three checks on the work itself (decided 2026-12-20)](#three-checks-on-the-work-itself-decided-2026-12-20)
 - [Snapshot schedules keep their names in the script (decided 2026-12-20)](#snapshot-schedules-keep-their-names-in-the-script-decided-2026-12-20)
 - [Two backups within one second (decided 2026-12-20)](#two-backups-within-one-second-decided-2026-12-20)
 - [Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)](#pre-backup-steps-and-imported-plans-keep-their-names-in-the-script-decided-2026-12-20)
@@ -126,6 +127,19 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Three checks on the work itself (decided 2026-12-20)
+
+The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
+nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for tools and rules, not intentions. Agreed before any new feature:
+
+- **Sabotage** (`tools/sabotage.py`): breaks one line at a time in a copy and says which breaks no test notices. Its first run, on the fix of that
+  same day with its new test: 9 of 11 unnoticed. Some don't matter (a fallback, a word in a text); each is looked at.
+- **Another order** (`tools/shuffle-tests.sh`): the tests shuffled, or every file on its own. One test turned out to pass only after others.
+- **The walk** (planned): a setup with every kind of job is updated, every page opened, the buttons inside windows pressed, and a Doctor
+  without ❌ required.
+
+The rules that go with them are 8 to 14 in CLAUDE.md, "Fixing and reviewing". They cost time before a release, not for users.
 
 ## Snapshot schedules keep their names in the script (decided 2026-12-20)
 

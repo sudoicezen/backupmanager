@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)](#pre-backup-steps-and-imported-plans-keep-their-names-in-the-script-decided-2026-12-20)
 - [Kopia's and tar's folders live in files beside the script too (decided 2026-12-20)](#kopias-and-tars-folders-live-in-files-beside-the-script-too-decided-2026-12-20)
 - [An alert says what to do next (decided 2026-12-20)](#an-alert-says-what-to-do-next-decided-2026-12-20)
 - [Tests with the old tools and the newest, from one list (decided 2026-12-20)](#tests-with-the-old-tools-and-the-newest-from-one-list-decided-2026-12-20)
@@ -139,6 +140,18 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)
+
+They were next for helper files. Claude looked first at what the files cured: lists cut short, names quoted inside double quotes, and code that
+read values back out of a script. Neither has any of it:
+
+- A pre-backup step holds single values (one container, one database, one folder), each put in as one safely quoted word.
+- An imported Backrest plan is written the same way. It runs as root, so files beside it would be one more thing to keep sealed, for no gain.
+- Instead of rebuilding them, `tests/test_awkward_steps.py` runs the steps for real with the worst names. For plans and other root scripts,
+  `test_hostile_values_never_reach_root` already does.
+
+Claude's choice, the owner can change it. Nothing changes for people using the app.
 
 ## Kopia's and tar's folders live in files beside the script too (decided 2026-12-20)
 

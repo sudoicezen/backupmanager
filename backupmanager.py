@@ -45026,7 +45026,10 @@ def failure_hint(text: str) -> str | None:
 
 
 class BackupProgressModal(ModalScreen[None]):
-    """Live progress of a backup started from the app. Hiding it doesn't stop the backup."""
+    """Live progress of a backup started from the app. Hiding it doesn't stop the backup.
+
+    Whoever tells it something needn't know whether it's there: before it's drawn that's kept and shown once it is, after it was hidden
+    it goes nowhere. (Either ended the app: a file copy that finished after its window was hidden, Hide in the moment an update came.)"""
 
     BINDINGS = [Binding("escape", "hide", "Hide")]
 
@@ -45035,6 +45038,8 @@ class BackupProgressModal(ModalScreen[None]):
         self.title_text = title
         self.done = False
         self.on_cancel = on_cancel
+        self._told: tuple | None = None      # (the last progress, and how it ended)
+        self._ended: tuple | None = None
 
     def compose(self) -> ComposeResult:
         with Container(id="modal-box-wide"):
@@ -45049,6 +45054,11 @@ class BackupProgressModal(ModalScreen[None]):
                 yield Button(f"⏹ Cancel {task_word(self.title_text)}".rstrip(), variant="error", id="bp-cancel")
 
     def set_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
+        self._told = (percent, status, tail)
+        with contextlib.suppress(NoMatches):
+            self._draw_progress(percent, status, tail)
+
+    def _draw_progress(self, percent: float | None, status: str, tail: list[str]) -> None:
         bar = self.query_one("#bp-bar", ProgressBar)
         if percent is not None:
             bar.update(total=100, progress=max(0.0, min(100.0, percent)))
@@ -45060,12 +45070,22 @@ class BackupProgressModal(ModalScreen[None]):
             ta.scroll_end(animate=False)
 
     def on_mount(self) -> None:
-        self.query_one("#bp-gofix", Button).display = False
-        self.query_one("#bp-fix", Label).display = False
+        with contextlib.suppress(NoMatches):     # (closed again before it was drawn)
+            self.query_one("#bp-gofix", Button).display = False
+            self.query_one("#bp-fix", Label).display = False
+            if self._told:
+                self._draw_progress(*self._told)
+            if self._ended:
+                self._draw_end(*self._ended)
 
     def finish(self, ok: bool, message: str, fix=None) -> None:
         """fix: a function that opens the job (its page, the row picked) — offered with a hint when the run failed."""
         self.done = True
+        self._ended = (ok, message, fix)
+        with contextlib.suppress(NoMatches):
+            self._draw_end(ok, message, fix)
+
+    def _draw_end(self, ok: bool, message: str, fix) -> None:
         if not ok and not message.startswith("⏹"):
             hint = failure_hint(self.query_one("#bp-tail", TextArea).text + "\n" + message)
             lab = self.query_one("#bp-fix", Label)

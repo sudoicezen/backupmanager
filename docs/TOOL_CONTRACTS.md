@@ -30,6 +30,52 @@ Oldest we support: 1.60 (Ubuntu 24.04 and 26.04). Two-way syncs need 1.66.
 | RC-11 | `lsf` with a separator gives size, time and name in the order asked for | comparing sides, half-sent files | nothing so far |
 | RC-12 | `backend features` is JSON with "Move" and "Copy" | whether a storage can keep old versions | nothing so far |
 
-## restic, Borg, Kopia, rsync
+## restic
 
-Not written yet. Until then: [DECISIONS.md](DECISIONS.md) and the comments in the scripts.
+Oldest we support: 0.16 (Ubuntu 24.04).
+
+| Id | What we rely on | Who needs it | What differs |
+| --- | --- | --- | --- |
+| RE-1 | No repository: exit code 10, or "Is there a repository at the following location" | making a new repository only when there really is none | 0.16 has exit code 1 only, so its words count |
+| RE-2 | A wrong password: exit code 12, or "wrong password" / "no key found" | never a new repository beside the old one; the alert's reason | 0.16 has exit code 1 only |
+| RE-3 | A file that can't be read: exit code 3, and the snapshot is made | "backed up, but some files couldn't be read" | nothing so far |
+| RE-4 | `snapshots --json` is a list with `id`, `short_id`, `time`, `tags`, `hostname`, `paths`; with nothing in it, `[]` or `null` | which backups there are, how old, whose | the time ends in `Z` or `+02:00` |
+| RE-5 | `--tag a,b` means both tags, `--tag a --tag b` one of them | snapshots marked to be kept | nothing so far |
+| RE-6 | `tag --add` gives the snapshot a new id; `original` holds the first one | finding a kept snapshot again | nothing so far |
+| RE-7 | `forget` removes nothing without a keep rule, and never one named by `--keep-tag` | retention, snapshots marked to be kept | nothing so far |
+| RE-8 | The help of `forget` says "unlimited" beside `keep-last` when it takes that word | "keep all" | older than 0.16 doesn't take it: a very high number then |
+| RE-9 | `--no-lock` reads while another run holds the lock, and leaves none | looking without getting in the way | nothing so far |
+| RE-10 | `ls --json`: one JSON object a line, files with `path`, `type`, `size` | the backup browser, restore drills, the restore script | nothing so far |
+
+## Borg
+
+Oldest we support: 1.2 (Ubuntu 24.04). Borg 2 is another program in many ways and isn't supported.
+
+| Id | What we rely on | Who needs it | What differs |
+| --- | --- | --- | --- |
+| BO-1 | No repository: "does not exist"; a folder with something else in it: "not a valid repository" | making a new repository only when there really is none | nothing so far |
+| BO-2 | Exit code 1 is a warning and the archive is made; 2 and up is an error | "finished with warnings" against "failed" | 1.4 can give finer codes (100 and up for warnings), only when `BORG_EXIT_CODES=modern` is set |
+| BO-3 | `list --json` has `archives` with `name` and `time`, and `repository` with `id` | which backups there are | nothing so far |
+| BO-4 | `prune --glob-archives` leaves every other archive alone | several jobs in one repository | nothing so far |
+| BO-5 | `diff` starts a missing file's line with "removed", a space and more, then its path | "are files missing since last time?" | nothing so far |
+| BO-6 | A lock that stays: "Failed to create/acquire the lock … (timeout)" | "busy" against "can't be reached" | nothing so far |
+| BO-7 | `config REPO additional_free_space 64M` is kept in the repository's `config` file | a full drive never gives a broken backup | nothing so far |
+
+## Kopia
+
+| Id | What we rely on | Who needs it | What differs |
+| --- | --- | --- | --- |
+| KO-1 | "Created snapshot with root … and ID …" for each one made | checking that it really is in the repository | nothing so far |
+| KO-2 | `snapshot list --json` is a list with `id`, `startTime`, `source` | which backups there are, how old | nothing so far |
+| KO-3 | `diff` starts a missing file's line with "removed " | "are files missing since last time?" | nothing so far |
+| KO-4 | With `--show-identical`, `snapshot list --json` has every snapshot, also one equal to the one before | counting and checking them | nothing so far |
+
+## rsync
+
+| Id | What we rely on | Who needs it | What differs |
+| --- | --- | --- | --- |
+| SY-1 | `--itemize-changes`: `>f… NAME` for a copied file, `*deleting   NAME` for a deleted one | the list and count of changed files | nothing so far |
+| SY-2 | `--max-delete` reached: exit code 25 and "Deletions stopped due to --max-delete limit" | the brake against mass deletion | nothing so far |
+| SY-3 | A source folder that can't be read: exit code 23, and nothing in its copy is deleted (what's really gone elsewhere may be) | a mirror never deletes what it couldn't look at | nothing so far |
+| SY-4 | `--backup-dir` with `--delete` keeps replaced and deleted files | kept copies | nothing so far |
+| SY-5 | The first line of `--version` has the number, three parts | a remote path with spaces (needs a flag before 3.2.4) | nothing so far |

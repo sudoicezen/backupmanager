@@ -121,7 +121,8 @@ def test_the_doctor_asks_the_script(world, monkeypatch, e):      # noqa: F811
     text = script.read_text()
     script.write_text(text.replace(BM.CHECK_MODE_MARK, "if [[ broken\n" + BM.CHECK_MODE_MARK))
     monkeypatch.setattr(BM, "_hand_edited", lambda *_a: False)
-    assert any("its script doesn't start" in p for p in red())
+    said = [p for p in red() if "its script doesn't start" in p]
+    assert said and "it said nothing" not in said[0], said      # (bash's own words about the broken line are shown)
     # one that doesn't have it, or was edited by hand, is never run
     asked.clear()
     script.write_text(text.replace(BM.CHECK_MODE_MARK, "if false; then"))

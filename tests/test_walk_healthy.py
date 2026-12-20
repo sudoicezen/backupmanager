@@ -100,3 +100,81 @@ def test_the_doctor_sees_each_file_a_job_cant_do_without(world, monkeypatch, gon
             unseen.append(f.name)
         f.write_bytes(data)
     assert unseen == []
+
+
+def _says(st, kind, job) -> set[str]:
+    """A job's own pieces in short: "file name · whose · unit", and what to type and where to look."""
+    a = BM.job_artifacts(st, kind, job)
+    out = {f"{Path(f['path']).name} · {'root' if f['root'] else 'you'} · {f['scope'] or '-'}:{f['unit'] or '-'}{' · password' if f['secret'] else ''}"
+           for f in a["files"] if f["main"] or f["secret"]}
+    return out | {"cron " + c for c in a["cron"]} | {"run " + r.split("  ")[0] for r in a["run"]} | {"logs " + a["logs"].split("   ·   ")[-1]}
+
+
+def test_what_a_job_is_made_of_is_said_right(world, monkeypatch):      # noqa: F811
+    """The list behind the Doctor, "what is this job made of" and uninstalling: which files, whose they are, the unit, the cron line, what to
+    type. (Breaking those lines on purpose went unnoticed, 2026-12-20.)"""
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [], "syncs": [], "mounts": [], "scripts_dir": str(world.scripts)}
+    monkeypatch.setattr(BM, "crontab_read", lambda root: (True, f"0 1 * * * {'root' if root else 'mine'} {BM.CRON_MARK}s\n5 5 * * * other\n"))
+    monkeypatch.setattr(BM, "system_mount_unit", lambda m: "")
+    snap = {"name": "hourly", "unit_base": "backupmanager-snap-hourly"}
+    assert _says(st, "snapshot", snap) == {
+        "backupmanager-snap-hourly.sh · root · -:-", "backupmanager-snap-hourly.service · root · system:backupmanager-snap-hourly.service",
+        "backupmanager-snap-hourly.timer · root · system:backupmanager-snap-hourly.timer",
+        "run sudo systemctl start backupmanager-snap-hourly.service", "logs sudo journalctl -u backupmanager-snap-hourly.service"}
+    assert _says(st, "mount", {"name": "m"}) == {"rclone-mount-m.service · you · user:rclone-mount-m.service",
+                                                 "run systemctl --user start rclone-mount-m.service", "run systemctl --user status rclone-mount-m.service",
+                                                 "logs journalctl --user -u rclone-mount-m.service"}
+    assert _says(st, "mount", {"name": "m", "scope": "system"}) == {
+        "rclone-mount-m.service · root · system:rclone-mount-m.service", "run sudo systemctl start rclone-mount-m.service",
+        "run sudo systemctl status rclone-mount-m.service", "logs sudo journalctl -u rclone-mount-m.service"}
+    sync = {"id": "s", "source": "/a", "dest": "/b", "mode": "oneway", "schedule": "0 1 * * *"}
+
+    def of_sync(**kw):
+        said = _says(st, "sync", {**sync, **kw})
+        own = {Path(p).name for p in map(str, [BM.sync_script_path(st, {**sync, **kw})])}
+        assert all((" · root · " in s) == kw["trigger"].endswith("root") for s in said if " · " in s), said
+        assert any(s.split(" · ")[0] in own for s in said)
+        return {s for s in said if s.startswith(("cron", "run", "logs")) or ".service" in s or ".timer" in s}
+    script = BM.sync_script_path(st, {**sync, "trigger": "cron-user"})
+    root_script = BM.sync_script_path(st, {**sync, "trigger": "cron-root"})
+    log = f"logs {BM.sync_run_dirs({**sync, 'trigger': 'cron-user'})['log']}"
+    rlog = f"logs {BM.sync_run_dirs({**sync, 'trigger': 'cron-root'})['log']}"
+    assert of_sync(trigger="cron-user", scheduler="cron") == {f"cron 0 1 * * * mine {BM.CRON_MARK}s", f"run bash {script}", log}
+    assert of_sync(trigger="cron-root", scheduler="cron") == {f"cron root: 0 1 * * * root {BM.CRON_MARK}s", f"run sudo bash {root_script}", rlog}
+    t = "backupmanager-sync-s"
+    assert of_sync(trigger="cron-user", scheduler="timer") == {
+        f"{t}.service · you · user:{t}.service", f"{t}.timer · you · user:{t}.timer", f"run bash {script}", log,
+        f"run systemctl --user start {t}.service", f"run systemctl --user list-timers {t}.timer"}
+    assert of_sync(trigger="cron-root", scheduler="timer") == {
+        f"{t}.service · root · system:{t}.service", f"{t}.timer · root · system:{t}.timer", f"run sudo bash {root_script}", rlog,
+        f"run sudo systemctl start {t}.service", f"run sudo systemctl list-timers {t}.timer"}
+    unit = BM.sync_unit_name({**sync, "trigger": "realtime"})
+    rt = of_sync(trigger="realtime")
+    assert f"{unit} · you · user:{unit}" in rt and f"logs journalctl --user -u {unit}" in rt and not any(s.startswith("cron") for s in rt)
+    paused = of_sync(trigger="cron-user", scheduler="timer", paused=True)
+    assert not any(s.startswith(f"{t}.") for s in paused), "a paused sync isn't missing its timer"
+    br = _says(st, "backrest", {"name": "p", "plan_id": "p", "uri": "/r"})
+    base = BM.br_unit_base({"name": "p", "plan_id": "p", "uri": "/r"})
+    assert br == {f"{base}.sh · root · -:-", f"{base}.service · root · system:{base}.service", f"{base}.timer · root · system:{base}.timer",
+                  "p.pass · root · -:- · password", f"run sudo systemctl start {base}.service", f"run sudo bash {BM.ROOT_LIB_DIR / (base + '.sh')}",
+                  f"logs sudo journalctl -u {base}.service"}
+    tar = {"name": "a", "repo": "/r", "source": "/x", "engine": "tar"}
+    assert "a.pass · you · -:- · password" in _says(st, "tar", {**tar, "encrypt": True})
+    assert not any(s.startswith("a.pass") for s in _says(st, "tar", tar)), "not encrypted: no password to miss"
+    for e, logs in (("restic", BM.RESTIC_LOGS_DIR), ("borg", BM.SCRIPTS_DIR / "logs"), ("kopia", BM.SCRIPTS_DIR / "logs")):
+        said, script = _says(st, e, {**tar, "engine": e}), BM.backup_script_path(e, "a")
+        base = "restic-backup-a" if e == "restic" else BM.backup_unit_base(e, "a")
+        assert {"a.pass · you · -:- · password", f"{script.name} · you · -:-", f"{base}.service · you · user:{base}.service",
+                f"{base}.timer · you · user:{base}.timer", f"run bash {script}", f"run systemctl --user start {base}.service", f"logs {logs}"} <= said
+        helpers = [p.name for p in BM.restic_helper_paths("a")] if e == "restic" else [BM.helper_path(script, k).name for k in BM.ENGINE_HELPERS[e]]
+        assert {f"{h} · you · -:-" for h in helpers} <= said
+    cfg = {"name": "c", "id": "c"}
+    base = BM.cfgbak_unit_base(cfg)
+    assert {f"{base}.service · you · user:{base}.service", f"{base}.timer · you · user:{base}.timer"} < _says(st, "cfgbak", cfg)
+    # what comes beside a job's own pieces (its check and drill, the copy of the program) is listed, not counted as one of them
+    assert not any(f["main"] for f in BM.job_artifacts(st, "cfgbak", cfg)["files"] if "systemd" not in f["what"])
+    chk, job = BM.check_unit_base("restic", {"name": "a"}), {**tar, "engine": "restic"}
+    (world.user / f"{chk}.timer").write_text("x")
+    extra = [f for f in BM.job_artifacts(st, "restic", job)["files"] if f["path"].endswith(f"{chk}.timer")]
+    assert [(f["root"], f["scope"], f["main"]) for f in extra] == [(False, "user", False)]
+    assert BM.job_artifacts(st, "restic", job)["cron_unread"] is False

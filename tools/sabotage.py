@@ -60,6 +60,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="bm-sabotage-") as t:
         tree = Path(t) / "tree"
         shutil.copytree(REPO, tree, ignore=shutil.ignore_patterns(".git", ".venv-tests", "__pycache__", "screenshots"), symlinks=True)
+        (tree / ".git").mkdir()     # (add-ons of a newer version than the app's are taken from modules/index.json only in a checkout)
 
         def run() -> tuple[int, str]:
             b = subprocess.run([py, "tools/build.py"], cwd=tree, capture_output=True, text=True)
@@ -68,10 +69,12 @@ def main() -> int:
             cmd = [py, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", f"--timeout={a.timeout}", *(["-k", a.k] if a.k else []),
                    *[f.removeprefix("tests/") for f in a.files]]
             r = subprocess.run(cmd, cwd=tree / "tests", capture_output=True, text=True)
+            run.why = "\n".join([x for x in r.stdout.splitlines() if x.startswith(("E ", "ERROR"))][-12:])
             return r.returncode, (r.stdout.strip().splitlines() or [""])[-1]
         rc, said = run()
         if rc:
             print(f"The chosen tests don't pass on the code as it is, so nothing can be learned: {said}")
+            print(getattr(run, "why", ""))
             return 2
         print(f"unbroken: {said}\n{len(todo)} breaks possible, trying {min(a.max, len(todo))}")
         missed = 0

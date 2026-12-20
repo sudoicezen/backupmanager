@@ -360,6 +360,7 @@ def demo_seed() -> None:
     rd = HOME / "backupmanager-rehearsal" / "home-server"
     rd.mkdir(parents=True, exist_ok=True)
     plan = {"name": "home-server", "stage": "/var/tmp/bmdr-home-server", "mode": "light",
+            "store_kind": "dir", "store": "/var/lib/libvirt/images/bmdr",
             "sources": [{"kind": "backrest", "job": "server-apps", "label": "server-apps (Backrest)",
                          "time": time.strftime("%Y-%m-%dT%H:%M", time.localtime(now - 86400))}],
             "items": [{"path": "/srv/stacks", "target": "/srv/stacks", "size": 2_100_000_000, "action": "restore", "src": 0},

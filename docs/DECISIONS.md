@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
 - [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
 - [A half-sent file on a cloud is sent again before a two-way sync compares (decided 2026-12-19)](#a-half-sent-file-on-a-cloud-is-sent-again-before-a-two-way-sync-compares-decided-2026-12-19)
 - [A restic that waits for itself is stopped (decided 2026-12-19)](#a-restic-that-waits-for-itself-is-stopped-decided-2026-12-19)
@@ -132,6 +133,15 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Scheduled syncs read the older rclone's log again (decided 2026-12-20)
+
+Released in 2026.12.20.2. Found by GitHub's tests, which run as a system service.
+
+- rclone 1.60 (what Ubuntu 24.04 and 26.04 install) looks at INVOCATION_ID, which systemd sets for everything it starts. With it, rclone writes "<5>NOTICE: ..." without a date. The scripts look for the usual form. Newer rclones go by JOURNAL_STREAM, which was covered.
+- What it did, only on a schedule and only with that rclone: "most files of a mirror changed" was never noticed, so a mirror set to stop for it didn't. The put-back of an earlier version worked, but wasn't said.
+- A sync's script no longer passes either of the two on to the programs it starts (`export -n`). Not chosen: patterns for both forms at every place, which the next new place would forget.
+- The tests now run every sync as on a schedule.
 
 ## Every loop in the scripts reads names as plain bytes (decided 2026-12-19)
 

@@ -20,6 +20,7 @@ Ids are findings in the reviews of December 2026.
 | Tested only with the newest version of a tool | putting an old version back after a failed sync: right with rclone 1.76, refused by the 1.60 that Ubuntu 24.04 ships | run the whole suite in the copy of GitHub's system (its tools are the distribution's own) with every batch, not just before the release |
 | The restore script changed in `src/`, not its copy in `tools/` | the whole suite failed an hour later on a one-second comparison | change both (`tools/backupmanager-restore.sh`), then `pytest -k restore_kit_embedded` before any long run |
 | A test that depends on the order of files in a folder | a damaged file next to a name with a broken letter: passed on one computer, failed on another, and the failing one was right | a test that fails on only one computer is a finding until it's explained; put many files around the odd one |
+| Tests started by hand, jobs started by systemd | rclone 1.60 writes its log another way then, and a mirror's stop never came; also the "copy of GitHub" was an older Ubuntu than GitHub's | tests set INVOCATION_ID as systemd does; the image is checked against "Image:" in GitHub's log |
 | Found, noted, not fixed, found again | ST-16, ST-18, LA-18, RN-27 | every finding ends as fixed, decided against with the reason, or on the open list |
 
 ## Before a fix

@@ -516,9 +516,10 @@ async def test_the_start_says_it_and_one_button_writes_them(bm, tmp_path, monkey
         yes()
         for _ in range(200):
             await pilot.pause(0.1)
-            if svc.stat().st_size and len(asked) > 1:
+            said = [a[0].lower() for a in asked if "your jobs' files" in a[0].lower()]      # (the app's own look at the start may ask as well)
+            if svc.stat().st_size and said:
                 break
-        assert "ExecStart=" in svc.read_text() and "your jobs' files" in asked[1][0].lower()
+        assert "ExecStart=" in svc.read_text() and said, asked
         asked.clear()
         app._emptied_look()
         await pilot.pause(1)

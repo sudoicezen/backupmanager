@@ -63,7 +63,7 @@ class Sync:
         # (what other tests with the same job name left: log() reads every log, held() every question)
         for p in [*Path(BM.sync_run_dirs(self.job)["log"]).glob("sync-*.log"), *BM.sync_status_files(self.job, "held.*", "emptied")]:
             p.unlink()
-        self.env = {**os.environ, "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
+        self.env = {**os.environ, "INVOCATION_ID": "as-on-a-schedule", "HUB_LOCK_SETTLE": "0", "HUB_LOCK_WAIT": "0", "BM_LOOK_WAIT": "0"}
 
     def run(self, *args: str, **env) -> int:
         r = subprocess.run(["bash", str(self.script), *args], capture_output=True, text=True, errors="replace", timeout=250,

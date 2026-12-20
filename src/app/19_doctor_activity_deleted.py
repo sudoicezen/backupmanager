@@ -858,6 +858,8 @@
                 if r:
                     self._vm_protect(r)
             return [("🛡 Back up this VM…", vm_go), ("🙈 Don't suggest it again", lambda: self._rec_ignore(x["path"]))]
+        if x.get("unseen"):       # (not a folder: nothing to back up before it has been looked at)
+            return [("🔄 Look again", self._rec_refresh), ("🙈 Don't say this again", lambda: self._rec_ignore(x["path"]))]
         return [("➕ Back it up…", lambda: self._offer_backup_for([x["path"]], os.path.basename(x["path"]) or "data",
                                                                     x["holds_backups"])),
                 ("🙈 Don't suggest this folder again", lambda: self._rec_ignore(x["path"]))]

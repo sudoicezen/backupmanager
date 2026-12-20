@@ -25,6 +25,7 @@ Ids are findings in the reviews of December 2026.
 | A limit raised in one place only | 10 minutes for each test in the local runs, 3 in three of GitHub's groups; the release before had gone red there and nobody looked | before a push: the last run on GitHub is explained, and its limits match the local ones |
 | Tests started by hand, jobs started by systemd | rclone 1.60 writes its log another way then, and a mirror's stop never came; also the "copy of GitHub" was an older Ubuntu than GitHub's | tests set INVOCATION_ID as systemd does; the image is checked against "Image:" in GitHub's log |
 | Found, noted, not fixed, found again | ST-16, ST-18, LA-18, RN-27 | every finding ends as fixed, decided against with the reason, or on the open list |
+| A list of plans believed instead of the code | road map no. 15 was told to the owner as still to do, two days after it was built | tick it in the commit that builds it; before starting one, `grep` for it |
 
 ## Before a fix
 

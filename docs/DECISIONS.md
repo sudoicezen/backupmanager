@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [What no job covers: stopped containers, and no answer (2026-12-20)](#what-no-job-covers-stopped-containers-and-no-answer-2026-12-20)
 - ["Does Backrest still run these?" is asked once (2026-12-20)](#does-backrest-still-run-these-is-asked-once-2026-12-20)
 - [A stuck run has a reason of its own (2026-12-20)](#a-stuck-run-has-a-reason-of-its-own-2026-12-20)
 - [Three checks on the work itself (decided 2026-12-20)](#three-checks-on-the-work-itself-decided-2026-12-20)
@@ -129,6 +130,12 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## What no job covers: stopped containers, and no answer (2026-12-20)
+
+The scorecard's list of places without a backup asked only for running containers, and took "Docker doesn't answer" for "no containers". Now stopped
+ones count (marked so), and no answer is a line of its own, which can be hidden like the others. Anonymous volumes and volumes no container uses
+stay out: mostly leftovers, and a list nobody reads helps nobody.
 
 ## "Does Backrest still run these?" is asked once (2026-12-20)
 

@@ -271,24 +271,31 @@ def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> 
     for eng, stacks in (state.get("compose_stacks") or {}).items():
         for n, st in stacks.items():
             cand(st.get("dir", ""), f"{eng} compose stack {n}")
+    unseen = []
     for eng in ("docker", "podman"):
         if not shutil.which(eng):
             continue
-        rc, ids = _run_quiet([eng, "ps", "-q"], timeout=15)
-        if rc != 0 or not ids.split():
-            continue
-        rc, out = _run_quiet([eng, "inspect", *ids.split()], timeout=30)
+        # (-a: a container that's stopped has data too)
+        rc, ids = _run_quiet([eng, "ps", "-aq"], timeout=15)
+        out = "[]"
+        if rc == 0 and ids.split():
+            rc, out = _run_quiet([eng, "inspect", *ids.split()], timeout=30)
         try:
-            for c in json.loads(out) if rc == 0 else []:
-                name = (c.get("Name") or "").lstrip("/")
-                for m in c.get("Mounts") or []:
-                    src = m.get("Source") or ""
-                    if m.get("Type") in ("bind", "volume") and src.startswith("/") and not src.endswith(".sock") and \
-                            not src.startswith(("/etc/", "/dev", "/proc", "/sys", "/run", "/var/run")) and \
-                            not re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
-                        cand(src, f"data of container {name}")
+            found = json.loads(out) if rc == 0 else None
         except ValueError:
-            pass
+            found = None
+        if found is None:      # (no answer isn't "no containers")
+            unseen.append(eng)
+            continue
+        for c in found:
+            name = (c.get("Name") or "").lstrip("/")
+            off = "" if (c.get("State") or {}).get("Running", True) else " (stopped)"
+            for m in c.get("Mounts") or []:
+                src = m.get("Source") or ""
+                if m.get("Type") in ("bind", "volume") and src.startswith("/") and not src.endswith(".sock") and \
+                        not src.startswith(("/etc/", "/dev", "/proc", "/sys", "/run", "/var/run")) and \
+                        not re.fullmatch(r"[0-9a-f]{64}", m.get("Name") or ""):
+                    cand(src, f"data of container {name}{off}")
     for src, mp, typ in _proc_mounts():
         if typ in ("ext4", "xfs", "btrfs", "zfs", "ntfs", "ntfs3", "exfat", "vfat", "f2fs") and \
                 mp.startswith(("/mnt/", "/media/", "/srv/", "/data", "/storage", "/tank")):
@@ -306,6 +313,11 @@ def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> 
         partly = [q for q in prot if _inside(q, p)]
         holds = [r for r in repo_dirs if _inside(r, p)]
         out.append({"path": p, "why": why, "partly": partly, "holds_backups": holds})
+    for eng in unseen:
+        p = f"{eng.capitalize()} containers"
+        if p not in set(state.get("recovery_ignore", [])):
+            out.append({"path": p, "why": f"couldn't look: {eng} doesn't answer (is it running, and may your user use it?)",
+                        "partly": [], "holds_backups": [], "unseen": eng})
     return out
 
 

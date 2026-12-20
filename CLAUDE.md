@@ -306,7 +306,7 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
 ## Ideas not done yet
 
 - **Road map, agreed by the owner 2026-12-16. Low priority: nothing here is started until the rest is stable** (the review's
-  fixes are released and hold). Then pick an order across the whole list first. Nothing is built; what was tried is said.
+  fixes are released and hold). Then pick an order across the whole list first. What was tried is said; what was built since is marked.
   1. **Try a restore for real, every week, without touching the real app:** clone the newest ZFS snapshot (Btrfs: a writable
      snapshot), start a second copy of one container stack from the clone on a network with no way out, check that it
      answers and its database is healthy, then remove the copy. To settle first: the copy must never reach the real
@@ -340,7 +340,7 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
       First thing to do: stop the next clean-up.
   11. **Open a backup as a folder** (`restic mount`, also `borg mount` and `kopia mount`): read-only, needs FUSE. Not tried.
       Unmount it when the app closes, and never let a backup or scan walk into it.
-  12. **ext4's own error count in the disk health check:** `/sys/fs/ext4/<device>/errors_count` with the first and last error's
+  12. **(Built 2026-12-18.)** **ext4's own error count in the disk health check:** `/sys/fs/ext4/<device>/errors_count` with the first and last error's
       time; readable without root on the owner's computer, wakes no disk. Alert when it goes up, with what to do (a check
       with the disk unmounted). Small: the first candidate of the ext4 ones.
   13. **The 5% ext4 keeps for root, on data disks:** `tune2fs -m 1` (about 160 GB more on a 4 TB disk). Never for the system disk
@@ -348,7 +348,7 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
   14. **Where ext4's spare superblocks are, in the restore kit:** per disk its block size and spare places, with the repair
       command. Tried on an image: first block wiped, `e2fsck -b 32768 -B 4096` on it, the file inside was back. Repair a
       copy of the disk where there is one.
-  15. **"Copied" means arrived, also through a cloud mount** (rclone's VFS cache): a run that writes to an rclone mount can be
+  15. **(Built 2026-12-18.)** **"Copied" means arrived, also through a cloud mount** (rclone's VFS cache): a run that writes to an rclone mount can be
       done while files are only in the cache here. Clonezilla images already wait for rclone's "Dirty" marks
       (`17_snapshots_engines.py`); from reading, other jobs and unmounting don't. It's about a wrong ✅, so look at it first
       when this list is opened: prove it with a run, then wait or say "done, N GB still uploading".
@@ -377,7 +377,8 @@ pass. A full line-by-line review only before big releases. Numbers given to the 
       Assistant, Jellyfin, Nginx Proxy Manager, Seafile; each from the program's own backup docs, which change.
   23. **A recipe proves itself before it's official:** a test starts the program, puts data in, backs up, wipes, restores and
       finds the data again (`tools/immich-check.sh` does this for Immich's database). Run again for new versions.
-  24. **"What has no backup?"** The user's folders, container volumes and databases against all jobs. "Left out on purpose" is an
+  24. **(Built: the scorecard's list of places no job covers, with "don't suggest it again"; stopped containers and "couldn't look" since
+      2026-12-20. Left: volumes no container uses.)** **"What has no backup?"** The user's folders, container volumes and databases against all jobs. "Left out on purpose" is an
       answer and is kept. Look first at what the scorecard, the Doctor and `vm_unprotected` already say: one list, not a fourth.
   25. **Plug in the drive, get a backup:** a known USB disk starts its own job, is unmounted after it, and "safe to unplug" is said
       only once everything is on the disk. Only the exact disk (its UUID and our breadcrumb), never just any stick; two disks

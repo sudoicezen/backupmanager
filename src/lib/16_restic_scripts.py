@@ -588,9 +588,11 @@ bm_away_over() {   # FILE FOLDER… → true: clean up although these are away o
 bm_before() {   # LAST_SEEN SINCE, "time <tab> id" lines on stdin → the backup of the last run that saw the files: the first one
     # since LAST_SEEN, else (that run failed here, or it's not known) the newest from before SINCE
     # ("?SINCE": only when a run in between made one without the folder. "eLAST_SEEN": noted at that run's end, not at its start)
+    # (two runs within one second: neither finds one, so the first from that very second is taken)
     awk -F'\t' -v t="$1" -v s="$2" 'BEGIN { maybe = sub(/^[?]/, "", s); e = sub(/^e/, "", t); t += 0; s += 0 }
         $1 < s { if (t > 0 && $1 >= t + e) { n++; if (a == "" || $1 < at) { a = $2; at = $1 } } else if (b == "" || $1 >= bt) { b = $2; bt = $1 } }
-        END { if (maybe && n < 2 - e) exit; if (e && b != "") a = b; print (a != "" ? a : b) }'
+        $1 == s && t > 0 && !e && !maybe && c == "" { c = $2 }
+        END { if (maybe && n < 2 - e) exit; if (e && b != "") a = b; print (a != "" ? a : b != "" ? b : c) }'
 }
 """
 NET_MOUNTS_BASH = "\n" + CLOCK_BASH + r"""

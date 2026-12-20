@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Two backups within one second (decided 2026-12-20)](#two-backups-within-one-second-decided-2026-12-20)
 - [Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)](#pre-backup-steps-and-imported-plans-keep-their-names-in-the-script-decided-2026-12-20)
 - [Kopia's and tar's folders live in files beside the script too (decided 2026-12-20)](#kopias-and-tars-folders-live-in-files-beside-the-script-too-decided-2026-12-20)
 - [An alert says what to do next (decided 2026-12-20)](#an-alert-says-what-to-do-next-decided-2026-12-20)
@@ -140,6 +141,15 @@ Released in 2026.12.20.1. Found by pulling and swapping drives in a test compute
 - A two-way sync stops and asks when 3 or more files on a local side are older than at its last run, and more went back than forward. An older clone of the drive has the same .sync marker, so the marker can't tell. Cost: putting a folder back from a backup is asked about once too. Whole-hour steps at the same size don't count (drives that keep local time). Switching off the "many files changed" check switches this off as well.
 - Not chosen: a run number written into the .sync marker at every run. It would tell a clone for certain, but several jobs and computers share one marker, and a pulled plug between two writes would raise false alarms.
 - What stays: a one-way mirror with an older clone as its destination just brings it up to date, which is right. An older clone as its source replaces newer files with older ones (kept aside where the job keeps them).
+
+## Two backups within one second (decided 2026-12-20)
+
+After a folder was empty or away, the backup from before is looked up by time: one made before the second in which the first
+empty run began. When both fell in the same second there was none "before", so nothing was compared, kept or said. Seen
+twice in the Kopia test on fast computers; on a schedule runs don't come that close. Now, when no earlier backup is found, the
+first one from that very second is taken. An earlier one still goes first, because this run's own (empty) backup can carry
+that same second too. The choice is in `bm_before`, shared by restic, Backrest plans, Borg, Kopia and tar. Existing jobs get it when their
+files are written again (settings format 46).
 
 ## Pre-backup steps and imported plans keep their names in the script (decided 2026-12-20)
 

@@ -3171,6 +3171,7 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     if not shutil.which("kopia"):
         pytest.skip("kopia isn't installed")
     import json
+    from datetime import datetime
     tmp_path, src, pw = home
     repo = tmp_path / "kopia-empty"
     repo.mkdir()
@@ -3200,6 +3201,11 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     r = subprocess.run(["kopia", "snapshot", "restore", after[0]["id"], str(out)], env=env, capture_output=True,
                        text=True, timeout=300)
     assert r.returncode == 0 and all((out / n).exists() for n in good), r.stderr
+    # (the two runs within one second, 2026-12-20: the good one didn't count as "from before", and nothing was said or kept)
+    since, = BM.backup_logs_dir("kopia").glob(".kempty.hold-since.*")
+    f = since.read_text().split("\t")
+    second = int(datetime.fromisoformat(after[0]["startTime"][:19] + "+00:00").timestamp())
+    since.write_text("\t".join([str(min(int(f[0]), second)), str(second), *f[2:]]))
     # one file back, the others still missing (round 8: thinned in that very run, the good copy was gone): still kept…
     (src / "back.txt").write_text("back\n")
     _run(script)
@@ -3209,7 +3215,7 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
                              timeout=120)
         return json.loads(pol.stdout)["retention"]["keepLatest"]
     assert latest() == 999999 and after[0]["id"] in [s["id"] for s in snaps()] and BM.kept_notes("kopia", job), \
-        max(BM.job_log_files("kopia", job), key=lambda p: p.stat().st_mtime).read_text()[-4000:]      # (failed once on GitHub, 2026-12-20: why?)
+        max(BM.job_log_files("kopia", job), key=lambda p: p.stat().st_mtime).read_text()[-4000:]
     # …until released: the folder's own policy again (keep the latest one, plus the daily / weekly … ones)
     for f in BM.kept_notes("kopia", job):
         f.unlink()

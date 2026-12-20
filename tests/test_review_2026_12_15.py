@@ -2350,3 +2350,16 @@ def test_live_sync_is_reminded_by_the_daily_check():
     finally:
         h.unlink()
         a.unlink()
+
+
+def test_ui_a_pause_waits_for_a_busy_computer():
+    """The tests' own pause (conftest, _patient_pauses): a second in which the app couldn't work doesn't count."""
+    import asyncio
+    import time
+
+    async def check(app, pilot):
+        done, loop = [], asyncio.get_running_loop()
+        loop.call_later(0.02, lambda: (time.sleep(1), loop.call_later(0.2, done.append, 1)))
+        await pilot.pause(0.4)
+        assert done
+    _in_app(check, (80, 24))

@@ -204,3 +204,27 @@ def _no_damaged_settings_left(request):
         for f in os.listdir(folder):
             if f.startswith("state.corrupt-") or f == ".damaged-said":
                 os.unlink(os.path.join(folder, f))
+
+
+def _patient_pauses() -> None:
+    """A pause in a screen test counts only the time the app could work. (GitHub, 2026-12-20: computers so busy that a button still
+    had to be scrolled to after 0.6 s; right later, so red for nothing.) A slice that ends late wasn't quiet; 20 s more at most."""
+    import asyncio
+    import time
+
+    from textual.pilot import Pilot
+    plain = Pilot.pause
+
+    async def pause(self, delay: "float | None" = None) -> None:
+        if delay:
+            quiet, end = 0.0, time.monotonic() + delay + 20
+            while quiet < delay - 0.001 and time.monotonic() < end:
+                part, t = min(0.05, delay - quiet), time.monotonic()
+                await asyncio.sleep(part)
+                if time.monotonic() - t < part + 0.03:
+                    quiet += part
+        await plain(self, 0 if delay is not None else None)
+    Pilot.pause = pause
+
+
+_patient_pauses()

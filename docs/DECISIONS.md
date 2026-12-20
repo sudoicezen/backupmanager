@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A test's pause counts only the time the app could work (decided 2026-12-20)](#a-tests-pause-counts-only-the-time-the-app-could-work-decided-2026-12-20)
 - [Two windows that depended on who was faster (decided 2026-12-20)](#two-windows-that-depended-on-who-was-faster-decided-2026-12-20)
 - [Scheduled syncs read the older rclone's log again (decided 2026-12-20)](#scheduled-syncs-read-the-older-rclones-log-again-decided-2026-12-20)
 - [Every loop in the scripts reads names as plain bytes (decided 2026-12-19)](#every-loop-in-the-scripts-reads-names-as-plain-bytes-decided-2026-12-19)
@@ -115,6 +116,14 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A test's pause counts only the time the app could work (decided 2026-12-20)
+
+GitHub's runs of 2026.12.20.3 each had one red screen test, a different one, and each passed in the other run: the Save button of
+Settings wasn't scrolled to yet after 0.6 s, and a dialog's focus wasn't on its button yet after 1.2 s. Timed on one processor core
+kept busy on purpose, both screens always ended up right, the button once after 1.7 s. So the tests were wrong, not the app.
+Instead of longer pauses in two tests, `conftest.py` makes every pause count only the time the app could work, with 20 seconds more
+at most. A screen that never gets there still fails. Nothing changes in the app.
 
 ## After a first sync you're asked who should hear about trouble (the owner, 2026-12-17)
 

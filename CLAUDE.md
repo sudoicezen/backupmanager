@@ -42,7 +42,7 @@ to run or restore their backups.
 
 - **Test environment:** the system python has no pytest. Use the project's git-ignored venv `.venv-tests/`
   (make it if missing: `python3 -m venv .venv-tests && .venv-tests/bin/pip install -r tests/requirements.txt`).
-  Run: `cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=180 -n 4` (~2 min with
+  Run: `cd tests && ../.venv-tests/bin/python -m pytest -q -p no:cacheprovider --timeout=600 -n 4` (~2 min with
   pytest-xdist; each worker gets its own throw-away HOME from conftest.py, so tests must never share fixed paths).
 - **Versions are pinned** in `tests/requirements.txt` (Textual 8.2.8 today); CI installs the same file. Write
   code for that Textual version — check its API in `.venv-tests` rather than guessing. Users get the newest
@@ -103,6 +103,8 @@ to run or restore their backups.
    twice got the newer commit). **GitHub Releases only for milestones the owner names** (decided 2026-12-14):
    `python3 tools/milestone-release.py VERSION` (notes = changelog entries since the last release; `--dry-run`).
    **Check the test result before committing** — never chain the commit after a test run without reading it.
+   **Before the push:** look at GitHub's last run (`gh run list`) and explain anything red first; the limits in
+   `.github/workflows/tests.yml` (time for each test, for each group) are the ones the local runs used.
 5. Keep demo mode (and any `@@MENU:view-…@@` tokens) in step with menu/feature changes.
 
 ## Design decisions record

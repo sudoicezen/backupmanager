@@ -819,6 +819,23 @@ def test_names_rclone_cant_be_given_are_said(tmp_path, monkeypatch):
     assert "can't be given names like these" in s.log() and "new\\nline" in s.log(), s.log()
 
 
+def test_a_name_that_ends_in_a_broken_letter_hides_no_other_file(tmp_path, monkeypatch):
+    """bash 5.2 in a UTF-8 language: such a name swallowed the one after it in a list. That file stayed damaged, and nothing said so."""
+    _needs("rclone")
+    monkeypatch.setenv("LC_ALL", "C.UTF-8")
+    s = Sync(tmp_path, monkeypatch, "oneway", files=30)
+    for i in range(12):
+        Path(os.fsdecode(os.fsencode(s.a) + b"/d%d/odd%d\xe9" % (i % 10, i))).write_text("good")
+    assert s.run() == 0, s.out
+    fine = [p for p in s.b.rglob("*") if p.is_file() and not p.name.startswith((".", "odd"))]
+    assert len(fine) == 30
+    for p in [*fine, *s.b.rglob("odd*")]:
+        _lose(p)
+    _note(s)
+    assert s.run() == 0, s.out
+    assert not [p.name for p in fine if p.read_bytes().strip(b"\0") == b""], s.log()[-3000:]
+
+
 def test_the_light_look_at_very_many_files(tmp_path, monkeypatch):
     """After each restart that wasn't a clean one: never three programs for every file that changed."""
     _two_way()

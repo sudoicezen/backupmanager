@@ -29,7 +29,7 @@ Together that's about **15 minutes of test jobs per push**. GitHub's records for
 | --- | --- | --- |
 | Screen and logic tests (`tests/test_screens.py`) | 320 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
 | Real runs (`tests/test_real_runs.py`) | 176 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
-| The other test files (67 of them) | 1154 | each area on its own: syncs, restores, add-ons, power cuts, odd folder names |
+| The other test files (67 of them) | 1156 | each area on its own: syncs, restores, add-ons, power cuts, odd folder names |
 | Root checks (`tools/root-checks.sh`) | 101 checks | replication on real ZFS (incremental, resume, bookmarks, protected history); Btrfs snapshots; root jobs never reading your home folder |
 | Immich check (`tools/immich-check.sh`) | 10 checks | the add-on's dump step and the app's own restore, against Immich's real Postgres image |
 | Job fingerprint (`tests/test_job_fingerprint.py`) | 1 | any change to the job files the app writes must come with a settings-format bump or a reason in the changelog |

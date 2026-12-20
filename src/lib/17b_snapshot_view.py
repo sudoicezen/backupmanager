@@ -36,13 +36,13 @@ _bm_view_start() {
         L="${S#"${MP%/}"}"; L="${L#/}"
         printf '%s\t%s\t%s\n' "$DS" "$S" "$L" >> "$BM_VIEW_LIST"
         # every dataset mounted inside the folder: snapshotted too (else it'd be an empty folder in the view)
-        while IFS=$'\t' read -r N M T; do
+        while IFS=$'\t' LC_ALL=C read -r N M T; do
             [[ "$T" == yes && "$M" == "$S"/* ]] && printf '%s\t%s\t\n' "$N" "$M" >> "$BM_VIEW_LIST"
         done < <(zfs list -H -r -o name,mountpoint,mounted "$DS" 2>/dev/null)
         # anything ELSE mounted inside: the snapshot laid over the folder would HIDE it (an empty folder — a mirror
         # would delete its copies). Only what's known is let through: its own ZFS datasets, network / cloud mounts
         # (left out of every backup and sync anyway) and the kernel's own; anything else is refused, with the reason.
-        while read -r M T; do
+        while LC_ALL=C read -r M T; do
             M=$(printf '%b' "$M")
             [[ "$M" == "$S"/* ]] || continue
             # (a snapshot someone just looked into: ZFS mounts it by itself for some minutes, in its own hidden folder)
@@ -61,7 +61,7 @@ _bm_view_start() {
     sort -u -t $'\t' -k2,2 "$BM_VIEW_LIST" | awk -F'\t' '{ print length($2) "\t" $0 }' | sort -n -k1,1 | cut -f2- > "$BM_VIEW_LIST.s" \
         && mv -f "$BM_VIEW_LIST.s" "$BM_VIEW_LIST"
     # this job's leftovers (a run killed half-way): removed first — its own snapshots only, by their name
-    while IFS= read -r OLD; do
+    while IFS= LC_ALL=C read -r OLD; do
         # (a run of this job that's still going — a manual run next to the timer's — keeps its snapshot: the name
         # ends in its process number)
         kill -0 "${OLD##*-}" 2>/dev/null && continue
@@ -73,7 +73,7 @@ _bm_view_start() {
     # one command per pool: every dataset of a pool frozen at the SAME moment (zfs snapshot of several datasets is
     # atomic within a pool; two pools are taken one right after the other — said in the log)
     local P POOLS=()
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         [[ " ${SNAPS[*]} " == *" $N@$BM_VIEW_TAG "* ]] || SNAPS+=("$N@$BM_VIEW_TAG")
     done < "$BM_VIEW_LIST"
     mapfile -t POOLS < <(printf '%s\n' "${SNAPS[@]}" | cut -d/ -f1 | cut -d@ -f1 | sort -u)
@@ -84,7 +84,7 @@ _bm_view_start() {
         mapfile -t PS < <(printf '%s\n' "${SNAPS[@]}" | awk -v p="$P" 'index($0, p "/") == 1 || index($0, p "@") == 1')
         C=$(zfs snapshot "${PS[@]}" 2>&1) || {
             BM_VIEW_WHY="zfs snapshot failed: $C"
-            printf '%s\n' "${SNAPS[@]}" | while read -r X; do zfs destroy "$X" 2>/dev/null; done
+            printf '%s\n' "${SNAPS[@]}" | while LC_ALL=C read -r X; do zfs destroy "$X" 2>/dev/null; done
             BM_VIEW_TAG=""; return 1; }
     done
     export BM_VIEW_TAG BM_VIEW_LIST BM_VIEW_STAGE BM_VIEW_NOTE
@@ -136,7 +136,7 @@ bm_view_mounts() {   # inside a private mount namespace: every snapshot at its d
     [ -d "${BM_VIEW_STAGE:-}" ] || { echo "The snapshot view has no staging folder - nothing was backed up." >&2; return 97; }
     local N M L NM=0 D
     declare -A SEEN=()
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         # (ZFS won't mount over a folder that isn't empty: the snapshot goes on an empty staging folder, then its part
         # for this folder is laid over the folder with a bind mount — both only in this private view)
         # (two folders of one dataset: its snapshot is mounted once, each folder bound from it)
@@ -182,7 +182,7 @@ bm_view_end() {
         BM_VIEW_NS=""
     fi
     local T
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         zfs list -H -o name "$N@$BM_VIEW_TAG" >/dev/null 2>&1 || continue      # (two folders of one dataset: once)
         for T in 1 2 3 4 5 6; do                 # (the view's mounts are released a moment after it ends)
             zfs destroy "$N@$BM_VIEW_TAG" 2>/dev/null && break
@@ -350,7 +350,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     # that must stay reachable (a local repository) → each on root's own skeleton, attached from a handle checked first
     local L P R R2 A fd rc
     local -A FD=() PATH_OF=() COVER=()
-    while IFS= read -r L; do
+    while IFS= LC_ALL=C read -r L; do
         [[ -n "$L" ]] || continue
         P="${L%%::*}"; R="${L#*::}"
         # (in braces: "exec {fd}<… 2>/dev/null" silences this shell for good — and it's the one restic or rsync then runs in:
@@ -362,7 +362,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     for R in "${!PATH_OF[@]}"; do for R2 in "${!PATH_OF[@]}"; do
         [[ "$R2" == "$R"/* ]] && { echo "REFUSED: ${PATH_OF[$R2]} is inside ${PATH_OF[$R]} - root can't read it on its own safely (it's read through folders you can change). Remove ${PATH_OF[$R2]} from the job: it's backed up with ${PATH_OF[$R]} anyway. Nothing read."; return 22; }
     done; done
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${P#local:}"
         [[ "$P" == /* && -d "$P" ]] || continue
         { exec {fd}<"$P/."; } 2>/dev/null || continue
@@ -381,7 +381,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     for A in "${!COVER[@]}"; do
         mount -t tmpfs -o mode=755,size=1m,nosuid,nodev bm-shield "$A" || { echo "Couldn't shield $A - nothing read"; return 21; }
     done
-    while IFS= read -r R; do
+    while IFS= LC_ALL=C read -r R; do
         [[ -n "$R" ]] || continue
         for A in "${!COVER[@]}"; do
             if [[ "$R" == "$A"/* ]]; then

@@ -7658,7 +7658,7 @@ def test_kopia_connection_follows_its_repository_and_vm_snapshot_pieces():
     body = BM._kopia_script_body(job2)
     assert '! -e "$REPO_SPEC"' not in body       # (a missing folder at run time stays an error: an unplugged disk)
     # VM snapshot mode
-    assert "while read -r ty dev t ov" in BM.VM_COMMIT_SH and "exit $rc" in BM.VM_COMMIT_SH
+    assert "read -r ty dev t ov" in BM.VM_COMMIT_SH and "exit $rc" in BM.VM_COMMIT_SH
     lines = "\n".join(BM.vm_step_bash({"vm": "web", "uri": "qemu:///session", "mode": "snapshot", "folder": "/srv/d"}))
     assert "domfsinfo" in lines and "qemu-agent-command" not in lines
     assert lines.index("definition not saved") < lines.index("dumpxml --inactive")

@@ -52,9 +52,9 @@ bm_ct_unlock() { exec 206>&-; }
 bm_ct_since() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null; }   # when that process started
 bm_ct_wanted() {   # FILE.resume CLI NAME → another job that's running needs it stopped still: its name
     local x p s how cli c on
-    while IFS= read -r x; do
+    while IFS= LC_ALL=C read -r x; do
         on=""
-        { read -r p s; while read -r how cli c; do [[ "$cli $c" == "$2 $3" ]] && on="$how"; done; } < "$x"
+        { read -r p s; while LC_ALL=C read -r how cli c; do [[ "$cli $c" == "$2 $3" ]] && on="$how"; done; } < "$x"
         [[ "$on" == held || "$on" == stopping ]] && [[ -n "$s" && "$(bm_ct_since "$p")" == "$s" ]] || continue
         x="${x##*/}"; printf '%s' "${x%.held}"; return 0
     done < <(bm_ct_notes "$1" held)
@@ -67,7 +67,7 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
     [[ "$(head -n 1 -- "${f%.resume}.held" 2>/dev/null)" == "$$ $(bm_ct_since $$)" ]] && held=$(tail -n +2 -- "${f%.resume}.held")
     rm -f -- "${f%.resume}.held"
     [[ -s "$f" || -n "$held" ]] || return 0
-    while read -r how cli c; do
+    while LC_ALL=C read -r how cli c; do
         # (a container once, however often it's noted: "unpause" from a run that was cut off, "start" from this one)
         out="$cli $c"; [[ "$how" == -c ]] && out="-c $out"
         [[ -n "$c" && "$seen" != *$'\n'"$out"$'\n'* ]] || continue
@@ -112,7 +112,7 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
         echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c (the next run tries again)"$'\n'
         keep+="$how $cli $c"$'\n'
     done < <(cat -- "$f" 2>/dev/null)
-    while read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
+    while LC_ALL=C read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
         [[ "$how" == off && "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] || continue
         echo "$(date): WARNING: container $c wasn't running when this began, and was started before it ended"
         bad+="container $c wasn't running when this began, and was started before it ended: its files may have been copied while it wrote them"$'\n'
@@ -147,8 +147,8 @@ HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a
         else echo "    FAILED: couldn't $how $c"; echo "no $cli $c" >> "$HELD"; FAIL=1; fi
     else
         # (stopped by another job, or by a run of this one that was cut off: it's started again by the last one that needs it so)
-        while IFS= read -r x; do
-            while read -r h n d; do [[ "$h" != -c && "$n $d" == "$cli $c" ]] && by="$x" back="$h"; done < "$x"
+        while IFS= LC_ALL=C read -r x; do
+            while LC_ALL=C read -r h n d; do [[ "$h" != -c && "$n $d" == "$cli $c" ]] && by="$x" back="$h"; done < "$x"
         done < <(bm_ct_notes "$RESUME" resume; [[ -f "$RESUME" ]] && printf '%s\n' "$RESUME")
         if [[ -n "$by" ]]; then
             by="${by##*/}"
@@ -507,7 +507,7 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
 }
 bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
     # never another container's db-old-… for db-, never a before-restore safety copy)
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= LC_ALL=C read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= LC_ALL=C read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
     # they took every place, and each new dump went in the run that made it)
 }"""
 
@@ -679,7 +679,7 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 V="virsh -c $1"; vm=$2; rc=0
 L=$($V domblklist "$vm" --details) || { echo "$(date): WARNING: couldn't ask for $vm's disks — it may still run on its backup snapshot (*.bm-backup): see the Virtual machines page"; exit 1; }
 # (Type Device Target Source: the path is the rest of the line — it may have spaces)
-while read -r ty dev t ov; do
+while LC_ALL=C read -r ty dev t ov; do
     [[ "$ty" == file && "$dev" == disk ]] || continue
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
     if out=$($V blockcommit "$vm" "$t" --active --shallow --pivot --wait 2>&1); then
@@ -771,7 +771,7 @@ def vm_step_bash(st: dict, root: bool = False) -> list[str]:
               f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1',
               # (a snapshot file left from an earlier run whose clean-up failed: libvirt won't make one over it — named,
               # never deleted from here: the VM no longer uses it, but what's in it isn't known)
-              f"        while read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
+              f"        while LC_ALL=C read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
               f"[[ $_ty == file && $_dev == disk && -e \"$_o\" ]] && "
               f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
               f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",

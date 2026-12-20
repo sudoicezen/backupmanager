@@ -32,7 +32,7 @@ LOG_TIDY_BASH = r'''bm_log_tidy() {   # bm_log_tidy DIR PATTERN [DAYS] [COUNT] �
     [[ -d "$d" ]] || return 0
     find "$d" -maxdepth 1 -name "$p" -type f -mtime +"$days" -delete 2>/dev/null
     find "$d" -maxdepth 1 -name "$p" -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +"$((n + 1))" |
-        cut -d' ' -f2- | while IFS= read -r f; do rm -f -- "$f"; done
+        cut -d' ' -f2- | while IFS= LC_ALL=C read -r f; do rm -f -- "$f"; done
     return 0
 }
 bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them together are under MB
@@ -41,7 +41,7 @@ bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them
     tot=$(find "$d" -maxdepth 1 -name "$p" -type f -printf '%s\n' 2>/dev/null | awk '{s += $1} END {print s + 0}')
     (( tot > max )) || return 0
     find "$d" -maxdepth 1 -name "$p" -type f -printf '%T@ %s %p\n' 2>/dev/null | sort -n |
-        while read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
+        while LC_ALL=C read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
     return 0
 }'''
 # a run log's name: <name>-YYYY-MM-DD_HH-MM-SS.log — matched whole, so job "home" never takes "home-2024"'s logs
@@ -244,7 +244,7 @@ bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders old
         # (the steps go to a plain sh on its input: the server's login shell may be csh or fish)
         ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT $JT" >/dev/null 2>&1 <<'BMPRUNE'
 cd -- "$1" 2>/dev/null || exit 0
-ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
+ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= LC_ALL=C read -r d; do rm -rf -- "$d"; done
 BMPRUNE
     elif [[ "$KR" == /* ]]; then
         [[ -d "$KR" && ! -L "$KR" ]] || return 0   # (a link put in its place is never followed)
@@ -252,7 +252,7 @@ BMPRUNE
             [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
         done
     else
-        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
             KN="${KN%/}"
             [[ ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ || ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}-[0-9a-f]{6}$ && "${KN:18}" == "$JT" ) ) && "${KN:0:10}" < "$CUT" ]] && \
                 rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -300,7 +300,7 @@ echo "$n"
 BMROOM
 )
     elif [[ -d "$K" && ! -L "$K" ]]; then
-        while IFS= read -r KN; do
+        while IFS= LC_ALL=C read -r KN; do
             [[ -d "$KN" && ! -L "$KN" && "$(basename -- "$KN" | cut -c1-10)" < "$CUT" ]] || continue
             bm_kept_low_space "$K" || break
             rm -rf -- "$KN" && N=$((N + 1))
@@ -403,7 +403,7 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
             echo "ERROR: files may be missing in $S until a run goes through: their earlier versions are in $K" >> "$RUN_LOG"
         fi
         N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \((server-side( copy)?|new)\)$/\1/p' <<<"$N")
-        [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= read -r F; do
+        [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= LC_ALL=C read -r F; do
             printf '%s %s\n' "$(stat -c '%s %Y' -- "${S%/}/$F" 2>/dev/null)" "$F" >> "$3"
         done <<<"$N"
         N=$(grep -c . <<<"$N")
@@ -422,7 +422,7 @@ bm_known_older() {   # bm_known_older LIST: names that differ on the two sides o
     local F X Y N Z
     [[ -s "$1" && "$SOURCE" == /* && "$DEST" == /* ]] && [[ -s "$BISYNC_MARKER.older.1" || -s "$BISYNC_MARKER.older.2" ]] || return 0
     Z=$(mktemp) || return 0
-    while IFS= read -r F; do
+    while IFS= LC_ALL=C read -r F; do
         for N in 1 2; do
             if [[ $N == 1 ]]; then X="${SOURCE%/}/$F" Y="${DEST%/}/$F"; else X="${DEST%/}/$F" Y="${SOURCE%/}/$F"; fi
             [[ "$Y" -nt "$X" ]] && LC_ALL=C grep -qxF -- "$(stat -c '%s %Y' -- "$X" 2>/dev/null) $F" "$BISYNC_MARKER.older.$N" 2>/dev/null && continue 2
@@ -510,7 +510,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${KB:0:10}" < "$CUT" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ && "${KN:0:10}" < "$CUT" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -541,7 +541,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -1026,7 +1026,7 @@ bm_write_locks() {
     local P H fd SEEN=""
     local -a W=("${DEST%/}")
     [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         [[ -n "$P" ]] || continue
         # (the place itself: one folder reached through a link and by its own name is one place)
         [[ "$P" == /* ]] && P=$(realpath -m -- "$P" 2>/dev/null || printf '%s' "$P")
@@ -1290,7 +1290,7 @@ sync_worker() {
         local NETX=() NM NS
         for NS in "$SOURCE" "$DEST"; do
             [[ "$NS" == /* ]] || continue
-            while IFS= read -r NM; do
+            while IFS= LC_ALL=C read -r NM; do
                 [[ -n "$NM" ]] || continue
                 NETX+=(--exclude "$(bm_rclone_name "$(bm_glob_literal "${NM#"${NS%/}"}")")/**")   # (named under the folder as given)
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
@@ -2169,7 +2169,7 @@ on_exit() {
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
-    [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+    [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
     give_back "$RCLONE_CONFIG"@@VIEW_END@@
 }
 @@RESUME_BASH@@
@@ -2248,7 +2248,7 @@ case "$1" in
         if [[ -x "$PRE_HOOK" ]]; then
             log_msg "Running pre-sync steps (database dumps...)"
             PRE_OUT=$(BM_JOB_PID=$$ "$PRE_HOOK" 2>&1 204>&-); PRE_RC=$?
-            while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
+            while IFS= LC_ALL=C read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
             if (( PRE_RC != 0 )); then
                 if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
                     log_msg "ERROR: SKIPPED - a pre-sync step failed"
@@ -2407,7 +2407,7 @@ while :; do
     BURST=1
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
-    while read -r -u 3 -t "$SETTLE_SECONDS" _; do
+    while LC_ALL=C read -r -u 3 -t "$SETTLE_SECONDS" _; do
         BURST=$((BURST + 1))
         if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
             log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
@@ -3699,7 +3699,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
     tag = snapview_tag("sync", job["id"])
     return {
         "VR": "$VIEWRUN ",
-        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done',
+        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done',
         # (after the pre-sync steps — a dump is in the snapshot; what they paused runs again right after it; when no
         # snapshot can be taken, the live files are synced and the alert says why)
         "RUN_ONCE": f"""        VIEWRUN=""
@@ -3712,7 +3712,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
                 if [[ -n "${{PRE_HOOK:-}}" ]] && [[ -s "${{PRE_HOOK%.pre.sh}}.resume" || -s "${{PRE_HOOK%.pre.sh}}.held" ]]; then
                     [[ -s "${{PRE_HOOK%.pre.sh}}.resume" ]] && log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
-                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
                 fi
             else
                 log_msg "WARNING: no snapshot this time ($BM_VIEW_WHY) - syncing the live files"
@@ -3720,7 +3720,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
             fi
         fi
         run_job 0; RC=$?
-        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
         exit $RC""",
     }
 

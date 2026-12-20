@@ -37,6 +37,8 @@ backups carry them. A folder name with a line break in it can't be used: you're 
   stopped within the hour, you get an alert, and the next backup starts as usual.
 - A copy is finished only when it's really on the disk, also after a power cut. What a cut-off run left half-written is compared by
   content and made again.
+- If a file name has a broken letter at the end (an old-style "é", for example), the check after a power cut could skip the file that came
+  after it, so a damaged copy stayed. Now every file is checked.
 - A drive or a folder that's away is never taken for "you deleted everything": nothing old is removed until it's back and compared,
   for every kind of backup. A drive that goes away while a backup runs is a failed backup, not a ✅.
 - A restic folder that disappears just before the backup starts fails that destination instead of being left out silently.

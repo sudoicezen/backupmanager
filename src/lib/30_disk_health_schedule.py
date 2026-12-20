@@ -236,7 +236,7 @@ remember() {{   # remember [told]: without "told", what's new stays unwritten (n
             printf '#%s\\n%s' "${{INFO[$K]:-}}" "${{NOW[$K]}}" > "$F.tmp" && mv -f "$F.tmp" "$F"
         else      # (only a part of it could be read: what it had stays)
             [ -s "$F" ] || printf '#%s\\n' "${{INFO[$K]:-}}" > "$F"
-            while IFS= read -r L; do [ -n "$L" ] && ! grep -qxF -- "$L" "$F" && printf '%s\\n' "$L" >> "$F"; done <<< "${{NOW[$K]}}"
+            while IFS= LC_ALL=C read -r L; do [ -n "$L" ] && ! grep -qxF -- "$L" "$F" && printf '%s\\n' "$L" >> "$F"; done <<< "${{NOW[$K]}}"
         fi
     done
 }}
@@ -247,7 +247,7 @@ open_elsewhere() {{   # what's still open on what wasn't checked today, each wit
         K="${{F##*/disk-said-}}"; [ -n "${{PASSED[$K]:-}}" ] && continue
         H=$(head -n 1 "$F"); D="" M="" S=""; [[ "$H" == "#"* ]] && IFS='|' read -r D M S _ <<< "${{H#\\#}}"
         M="${{M:-$D}}"; M="${{M:-disk}}"; S="${{S:-$K}}"
-        while IFS= read -r L; do
+        while IFS= LC_ALL=C read -r L; do
             [[ -z "$L" || "$L" == "#"* ]] && continue
             [[ $'\\n'"${{NOW[$K]:-}}" == *$'\\n'"$L"$'\\n'* ]] && continue      # (named above)
             printf '%s %s\\n' "$K" "${{L//@DISK@/"$M ($S)"}}"
@@ -338,7 +338,7 @@ if command -v zpool >/dev/null; then
         mapfile -t BADP < <(grep -q "all pools are healthy" <<< "$Z" || {{ sed -n 's/^ *pool: //p' <<< "$Z" | grep . || echo; }})
         # (each pool that's here and isn't named was checked and is fine; an exported one, or one whose disk is away, isn't on this list)
         PASSED[zfs-pools]=1
-        while IFS= read -r P; do [ -n "$P" ] && PASSED["zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"]=1; done < <(zpool list -H -o name 2>/dev/null)
+        while IFS= LC_ALL=C read -r P; do [ -n "$P" ] && PASSED["zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"]=1; done < <(zpool list -H -o name 2>/dev/null)
         for P in "${{BADP[@]}}"; do
             PK=zfs-pools; T="$Z"
             [ -n "$P" ] && {{ PK="zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"
@@ -351,7 +351,7 @@ fi
 if command -v btrfs >/dev/null; then
     # (one line per filesystem — once, even mounted at / and /home — and a mount path with a space in it decoded:
     # findmnt writes it as \x20, which btrfs couldn't open, so that disk was never checked)
-    while read -r mraw FK; do
+    while LC_ALL=C read -r mraw FK; do
         m=$(printf '%b' "$mraw"); FK="btrfs-$(tr -cd 'A-Za-z0-9_.-' <<< "$FK")"; INFO[$FK]="Btrfs filesystem at $m||${{FK#btrfs-}}|$(date +%F)"
         ST=$(btrfs device stats "$m" 2>/dev/null); SRC=$?
         E=$(awk '$2!=0' <<< "$ST" | grep .)

@@ -4388,9 +4388,9 @@ BR_LEFT_OUT_BASH = r"""
 bm_left_out() {   # bm_left_out [inner] → NETX: what's mounted inside the plan's folders and isn't this computer's files
     local M
     NETX=()
-    while IFS= read -r M; do bm_leave_out "$M" "a network / cloud mount, not this computer's files"; done < <(bm_net_mounts "${PATHS[@]}")
+    while IFS= LC_ALL=C read -r M; do bm_leave_out "$M" "a network / cloud mount, not this computer's files"; done < <(bm_net_mounts "${PATHS[@]}")
     [ "$1" = inner ] || return 0
-    while IFS= read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
+    while IFS= LC_ALL=C read -r M; do bm_leave_out "$M" "a system / temporary filesystem, an automount point or someone's own FUSE mount"; done < <(bm_inner_skip "${PATHS[@]}")
 }
 bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itself (NAMED): that one was chosen, whatever it is on
     local M="$1" N D E KEEP=() TODO=() NAMES
@@ -4415,7 +4415,7 @@ bm_leave_out() {   # MOUNT WHY → into NETX. Never a folder the plan names itse
             E="$D/${E%%/*}"      # (a folder on the way — unless it's named itself: then all of it is wanted)
             bm_one_of "$E" "${KEEP[@]}" "${TODO[@]}" || TODO+=("$E")
         done
-        while IFS= read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
+        while IFS= LC_ALL=C read -r E; do NETX+=(--exclude "$(bm_literal "$D")/$E"); done < <(bm_all_but "${NAMES[@]}")
     done
 }
 bm_one_of() { local N="$1" X; shift; for X in "$@"; do [ "$X" = "$N" ] && return 0; done; return 1; }   # ITEM LIST…
@@ -4667,7 +4667,7 @@ repo_show() {{   # the repository without a password in it (rest:https://user:pw
 bm_inner_skip() {{   # mounts inside FOLDER… that aren't your files: system / temporary filesystems, automount points, and
     # FUSE mounts someone mounted as themselves (root can't read a locked vault either). Real disks stay in.
     command -v findmnt >/dev/null 2>&1 || return 0
-    findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null | while read -r M T O; do
+    findmnt -rn -o TARGET,FSTYPE,OPTIONS 2>/dev/null | while LC_ALL=C read -r M T O; do
         M=$(printf '%b' "$M")
         case "$T" in
             proc|sysfs|devtmpfs|devpts|cgroup|cgroup2|debugfs|tracefs|bpf|nsfs|binfmt_misc|securityfs|pstore|\
@@ -4818,10 +4818,10 @@ for BM_D in $(seq 0 $((NDEST - 1))); do
     {{ {backup_cmd}
     }} 2>&1 | tee "$DLOG"
     RC=${{PIPESTATUS[0]}}
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${{P#*not its files: }}"; LINKAWAY+=("${{P%% leads to *}}"); LINKSAY+=("$P (a link: only the link was saved, not the files. $LINKTIP)")
     done < <(grep "^    only the link itself is saved, not its files: /" "$DLOG")
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${{P#*left out: }}"; LINKAWAY+=("$P"); LINKSAY+=("$P (a single file: it can't be shown at the plan's path, so it was left out. Map the folder it's in instead, or take that mapping out: ✏️ Edit)")
     done < <(grep "^    a single file, left out: /" "$DLOG")
     SNAP=$(grep -oE "^snapshot [0-9a-f]+ saved" "$DLOG" | tail -n 1 | awk '{{print $2}}')
@@ -10408,7 +10408,7 @@ bm_flush() {   # bm_flush PATH: what was written there is on the disk (0), or BM
         fuse.rclone) bm_rclone_settle "$1" ;;      # ("copied" means arrived: a mount uploads after the copy said done)
         fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.curlftpfs|fuse.davfs*|fuse.gvfsd-fuse|fuse.glusterfs|fuse.ceph*) return 0 ;;
         fuse|fuse.*)      # (which disks are under it isn't known: every one of this computer)
-            while IFS= read -r T; do bm_flush_one "$(printf '%b' "$T")" || return; done < <(
+            while IFS= LC_ALL=C read -r T; do bm_flush_one "$(printf '%b' "$T")" || return; done < <(
                 findmnt -rn -o TARGET -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs,bcachefs,jfs,vfat,exfat,ntfs,ntfs3,fuseblk 2>/dev/null) ;;
         *) bm_flush_one "$1" ;;
     esac
@@ -10436,7 +10436,7 @@ WAS=(); for d in "${UP[@]}"; do [[ -d "$d" && ! -L "$d" ]] && WAS+=("$(stat -c '
 # permissions — a folder you closed since was open to others again)
 for t in "${IN[@]}"; do
     [[ -d "$t" && ! -L "$t" ]] || continue
-    while IFS= read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
+    while IFS= LC_ALL=C read -r -d '' w; do WAS+=("$w"); done < <(find "$t" -xdev -type d -printf '%i %U:%G %m %p\0' 2>/dev/null)
 done
 up_back() {
     local w i o m d I O M
@@ -10664,7 +10664,7 @@ bm_flush_tree() {   # bm_flush_tree FOLDER: its filesystem, and those of this co
     bm_flush "$1" || return
     D=$(realpath -e -- "$1" 2>/dev/null) || return 0
     D=$(printf '%s' "${D%/}" | sed 's/\\/\\134/g; s/ /\\040/g; s/\t/\\011/g')
-    while IFS= read -r T; do bm_flush "$(printf '%b' "$T")" || return; done < <(
+    while IFS= LC_ALL=C read -r T; do bm_flush "$(printf '%b' "$T")" || return; done < <(
         BM_D="$D/" LC_ALL=C awk 'BEGIN { d = ENVIRON["BM_D"] } { t = ""; for (i = 7; i < NF; i++) if ($i == "-") { t = $(i + 1); break }
             if (index($5, d) == 1 && $5 != d && t !~ /^(nfs4?|cifs|smb3|autofs|proc|sysfs|tmpfs|devtmpfs|ramfs|squashfs|iso9660|cgroup2?|devpts|fuse[.].*)$/) print $5 }' /proc/self/mountinfo 2>/dev/null)
     return 0
@@ -10722,7 +10722,7 @@ bm_last_stop() {   # bm_last_stop SINCE: how this computer went off since then: 
     # of starts is missing, or leaves this out). Not the last time alone: a power cut, then a proper shutdown before the sync ran again
     local L K T N="" NT="" NEWEST="" CRASH="" DOWN=0 D
     L=$(LC_ALL=C last -x --time-format iso shutdown reboot 2>/dev/null) || L=$(LC_ALL=C last -x shutdown reboot 2>/dev/null)
-    while read -r K T; do
+    while LC_ALL=C read -r K T; do
         [[ "$K" == shutdown ]] && DOWN=1
         if [[ "$N" == reboot && "$K" == reboot ]]; then      # (two starts and no shutdown between them)
             D=""; [[ "$NT" == ????-??-??T* ]] && D=$(date -d "$NT" +%s 2>/dev/null)
@@ -10749,13 +10749,13 @@ bm_fat() { case "$(stat -f -c %T -- "$1" 2>/dev/null)" in msdos|vfat|exfat|fat) 
 bm_cut_files() {   # bm_cut_files SIDE SINCE: files there that changed since then, by name (NUL after each). Change time: no tool can set it back.
     # (a time of its own, not "so long ago": right also where the clock is behind now)
     local A=() M T F
-    while IFS= read -r M; do [[ -n "$M" ]] && A+=(-o -path "$(bm_glob_literal "$M")"); done < <(bm_net_mounts "$1")
+    while IFS= LC_ALL=C read -r M; do [[ -n "$M" ]] && A+=(-o -path "$(bm_glob_literal "$M")"); done < <(bm_net_mounts "$1")
     A=("${1%/}/" \( -name .backupmanager-kept -o -name .rsync-partial "${A[@]}" \) -prune -o -type f ! -name .sync ! -name .backupmanager-crumb.json)
     if bm_fat "$1"; then
         # (FAT and exFAT keep no change time: after a restart it's the file's own date. They keep when a file was made, and a copy is always
         # a new file. A system that can't tell: every file)
         ( cd -- "$1" && find "${A[@]}" -printf '%P\0' 2>/dev/null | sed -z 's|^|./|' | xargs -0 -r stat --printf '%W %Z %n\0' -- 2>/dev/null ) |
-            while read -r -d '' T M F; do
+            while LC_ALL=C read -r -d '' T M F; do
                 [[ "$T" =~ ^[1-9][0-9]*$ ]] && (( T < $2 && M < $2 )) || printf '%s\0' "${F#./}"
             done
     else find "${A[@]}" -newerct "@$2" -printf '%P\0' 2>/dev/null; fi
@@ -10772,7 +10772,7 @@ bm_cut_first() {   # bm_cut_first SIDE: of the files in $CT/w, only those that a
     ( cd -- "$1" && sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x" | xargs -0 -r head -q -c 1 -- 2>/dev/null ) | od -An -v -w1 -tu1 > "$CT/y"
     (( $(sed -z '/^0 /d' < "$CT/x" | tr -dc '\0' | wc -c) == $(wc -l < "$CT/y") )) || return 0      # (one couldn't be read: each by itself)
     sed -z -n 's|^0 \./||p' < "$CT/x" > "$CT/w"
-    while IFS= read -r -d '' F <&3 && read -r B <&4; do (( B == 0 )) && printf '%s\0' "${F#./}"; done 3< <(sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x") 4< "$CT/y" >> "$CT/w"
+    while IFS= LC_ALL=C read -r -d '' F <&3 && read -r B <&4; do (( B == 0 )) && printf '%s\0' "${F#./}"; done 3< <(sed -z '/^0 /d; s|^[0-9]* ||' < "$CT/x") 4< "$CT/y" >> "$CT/w"
 }
 bm_cut_compare() {   # bm_cut_compare X Y: X's files (names in $CT/w) against Y's, both folders here. → $CT/fix (X's is
     # damaged, Y's is good), $CT/orig (Y's is the damaged one), $CT/unsure (nobody can tell). Uses CSINCE CBOOT CLIGHT CSURE
@@ -10786,7 +10786,7 @@ for n in sys.stdin.buffer.read().split(b"\0"):
     try: os.posix_fadvise(f, 0, 0, os.POSIX_FADV_DONTNEED)
     except OSError: pass
     os.close(f)' < "$CT/w" ) 2>/dev/null; then      # (read from the disk, not from memory. Without Python: a program for each file)
-        while IFS= read -r -d '' F; do dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null; done < "$CT/w"
+        while IFS= LC_ALL=C read -r -d '' F; do dd if="$X/$F" of=/dev/null iflag=nocache count=0 status=none 2>/dev/null; done < "$CT/w"
     fi
     if (( CLIGHT && MANY )); then bm_cut_first "${X:-/}"
     elif (( MANY )); then
@@ -10795,7 +10795,7 @@ for n in sys.stdin.buffer.read().split(b"\0"):
         ( cd -- "${Y:-/}" && xargs -0 -r md5sum -zb -- < "$CT/w" 2>/dev/null | LC_ALL=C sort -z ) > "$CT/y"
         if [[ -s "$CT/x" && -s "$CT/y" ]]; then LC_ALL=C comm -z -23 "$CT/x" "$CT/y" | cut -z -b35- > "$CT/w"; fi
     fi
-    while IFS= read -r -d '' F; do
+    while IFS= LC_ALL=C read -r -d '' F; do
         [[ -f "$Y/$F" && ! -L "$Y/$F" ]] || continue
         read -r SX TX CX < <(bm_cut_stat $XF "$X/$F") && read -r SY TY CY < <(bm_cut_stat $YF "$Y/$F") || continue
         if (( CLIGHT )); then      # (no run was cut off: only what looks like zeros is worth a look - its first and last block are read)
@@ -10838,7 +10838,7 @@ bm_cut_far() {   # bm_cut_far X Y: X a folder here, Y a place rclone reaches →
     ( set -o pipefail; bm_cut_listed "$X" ) > "$CT/x" && ( set -o pipefail; bm_cut_listed "$Y" ) > "$CT/y" || return 1
     LC_ALL=C join -t $'\t' "$CT/x" "$CT/y" > "$CT/j"        # (name, size and date here, size and date there)
     : > "$CT/same"; : > "$CT/d"
-    while IFS=$'\t' read -r F SX TX SY TY; do
+    while IFS=$'\t' LC_ALL=C read -r F SX TX SY TY; do
         [[ "$SX" =~ ^[0-9]+$ && "$SY" =~ ^[0-9]+$ ]] || continue
         if (( SX == SY )) && { (( CSURE )) || [[ "${TX:0:19}" == "${TY:0:19}" ]]; }; then
             (( CLIGHT )) && ! bm_zeros "${X%/}/$F" "$SX" && continue
@@ -10864,7 +10864,7 @@ bm_cut_by_rsync() {   # bm_cut_by_rsync X Y: one of them on a server → $CT/fix
     local F RC S
     bm_cut_rsync "$2" "$1" "$CT/w" -n -c --out-format='%i %n'; RC=$?
     (( RC == 0 || RC == 23 || RC == 24 )) || return 1
-    while IFS= read -r F; do
+    while IFS= LC_ALL=C read -r F; do
         F="${F#./}"
         if [[ "$2" == /* ]] && S=$(stat -c %s -- "${2%/}/$F" 2>/dev/null) && bm_zeros "${2%/}/$F" "$S"; then printf '%s\0' "$F" >> "$CT/orig"
         else printf '%s\0' "$F" >> "$CT/fix"; fi
@@ -10929,7 +10929,7 @@ bm_cut_ours() {   # bm_cut_ours X Y FILE: of the names in FILE, those this sync 
 }
 bm_cut_odd() {   # names in $CT/fix that can't be given to rclone (a line break, or bytes that aren't UTF-8)
     local F
-    while IFS= read -r -d '' F; do
+    while IFS= LC_ALL=C read -r -d '' F; do
         [[ "$F" != *$'\n'* ]] && iconv -f UTF-8 -t UTF-8 <<<"$F" >/dev/null 2>&1 || printf '%q\n' "$F"
     done < "$CT/fix"
 }
@@ -10938,7 +10938,7 @@ bm_lists() {   # where rclone keeps its saved lists of this pair (without .path1
     [[ "$SOURCE" == /* ]] && N=$(bm_list_name "$SOURCE"); [[ "$DEST" == /* ]] && M=$(bm_list_name "$DEST")
     for A in "" local__; do for B in "" local__; do      # (a folder here is named either way: by the options it was opened with)
         [[ ( "$N" == '*' && -n "$A" ) || ( "$M" == '*' && -n "$B" ) ]] && continue
-        while IFS= read -r -d '' L; do F+=("$L"); done < <(find "$D" -maxdepth 1 -type f -name "$A$N..$B$M.path1.lst" -print0 2>/dev/null)
+        while IFS= LC_ALL=C read -r -d '' L; do F+=("$L"); done < <(find "$D" -maxdepth 1 -type f -name "$A$N..$B$M.path1.lst" -print0 2>/dev/null)
     done; done
     (( ${#F[@]} == 1 )) && printf '%s' "${F[0]%.path1.lst}"
 }
@@ -10977,7 +10977,7 @@ bm_stumps() {   # two ways with a cloud or server only rclone reaches: an upload
         log_msg "Couldn't look for half-sent files on $R after a run that didn't finish"; rm -rf -- "$CT"; return 1
     fi
     : > "$CT/fix"
-    while IFS=$'\t' read -r S N; do
+    while IFS=$'\t' LC_ALL=C read -r S N; do
         if [[ "$S" != 0 ]]; then
             rclone cat "${R%/}$([[ "$R" == *: ]] || echo /)$N" 2>/dev/null </dev/null | cmp -s -n "$S" -- - "$L/$N"
             [[ "${PIPESTATUS[*]}" == "0 0" ]] || continue      # (something else than its beginning, or it can't be read: both versions stay, as ever)
@@ -11145,7 +11145,7 @@ LOG_TIDY_BASH = r'''bm_log_tidy() {   # bm_log_tidy DIR PATTERN [DAYS] [COUNT] �
     [[ -d "$d" ]] || return 0
     find "$d" -maxdepth 1 -name "$p" -type f -mtime +"$days" -delete 2>/dev/null
     find "$d" -maxdepth 1 -name "$p" -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +"$((n + 1))" |
-        cut -d' ' -f2- | while IFS= read -r f; do rm -f -- "$f"; done
+        cut -d' ' -f2- | while IFS= LC_ALL=C read -r f; do rm -f -- "$f"; done
     return 0
 }
 bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them together are under MB
@@ -11154,7 +11154,7 @@ bm_log_cap() {   # bm_log_cap DIR PATTERN MB — the oldest go until all of them
     tot=$(find "$d" -maxdepth 1 -name "$p" -type f -printf '%s\n' 2>/dev/null | awk '{s += $1} END {print s + 0}')
     (( tot > max )) || return 0
     find "$d" -maxdepth 1 -name "$p" -type f -printf '%T@ %s %p\n' 2>/dev/null | sort -n |
-        while read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
+        while LC_ALL=C read -r _ s f; do (( tot <= max )) && break; rm -f -- "$f"; tot=$(( tot - s )); done
     return 0
 }'''
 # a run log's name: <name>-YYYY-MM-DD_HH-MM-SS.log — matched whole, so job "home" never takes "home-2024"'s logs
@@ -11357,7 +11357,7 @@ bm_kept_prune() {   # bm_kept_prune FOLDER [user@host] — its dated folders old
         # (the steps go to a plain sh on its input: the server's login shell may be csh or fish)
         ssh -o BatchMode=yes -o ConnectTimeout=15 "$2" "sh -s -- '$Q' $CUT $JT" >/dev/null 2>&1 <<'BMPRUNE'
 cd -- "$1" 2>/dev/null || exit 0
-ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= read -r d; do rm -rf -- "$d"; done
+ls -1d ????-??-??_?????? ????-??-??_??????-"$3" 2>/dev/null | awk -v c="$2" 'substr($0,1,10) < c' | while IFS= LC_ALL=C read -r d; do rm -rf -- "$d"; done
 BMPRUNE
     elif [[ "$KR" == /* ]]; then
         [[ -d "$KR" && ! -L "$KR" ]] || return 0   # (a link put in its place is never followed)
@@ -11365,7 +11365,7 @@ BMPRUNE
             [[ -d "$KN" && ! -L "$KN" && "$(basename "$KN" | cut -c1-10)" < "$CUT" ]] && rm -rf -- "$KN"
         done
     else
-        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+        rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
             KN="${KN%/}"
             [[ ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}$ || ( "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}-[0-9a-f]{6}$ && "${KN:18}" == "$JT" ) ) && "${KN:0:10}" < "$CUT" ]] && \
                 rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -11413,7 +11413,7 @@ echo "$n"
 BMROOM
 )
     elif [[ -d "$K" && ! -L "$K" ]]; then
-        while IFS= read -r KN; do
+        while IFS= LC_ALL=C read -r KN; do
             [[ -d "$KN" && ! -L "$KN" && "$(basename -- "$KN" | cut -c1-10)" < "$CUT" ]] || continue
             bm_kept_low_space "$K" || break
             rm -rf -- "$KN" && N=$((N + 1))
@@ -11516,7 +11516,7 @@ bm_put_back() {   # bm_put_back KEPT SIDE [NOTE]: after a run that failed. rclon
             echo "ERROR: files may be missing in $S until a run goes through: their earlier versions are in $K" >> "$RUN_LOG"
         fi
         N=$(sed -nE 's/^.* INFO +: (.*): (Moved|Copied) \((server-side( copy)?|new)\)$/\1/p' <<<"$N")
-        [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= read -r F; do
+        [[ -n "${3:-}" && "$S" == /* && -n "$N" ]] && while IFS= LC_ALL=C read -r F; do
             printf '%s %s\n' "$(stat -c '%s %Y' -- "${S%/}/$F" 2>/dev/null)" "$F" >> "$3"
         done <<<"$N"
         N=$(grep -c . <<<"$N")
@@ -11535,7 +11535,7 @@ bm_known_older() {   # bm_known_older LIST: names that differ on the two sides o
     local F X Y N Z
     [[ -s "$1" && "$SOURCE" == /* && "$DEST" == /* ]] && [[ -s "$BISYNC_MARKER.older.1" || -s "$BISYNC_MARKER.older.2" ]] || return 0
     Z=$(mktemp) || return 0
-    while IFS= read -r F; do
+    while IFS= LC_ALL=C read -r F; do
         for N in 1 2; do
             if [[ $N == 1 ]]; then X="${SOURCE%/}/$F" Y="${DEST%/}/$F"; else X="${DEST%/}/$F" Y="${SOURCE%/}/$F"; fi
             [[ "$Y" -nt "$X" ]] && LC_ALL=C grep -qxF -- "$(stat -c '%s %Y' -- "$X" 2>/dev/null) $F" "$BISYNC_MARKER.older.$N" 2>/dev/null && continue 2
@@ -11623,7 +11623,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${KB:0:10}" < "$CUT" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{6}(-$JT)?$ && "${KN:0:10}" < "$CUT" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -11654,7 +11654,7 @@ bm_pair_tidy() {   # a two-way pair's kept copies: where they go (KD1, KD2: this
                 [[ -d "$KN" && ! -L "$KN" && "${BASH_REMATCH[2]}" < "$KC" ]] && rm -rf -- "$KN"
             done
         else
-            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while read -r KN; do
+            rclone lsf --dirs-only --max-depth 1 "$KR" 2>/dev/null | while LC_ALL=C read -r KN; do
                 KN="${KN%/}"
                 [[ "$KN" =~ ^(deleted|replaced)-([0-9]{4}-[0-9]{2}-[0-9]{2})_[0-9]{6}$ && "${BASH_REMATCH[2]}" < "$KC" ]] && \
                     rclone purge "$KR/$KN" >/dev/null 2>&1
@@ -12139,7 +12139,7 @@ bm_write_locks() {
     local P H fd SEEN=""
     local -a W=("${DEST%/}")
     [[ "$SYNC_MODE" == bisync ]] && W+=("${SOURCE%/}")
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         [[ -n "$P" ]] || continue
         # (the place itself: one folder reached through a link and by its own name is one place)
         [[ "$P" == /* ]] && P=$(realpath -m -- "$P" 2>/dev/null || printf '%s' "$P")
@@ -12403,7 +12403,7 @@ sync_worker() {
         local NETX=() NM NS
         for NS in "$SOURCE" "$DEST"; do
             [[ "$NS" == /* ]] || continue
-            while IFS= read -r NM; do
+            while IFS= LC_ALL=C read -r NM; do
                 [[ -n "$NM" ]] || continue
                 NETX+=(--exclude "$(bm_rclone_name "$(bm_glob_literal "${NM#"${NS%/}"}")")/**")   # (named under the folder as given)
                 log_msg "Leaving out $NM (a network / cloud drive mounted inside $NS)"
@@ -13282,7 +13282,7 @@ on_exit() {
     local KIDS
     KIDS=$(jobs -rp)
     [[ -n "$KIDS" ]] && kill $KIDS 2>/dev/null
-    [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+    [[ -n "${PRE_HOOK:-}" ]] && bm_resume_containers "${PRE_HOOK%.pre.sh}.resume" 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
     give_back "$RCLONE_CONFIG"@@VIEW_END@@
 }
 @@RESUME_BASH@@
@@ -13361,7 +13361,7 @@ case "$1" in
         if [[ -x "$PRE_HOOK" ]]; then
             log_msg "Running pre-sync steps (database dumps...)"
             PRE_OUT=$(BM_JOB_PID=$$ "$PRE_HOOK" 2>&1 204>&-); PRE_RC=$?
-            while IFS= read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
+            while IFS= LC_ALL=C read -r L; do [[ -n "$L" ]] && log_msg "  $L"; done <<<"$PRE_OUT"
             if (( PRE_RC != 0 )); then
                 if [[ -f "${PRE_HOOK%.sh}.strict" ]]; then
                     log_msg "ERROR: SKIPPED - a pre-sync step failed"
@@ -13520,7 +13520,7 @@ while :; do
     BURST=1
     log_msg "Change detected ($FIRST_CHANGED). Waiting ${SETTLE_SECONDS}s for it to settle..."
     START=$SECONDS
-    while read -r -u 3 -t "$SETTLE_SECONDS" _; do
+    while LC_ALL=C read -r -u 3 -t "$SETTLE_SECONDS" _; do
         BURST=$((BURST + 1))
         if (( SECONDS - START >= MAX_WAIT_SECONDS )); then
             log_msg "Max wait (${MAX_WAIT_SECONDS}s) reached - syncing now."
@@ -14812,7 +14812,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
     tag = snapview_tag("sync", job["id"])
     return {
         "VR": "$VIEWRUN ",
-        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done',
+        "VIEW_END": '\n    [[ -n "${BM_VIEW_TAG:-}" ]] && bm_view_end 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done',
         # (after the pre-sync steps — a dump is in the snapshot; what they paused runs again right after it; when no
         # snapshot can be taken, the live files are synced and the alert says why)
         "RUN_ONCE": f"""        VIEWRUN=""
@@ -14825,7 +14825,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
                 log_msg "📸 Syncing from a snapshot of $SOURCE taken at $(date +%H:%M:%S)$BM_VIEW_NOTE"
                 if [[ -n "${{PRE_HOOK:-}}" ]] && [[ -s "${{PRE_HOOK%.pre.sh}}.resume" || -s "${{PRE_HOOK%.pre.sh}}.held" ]]; then
                     [[ -s "${{PRE_HOOK%.pre.sh}}.resume" ]] && log_msg "  (what the pre-sync steps paused runs again now - the snapshot holds it)"
-                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+                    bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume" 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
                 fi
             else
                 log_msg "WARNING: no snapshot this time ($BM_VIEW_WHY) - syncing the live files"
@@ -14833,7 +14833,7 @@ def sync_view_vals(job: dict, on: bool) -> dict:
             fi
         fi
         run_job 0; RC=$?
-        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= read -r L; do log_msg "  $L"; done
+        [[ -n "${{BM_VIEW_TAG:-}}" ]] && bm_view_end 2>&1 | while IFS= LC_ALL=C read -r L; do log_msg "  $L"; done
         exit $RC""",
     }
 
@@ -18092,7 +18092,7 @@ bm_src_empty() {   # bm_src_empty FOLDER → true when it holds nothing but its 
     if [[ -z "${SRC_NOT[*]:-}" ]]; then
         local M
         SRC_NOT=("${SRC_EMPTY_PRUNE[@]:--false}")
-        while IFS= read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
+        while IFS= LC_ALL=C read -r M; do [[ -n "$M" ]] && SRC_NOT+=(-o -path "$(bm_literal "$M")"); done \
             < <(bm_dests_inside "${SOURCE_DIRS[@]%/}"; bm_net_mounts "${SOURCE_DIRS[@]%/}")
     fi
     [[ -z "$(find "${1%/}/" -mindepth 1 \( -type d \( "${SRC_NOT[@]}" \) -prune \) -o \( "${SRC_EMPTY_SKIP[@]}" ! -type d -print -quit \) 2>/dev/null)" ]]
@@ -18158,11 +18158,11 @@ bm_sources() {   # bm_sources ENGINE JOB → SOURCE_DIRS / CRUMB_SRC_IDS: the fo
     for WHY in "${WHYS[@]}"; do log_line "SKIPPED this folder: $WHY"; done
     [[ -f "$SRC_STATE" ]] && OLD=$(cat -- "$SRC_STATE")
     SRC_SAME=0; [[ "$OLD" == "$(printf '%s\n' "${BAD[@]}")" ]] && SRC_SAME=1     # (the same folders as last time: the two backups compare)
-    while IFS= read -r S; do
+    while IFS= LC_ALL=C read -r S; do
         # (one taken out of the job meanwhile isn't "back")
         [[ -n "$S" ]] && ! printf '%s\n' "${BAD[@]}" | grep -qxF -- "$S" && printf '%s\n' "${SOURCE_DIRS[@]}" | grep -qxF -- "$S" && BACK+="$S"$'\n'
     done <<< "$OLD"
-    while IFS= read -r S; do
+    while IFS= LC_ALL=C read -r S; do
         [[ -n "$S" ]] && ! grep -qxF -- "$S" <<< "$OLD" && SAY=1
     done < <(printf '%s\n' "${BAD[@]}")
     if (( ${#BAD[@]} )); then
@@ -18634,14 +18634,14 @@ bm_since_maybe() {   # FILE LAST_SEEN FOLDER → it's there now; was it away in 
 bm_since_lines() {   # FILE FOLDER… → its lines about those folders (one taken out of the job isn't compared)
     local F="$1" L S TAB=$'\t'; shift
     [[ -s "$F" ]] || return 0
-    while IFS= read -r L; do
+    while IFS= LC_ALL=C read -r L; do
         for S; do [[ "${L#*"$TAB"*"$TAB"}" == "$S" ]] && { printf '%s\n' "$L"; break; }; done
     done < "$F"
     return 0      # (else a last line about another folder made the answer look like a failure)
 }
 bm_since_drop() {   # FILE FOLDER: without its line
     local L OUT="" TAB=$'\t'
-    while IFS= read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
+    while IFS= LC_ALL=C read -r L; do [[ "${L#*"$TAB"*"$TAB"}" == "$2" ]] || OUT+="$L"$'\n'; done < "$1"
     printf '%s' "$OUT" > "$1"
 }
 bm_away_over() {   # FILE FOLDER… → true: clean up although these are away or empty (AWAY_DAYS: 0 = never, -1 = always, else after that many days)
@@ -18680,7 +18680,7 @@ bm_dests_inside() {   # bm_dests_inside FOLDER… → this job's own repositorie
 bm_net_mounts() {   # bm_net_mounts FOLDER… → network / cloud mounts inside them, one per line
     local S M T
     command -v findmnt >/dev/null 2>&1 || return 0
-    findmnt -rn -o TARGET,FSTYPE 2>/dev/null | while read -r M T; do
+    findmnt -rn -o TARGET,FSTYPE 2>/dev/null | while LC_ALL=C read -r M T; do
         M=$(printf '%b' "$M")   # (findmnt -r writes a space as \x20)
         case "$T" in
             fuse.rclone|fuse.sshfs|fuse.s3fs|fuse.gcsfuse|fuse.goofys|fuse.davfs|davfs|nfs|nfs4|cifs|smb3|\
@@ -18702,7 +18702,7 @@ bm_release_held() {   # bm_release_held "TAGS" due|all → "RELEASED LEFT"; due:
     local T L ID U W N=0 LEFT=0 BAD=0 RM X
     for T in $1; do
         L=$(restic "${BM_RF[@]}" --no-lock snapshots --tag "$T" "${BM_HOSTF[@]}" --json 2>>"${RUN_LOG:-/dev/null}") || { BAD=1; LEFT=$((LEFT + 1)); continue; }
-        while read -r W ID U; do
+        while LC_ALL=C read -r W ID U; do
             [[ "$W" == keep ]] && { LEFT=$((LEFT + 1)); continue; }
             [[ -n "$ID" ]] || continue
             RM=(); for X in $U; do RM+=(--remove "$X"); done
@@ -19010,7 +19010,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
                        echo "backup may hold it." ;;
               other)   echo "== Other problems ($(wc -l <<<"$S")) ==" ;;
             esac
-            printf '%s\n' "$S" | while IFS="$(printf '\t')" read -r _ P M; do
+            printf '%s\n' "$S" | while IFS="$(printf '\t')" LC_ALL=C read -r _ P M; do
                 N=$((N + 1))
                 if [[ $C == denied && $N -le 5000 ]] && I=$(stat -c '%F|%U|%A' -- "$P" 2>/dev/null); then
                     I="${I/regular file/file}"; I="${I/directory/folder}"; O=$(cut -d'|' -f2 <<<"$I")
@@ -19028,7 +19028,7 @@ bm_skip_report() {   # bm_skip_report DIR KEY "WHAT" LOGFILE [FIRST_LINE] → a 
     chmod 600 -- "$R" 2>/dev/null
     BM_SKIP_FILE="$R"
     # rotation: this job's newest @@KEEP@@; anything in the folder older than @@DAYS@@ days (a removed job's too)
-    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= read -r M; do rm -f -- "$M"; done
+    ls -1t -- "$D/$K"--20[0-9][0-9]-*.txt 2>/dev/null | tail -n +$((@@KEEP@@ + 1)) | while IFS= LC_ALL=C read -r M; do rm -f -- "$M"; done
     find "$D" -maxdepth 1 -type f -name '*--20[0-9][0-9]-*.txt' -mtime +@@DAYS@@ -delete 2>/dev/null
     return 0
 }
@@ -19548,12 +19548,12 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
     else
         log_line "Starting Restic backup ($((i + 1))/${{#REPOS[@]}}): $SOURCE_DIR -> $RESTIC_REPOSITORY"
         NETX=()
-        while IFS= read -r M; do
+        while IFS= LC_ALL=C read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (a network / cloud mount, not this computer's files): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
         done < <(bm_net_mounts "${{SOURCE_DIRS[@]}}")
-        while IFS= read -r M; do
+        while IFS= LC_ALL=C read -r M; do
             [[ -n "$M" ]] || continue
             log_line "Left out (this job's own repository): $M"
             NETX+=(--exclude "$(bm_literal "$M")")
@@ -20855,7 +20855,7 @@ opened_before() {{
 BM_MODE="${{1:-}}"     # (--list, --restore, --test, --prune-only: not a backup run)
 net_mount_note() {{   # net_mount_note → the network / cloud mounts left out, said in the log
     local M
-    while IFS= read -r M; do
+    while IFS= LC_ALL=C read -r M; do
         [[ -n "$M" ]] || continue
         # (only in a backup: listing or testing archives made a log of its own with it, which counted as the job's newest run)
         [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (a network / cloud mount, not this computer's files): $M" >&2
@@ -21361,9 +21361,9 @@ backup_current() {{
         log_line "Couldn't tell Borg to keep $BORG_ROOM free on that drive: $OUT"
         grep -qiE 'no space left|quota exceeded' <<< "$OUT" && return 2
     fi
-    while IFS= read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
+    while IFS= LC_ALL=C read -r M; do NETX+=(--exclude "pp:$M"); done < <(net_mount_note)
     # (Borg leaves out only the repository it writes to: this job's other ones were saved into it, whole, at every run)
-    while IFS= read -r M; do
+    while IFS= LC_ALL=C read -r M; do
         [[ -n "$M" ]] || continue
         log_line "Left out (this job's own repository): $M"
         NETX+=(--exclude "pp:$M")
@@ -21435,7 +21435,7 @@ others_here() {{   # the other computers whose archives carry this job's names (
     # (couldn't ask: nothing removed — the safe side)
     OUT=$(borg list --lock-wait 600 --format '{{hostname}}{{NL}}' --glob-archives "$PREFIX$BORG_GLOB_SUFFIX" "$BORG_REPO" 2>/dev/null) || \
         {{ echo "unknown (couldn't list the archives)"; return 0; }}
-    printf '%s\n' "$OUT" | sort -u | while read -r H; do
+    printf '%s\n' "$OUT" | sort -u | while LC_ALL=C read -r H; do
         if [[ -n "$H" && -n "$ME" && "${{H%%.*}}" != "$ME" ]] && ! grep -qxF -- "${{H%%.*}}" "$OWN" 2>/dev/null; then echo "$H"; fi
     done | head -n 3 | paste -sd ' '
     return 0
@@ -21639,12 +21639,12 @@ backup_current() {{
         }} | sed '/^$/d' | LC_ALL=C sort -u > "$NOW"
         KOK=1
         if [[ "$WAS" != /dev/null ]]; then
-            while IFS= read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
+            while IFS= LC_ALL=C read -r R; do kopia policy set "$S" --remove-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done \\
                 < <(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$WAS") "$NOW")
         else
             kopia policy set "$S" --clear-ignore >>"$RUN_LOG" 2>&1 || KOK=0   # (first run since .113: all ours)
         fi
-        while IFS= read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
+        while IFS= LC_ALL=C read -r R; do kopia policy set "$S" --add-ignore="$R" >>"$RUN_LOG" 2>&1 || KOK=0; done < "$NOW"
         # (rules that aren't this job's — yours, or ones an earlier version left in this destination — stay, but they're
         # said: what they leave out isn't in the backup. In the log at every run, in the alert the first time)
         FOREIGN=$(kopia policy show --json "$S" 2>/dev/null | python3 -I -c 'import json, sys
@@ -21936,7 +21936,7 @@ prune_current() {{
 clock_odd() {{ :; }}     # (tar: by the order they were made, never by date)
 back_times() {{   # this computer's archives, by the date in their names
     local A D
-    while IFS= read -r A; do
+    while IFS= LC_ALL=C read -r A; do
         D="${{A#"$PREFIX-"}}"
         printf '%s\\t%s\\n' "$(date -d "${{D:0:10}} ${{D:11:2}}:${{D:14:2}}:${{D:17:2}}" +%s 2>/dev/null)" "$A"
     done < <(grep -Fxf <(list_archives) "$(made_list)" 2>/dev/null)
@@ -21977,11 +21977,11 @@ fi
 NETX=()
 TAR_BASE=$([[ "${{TAR_ARGS[1]}}" == / ]] && echo "" || echo "${{TAR_ARGS[1]%/}}")
 BM_SKIP_BASE="$TAR_BASE"   # (tar names what it couldn't read relative to this: the report gives full paths)
-while IFS= read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
+while IFS= LC_ALL=C read -r M; do R="${{M#"$TAR_BASE"}}"; NETX+=(--exclude="${{R#/}}"); done < <(net_mount_note)
 # (this job's own archives, when they go inside a folder it backs up: each one held all the ones before it. Only they are
 # left out — what else is in that folder is yours)
 OWNX=()
-while IFS= read -r M; do
+while IFS= LC_ALL=C read -r M; do
     [[ -n "$M" ]] || continue
     [[ "${{BM_MODE:-}}" == --* ]] || log_line "Left out (this job's own archives): $M" >&2
     R="${{M#"$TAR_BASE"}}"; R=$(bm_literal "${{R#/}}")
@@ -22021,7 +22021,7 @@ backup_current() {{
     # (the note is on the disk before the archive is begun: a power cut took it along, and the half one stayed for good)
     local HALF HL LEFT="" HRC
     HL="$(made_list).partial"
-    while IFS= read -r HALF; do
+    while IFS= LC_ALL=C read -r HALF; do
         [[ "$HALF" == "$PREFIX"-[0-9][0-9][0-9][0-9]-*.partial && "$HALF" != */* ]] || continue
         if is_remote; then rclone deletefile "$(dest_path "$HALF")" >/dev/null 2>&1; HRC=$?; (( HRC == 3 || HRC == 4 )) && HRC=0      # (3, 4: it isn't there)
         else rm -f -- "$(dest_path "$HALF")"; HRC=$?; fi
@@ -22030,7 +22030,7 @@ backup_current() {{
     printf '%s%s\n' "$LEFT" "$NAME.partial" > "$HL" 2>/dev/null
     bm_flush_one "$HL" file && bm_flush_one "$LOG_DIR" file || log_line "NOTE: $HL isn't safely on the disk ($BM_FLUSH_WHY) - after a power cut now, a half archive would stay in $DEST"
     if ! is_remote; then      # (from before that, or another computer's: which, nobody can tell)
-        while IFS= read -r HALF; do
+        while IFS= LC_ALL=C read -r HALF; do
             log_line "NOTE: $HALF is the half of an archive that was cut off - if no other computer is writing it, delete it by hand"
         done < <(find "$DEST/" -maxdepth 1 -type f -name "$(bm_literal "$PREFIX")-[0-9][0-9][0-9][0-9]-*.partial" ! -name "*.pwcheck.*" -mtime +1 2>/dev/null)
     fi
@@ -22463,13 +22463,13 @@ _bm_view_start() {
         L="${S#"${MP%/}"}"; L="${L#/}"
         printf '%s\t%s\t%s\n' "$DS" "$S" "$L" >> "$BM_VIEW_LIST"
         # every dataset mounted inside the folder: snapshotted too (else it'd be an empty folder in the view)
-        while IFS=$'\t' read -r N M T; do
+        while IFS=$'\t' LC_ALL=C read -r N M T; do
             [[ "$T" == yes && "$M" == "$S"/* ]] && printf '%s\t%s\t\n' "$N" "$M" >> "$BM_VIEW_LIST"
         done < <(zfs list -H -r -o name,mountpoint,mounted "$DS" 2>/dev/null)
         # anything ELSE mounted inside: the snapshot laid over the folder would HIDE it (an empty folder — a mirror
         # would delete its copies). Only what's known is let through: its own ZFS datasets, network / cloud mounts
         # (left out of every backup and sync anyway) and the kernel's own; anything else is refused, with the reason.
-        while read -r M T; do
+        while LC_ALL=C read -r M T; do
             M=$(printf '%b' "$M")
             [[ "$M" == "$S"/* ]] || continue
             # (a snapshot someone just looked into: ZFS mounts it by itself for some minutes, in its own hidden folder)
@@ -22488,7 +22488,7 @@ _bm_view_start() {
     sort -u -t $'\t' -k2,2 "$BM_VIEW_LIST" | awk -F'\t' '{ print length($2) "\t" $0 }' | sort -n -k1,1 | cut -f2- > "$BM_VIEW_LIST.s" \
         && mv -f "$BM_VIEW_LIST.s" "$BM_VIEW_LIST"
     # this job's leftovers (a run killed half-way): removed first — its own snapshots only, by their name
-    while IFS= read -r OLD; do
+    while IFS= LC_ALL=C read -r OLD; do
         # (a run of this job that's still going — a manual run next to the timer's — keeps its snapshot: the name
         # ends in its process number)
         kill -0 "${OLD##*-}" 2>/dev/null && continue
@@ -22500,7 +22500,7 @@ _bm_view_start() {
     # one command per pool: every dataset of a pool frozen at the SAME moment (zfs snapshot of several datasets is
     # atomic within a pool; two pools are taken one right after the other — said in the log)
     local P POOLS=()
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         [[ " ${SNAPS[*]} " == *" $N@$BM_VIEW_TAG "* ]] || SNAPS+=("$N@$BM_VIEW_TAG")
     done < "$BM_VIEW_LIST"
     mapfile -t POOLS < <(printf '%s\n' "${SNAPS[@]}" | cut -d/ -f1 | cut -d@ -f1 | sort -u)
@@ -22511,7 +22511,7 @@ _bm_view_start() {
         mapfile -t PS < <(printf '%s\n' "${SNAPS[@]}" | awk -v p="$P" 'index($0, p "/") == 1 || index($0, p "@") == 1')
         C=$(zfs snapshot "${PS[@]}" 2>&1) || {
             BM_VIEW_WHY="zfs snapshot failed: $C"
-            printf '%s\n' "${SNAPS[@]}" | while read -r X; do zfs destroy "$X" 2>/dev/null; done
+            printf '%s\n' "${SNAPS[@]}" | while LC_ALL=C read -r X; do zfs destroy "$X" 2>/dev/null; done
             BM_VIEW_TAG=""; return 1; }
     done
     export BM_VIEW_TAG BM_VIEW_LIST BM_VIEW_STAGE BM_VIEW_NOTE
@@ -22563,7 +22563,7 @@ bm_view_mounts() {   # inside a private mount namespace: every snapshot at its d
     [ -d "${BM_VIEW_STAGE:-}" ] || { echo "The snapshot view has no staging folder - nothing was backed up." >&2; return 97; }
     local N M L NM=0 D
     declare -A SEEN=()
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         # (ZFS won't mount over a folder that isn't empty: the snapshot goes on an empty staging folder, then its part
         # for this folder is laid over the folder with a bind mount — both only in this private view)
         # (two folders of one dataset: its snapshot is mounted once, each folder bound from it)
@@ -22609,7 +22609,7 @@ bm_view_end() {
         BM_VIEW_NS=""
     fi
     local T
-    while IFS=$'\t' read -r N M L; do
+    while IFS=$'\t' LC_ALL=C read -r N M L; do
         zfs list -H -o name "$N@$BM_VIEW_TAG" >/dev/null 2>&1 || continue      # (two folders of one dataset: once)
         for T in 1 2 3 4 5 6; do                 # (the view's mounts are released a moment after it ends)
             zfs destroy "$N@$BM_VIEW_TAG" 2>/dev/null && break
@@ -22777,7 +22777,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     # that must stay reachable (a local repository) → each on root's own skeleton, attached from a handle checked first
     local L P R R2 A fd rc
     local -A FD=() PATH_OF=() COVER=()
-    while IFS= read -r L; do
+    while IFS= LC_ALL=C read -r L; do
         [[ -n "$L" ]] || continue
         P="${L%%::*}"; R="${L#*::}"
         # (in braces: "exec {fd}<… 2>/dev/null" silences this shell for good — and it's the one restic or rsync then runs in:
@@ -22789,7 +22789,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     for R in "${!PATH_OF[@]}"; do for R2 in "${!PATH_OF[@]}"; do
         [[ "$R2" == "$R"/* ]] && { echo "REFUSED: ${PATH_OF[$R2]} is inside ${PATH_OF[$R]} - root can't read it on its own safely (it's read through folders you can change). Remove ${PATH_OF[$R2]} from the job: it's backed up with ${PATH_OF[$R]} anyway. Nothing read."; return 22; }
     done; done
-    while IFS= read -r P; do
+    while IFS= LC_ALL=C read -r P; do
         P="${P#local:}"
         [[ "$P" == /* && -d "$P" ]] || continue
         { exec {fd}<"$P/."; } 2>/dev/null || continue
@@ -22808,7 +22808,7 @@ bm_shield() {   # (in a private view) BM_SHIELD_PAIRS — "path::recorded real p
     for A in "${!COVER[@]}"; do
         mount -t tmpfs -o mode=755,size=1m,nosuid,nodev bm-shield "$A" || { echo "Couldn't shield $A - nothing read"; return 21; }
     done
-    while IFS= read -r R; do
+    while IFS= LC_ALL=C read -r R; do
         [[ -n "$R" ]] || continue
         for A in "${!COVER[@]}"; do
             if [[ "$R" == "$A"/* ]]; then
@@ -25283,7 +25283,7 @@ NOW=$(date +%s)
 # oldest first: name <tab> creation (epoch)
 SNAPS=()
 # only this job's snapshots: "auto-<job>-" followed by exactly a timestamp (so job "web" never touches "web-2")
-while IFS= read -r L; do
+while IFS= LC_ALL=C read -r L; do
     [[ "${{L%%$'\t'*}}" =~ ^"$DS@$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(zfs list -Hp -t snapshot -o name,creation -s creation -d 1 "$DS")
 N=${{#SNAPS[@]}}
@@ -25324,7 +25324,7 @@ fi
 NOW=$(date +%s)
 # names carry the timestamp, so sorting by name = oldest first
 SNAPS=()
-while IFS= read -r L; do
+while IFS= LC_ALL=C read -r L; do
     [[ "$L" =~ ^"$PREFIX"[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}_[0-9]{{6}}$ ]] && SNAPS+=("$L")
 done < <(find . -mindepth 1 -maxdepth 1 -type d -name "${{PREFIX}}*" -printf '%f\\n' | sort)
 N=${{#SNAPS[@]}}
@@ -25524,7 +25524,7 @@ echo "(history protected: the copy on {job['host']} keeps every snapshot — thi
         else:
             keep_there = f"""# keep the newest $KEEP there too (never the one just sent)
 "${{R[@]}}" "zfs list -H -t snapshot -o name -s createtxg -d 1 $DST | grep '@{REP_PREFIX}-' | head -n -$KEEP | \\
-    while read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
+    while LC_ALL=C read -r s; do {rs}zfs destroy \\"\\$s\\"; done" || {{ echo "(couldn't prune on {job['host']})"; bm_outbox "⚠️ Replication {job['name']}: old snapshots stay on {job['host']}" 15105570 "The new snapshot arrived, but old ones there couldn't be removed. They keep using space until that's fixed - see the replication log." || true; }}
 """
         body = f"""# a transfer cut off last time (a network drop): carried on from where it stopped instead of starting over (-s keeps
 # what arrived). Done before this run's snapshot: a resume that fails again ends the run, keeping what arrived (and
@@ -25636,13 +25636,13 @@ SNAP_MADE=""   # it's there now: the base for the next run (and its bookmark, sh
 HOLD={q(REP_PREFIX + '-job-' + job['name'])}
 if zfs hold "$HOLD" "$SRC@$NOW" 2>/dev/null; then   # (its earlier base let go only once this one is held)
     zfs list -H -t snapshot -o name -d 1 "$SRC" | grep "@{REP_PREFIX}-" | grep -vxF "$SRC@$NOW" | \\
-        while read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
+        while LC_ALL=C read -r s; do zfs release "$HOLD" "$s" 2>/dev/null; done
 else
     echo "(couldn't hold $SRC@$NOW for this job — another replication of $SRC could prune it; its bookmark stays)"
 fi
 # keep the newest $KEEP here (never the one just sent); a snapshot another replication still needs (held) stays
 zfs list -H -t snapshot -o name -s createtxg -d 1 "$SRC" | grep "@{REP_PREFIX}-" | head -n -"$KEEP" | \\
-    while read -r s; do
+    while LC_ALL=C read -r s; do
         zfs destroy "$s" 2>/dev/null && continue
         if [ -n "$(zfs holds -H "$s" 2>/dev/null)" ]; then echo "(kept $s: another replication still needs it)"
         else echo "(couldn't remove $s — see: zfs destroy $s)"; fi
@@ -25650,7 +25650,7 @@ zfs list -H -t snapshot -o name -s createtxg -d 1 "$SRC" | grep "@{REP_PREFIX}-"
 # bookmarks are tiny: many more are kept — a replication whose base snapshot went (another job's pruning before
 # holds, a rollback, by hand) carries on from its bookmark instead of sending everything again
 zfs list -H -t bookmark -o name -s creation -d 1 "$SRC" 2>/dev/null | grep "#{REP_PREFIX}-" | head -n -500 | \\
-    while read -r s; do zfs destroy "$s"; done
+    while LC_ALL=C read -r s; do zfs destroy "$s"; done
 {keep_there}"""
     else:
         # (recorded where the folder really is: one swapped for a link later would send something else)
@@ -25731,7 +25731,7 @@ by_age() {{ ls -1 . | grep "^{REP_PREFIX}-" | LC_ALL=C sort | LC_ALL=C awk -v no
 [ -f ./.sent-ok ] && [ -z "$(find ./.sent-ok -mtime -30 2>/dev/null)" ] && rm -f ./.sent-ok
 NEEDED=$(for f in ./.sent-ok ./.sent-ok-*; do [ -f "$f" ] && tail -n 1 "$f"; done)
 by_age | head -n -"$KEEP" | grep -vxF -f <(printf '%s\\n' "$NEEDED") | \\
-    while read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
+    while LC_ALL=C read -r s; do [ -L "./$s" ] || btrfs subvolume delete -c "./$s" >/dev/null; done
 # forget the ones pruned here
 if ls -1 . | grep "^{REP_PREFIX}-" > "$OKLIST.new"; then
     grep -Fxf "$OKLIST.new" "$OKLIST" > "$OKLIST.tmp"; mv -f "$OKLIST.tmp" "$OKLIST"
@@ -25940,7 +25940,7 @@ def remove_replication(job: dict, renamed_to: str = "") -> None:
         # — another replication's runs, or yours, prune them)
         tag, src = shlex.quote(f"{REP_PREFIX}-job-{job['name']}"), shlex.quote(job["source"])
         subprocess.run(["sudo", "-n", "sh", "-c", f"zfs list -H -t snapshot -o name -d 1 {src} | grep '@{REP_PREFIX}-' | "
-                        f"while read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
+                        f"while LC_ALL=C read -r s; do zfs release {tag} \"$s\" 2>/dev/null; done"], capture_output=True)
     if job.get("fs") == "btrfs" and not rep_names_problem(job):   # (its own list of what it sent)
         src = job["source"].rstrip("/")
         for snapdir in (os.path.join(os.path.dirname(src), f".{REP_PREFIX}-{os.path.basename(src)}"),
@@ -26171,7 +26171,7 @@ how_many() {{   # how many files a folder has; nothing said for very many (the w
 had_files() {{ echo "$NOTES.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}
 not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual places for drives, with nothing mounted there
     local T M
-    while read -r T; do
+    while LC_ALL=C read -r T; do
         T=$(printf '%b' "$T"); [[ "$T" == /?* && "${{1%/}}/" == "${{T%/}}/"* ]] || continue
         findmnt -rn -M "$T" >/dev/null 2>&1 || return 0
     done < <(findmnt -srn -o TARGET 2>/dev/null)
@@ -26222,7 +26222,7 @@ else rm -f "$NOTES.skipped"; fi
 # would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
 # mounts stay out — said in the log)
 DEVS=()
-while read -r M T; do
+while LC_ALL=C read -r M T; do
     M=$(printf '%b' "$M")
     case "$T" in ext2|ext3|ext4|xfs|btrfs|zfs|vfat|exfat|ntfs|ntfs3|fuseblk|f2fs|jfs|bcachefs) ;; *) continue ;; esac
     for S in {" ".join(q(x.rstrip("/") or "/") for x in job["sources"])}; do
@@ -28193,7 +28193,7 @@ fstab_out() {   # fstab_out LINE: the line just added goes out again
 }
 fstab_mount() {   # fstab_mount add|later: these lines, now. (later: only looked at) What doesn't work never stays in /etc/fstab, where it could stop the next start
     local how mp line m
-    while read -r how mp line; do
+    while LC_ALL=C read -r how mp line; do
         [ "$how" = "$1" ] || continue
         m=${mp//\\040/ }; m=${m//\\011/$'\t'}; m=${m//\\012/$'\n'}; m=${m//\\134/\\}
         if [ "$DRY" = 1 ]; then asroot mkdir -p "$m"; continue; fi
@@ -28272,7 +28272,7 @@ for who in user root; do
     if [ -n "$OLDHOME" ] && [ "$OLDHOME" != "$HOME" ]; then
         H remap "$CT" || { warn "Couldn't change the old home folder's path in the $who crontab lines: left out."; continue; }
     fi
-    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
+    ADD=$(grep -vE '^\s*(#|$)' "$CT" | while IFS= LC_ALL=C read -r l; do grep -qxF -- "$l" <<<"$CUR" || printf '%s\n' "$l"; done)
     # root's crontab: only backupmanager's own sync lines (marked), and only if you say yes — never anything else
     # an archive brings along
     # (the syncs' lines: after their folders were looked at, in step 6)
@@ -28290,7 +28290,7 @@ if [ -z "$AGAIN" ] && { [ -n "${SKIP_FILES:-}" ] || ! ask "Turn on the timers / 
 fi
 UNITS=""
 [ -n "${SKIP_UNITS:-}" ] || UNITS=$(H units) || die "Couldn't read the list of timers: your files are back, but none was turned on. Run this again."
-[ -z "${SKIP_UNITS:-}" ] && H mountpoints | while read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
+[ -z "${SKIP_UNITS:-}" ] && H mountpoints | while LC_ALL=C read -r mp; do [ -n "$mp" ] && run mkdir -p "$mp"; done
 run systemctl --user daemon-reload 2>/dev/null
 asroot systemctl daemon-reload 2>/dev/null
 ON=0; LATER=(); NEEDAPP=""; declare -A TURNED
@@ -28319,7 +28319,7 @@ fi
 # (a backup or sync job, known to the settings or not: a new empty folder backed up or mirrored before its files are back
 # would push the good copies out)
 is_job() { case "$1" in restic-backup-*|borg-backup-*|kopia-backup-*|tar-backup-*|rclone-sync-*|rclone-sync.*|rclone-copy*|backupmanager-sync-*|backupmanager-backrest-*) return 0 ;; esac; return 1; }
-while IFS=$'\t' read -r unit sys state; do
+while IFS=$'\t' LC_ALL=C read -r unit sys state; do
     [ "$state" = enabled ] || continue
     # (made for another user number: it would deliver to somebody else here, or to nobody)
     case "$unit" in backupmanager-outbox-"$(id -u)".*) ;; backupmanager-outbox-*) OTHERBOX=1; continue ;; esac
@@ -28337,7 +28337,7 @@ step "6. Your jobs: is everything there?"
 JOBS=$(D jobs) || die "Couldn't read your jobs from the saved settings: no backup or sync was turned on. Run this again."
 declare -A PLAN WHATIS UNITS_OF KINDOF NOFD WHY FINE
 KEYS=(); ONJOBS=0
-while IFS=$'\t' read -r key kind name what nd us new; do
+while IFS=$'\t' LC_ALL=C read -r key kind name what nd us new; do
     [ -n "$key" ] || continue
     [ -n "$new" ] || { [ -n "$AGAIN" ] && ! sed -n '3,$p' "$LAST" | grep -qxF -- "$key"; } || KEYS+=("$key")
     KINDOF[$key]=$kind; WHATIS[$key]="$kind '$name': $what"; NOFD[$key]=$nd; UNITS_OF[$key]=$us
@@ -28365,7 +28365,7 @@ off() {   # off KEY UNIT ROOT: written down first, then off
 }
 hold() {
     local k u x
-    while IFS= read -r k; do
+    while IFS= LC_ALL=C read -r k; do
         [ -n "$k" ] && [ -z "${HELDK[$k]:-}" ] || continue
         for u in ${UNITS_OF[$k]:-}; do for x in timer path service; do
             systemctl --user is-enabled --quiet "$u.$x" 2>/dev/null && off "$k" "$u.$x" 0
@@ -28475,7 +28475,7 @@ for key in "${KEYS[@]}"; do
     [ "${PLAN[$key]}" = on ] && [ "$DRY" = 0 ] && {
         if E=$(D marker "$key"); then [ -z "$E" ] || say "$E" | sed 's/^/   /'
         else warn "Couldn't put the .sync marker back for ${WHATIS[$key]}: $E"; fi; }
-    while IFS=$'\t' read -r unit sys state; do
+    while IFS=$'\t' LC_ALL=C read -r unit sys state; do
         [ -n "$unit" ] && [ "$state" = enabled ] || continue
         case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) ;; *) continue ;; esac
         WASON=1
@@ -28521,7 +28521,7 @@ done
 if [ "$DRY" = 1 ]; then :; elif [ ${#STILLOFF[@]} -gt 0 ]; then printf '%s\n' "${STILLOFF[@]}" > "$OFF"; else rm -f "$OFF"; fi
 [ ${#PSYNC[@]} -gt 0 ] && [ "$DRY" = 0 ] && [ -z "${SKIP_FILES:-}" ] && { D pause "${PSYNC[@]}" || warn "Couldn't note the paused syncs in the settings."; }
 to_disk
-ORPHAN=$([ -n "$AGAIN" ] || while IFS=$'\t' read -r unit sys state; do
+ORPHAN=$([ -n "$AGAIN" ] || while IFS=$'\t' LC_ALL=C read -r unit sys state; do
     [ "$state" = enabled ] && is_job "$unit" || continue
     for key in "${KEYS[@]}"; do case " ${UNITS_OF[$key]} " in *" ${unit%.*} "*) continue 2 ;; esac; done; echo "$unit"; done <<<"$MYUNITS")
 say ""
@@ -34168,9 +34168,9 @@ bm_ct_unlock() { exec 206>&-; }
 bm_ct_since() { awk '{ sub(/.*\) /, ""); print $20 }' "/proc/$1/stat" 2>/dev/null; }   # when that process started
 bm_ct_wanted() {   # FILE.resume CLI NAME → another job that's running needs it stopped still: its name
     local x p s how cli c on
-    while IFS= read -r x; do
+    while IFS= LC_ALL=C read -r x; do
         on=""
-        { read -r p s; while read -r how cli c; do [[ "$cli $c" == "$2 $3" ]] && on="$how"; done; } < "$x"
+        { read -r p s; while LC_ALL=C read -r how cli c; do [[ "$cli $c" == "$2 $3" ]] && on="$how"; done; } < "$x"
         [[ "$on" == held || "$on" == stopping ]] && [[ -n "$s" && "$(bm_ct_since "$p")" == "$s" ]] || continue
         x="${x##*/}"; printf '%s' "${x%.held}"; return 0
     done < <(bm_ct_notes "$1" held)
@@ -34183,7 +34183,7 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
     [[ "$(head -n 1 -- "${f%.resume}.held" 2>/dev/null)" == "$$ $(bm_ct_since $$)" ]] && held=$(tail -n +2 -- "${f%.resume}.held")
     rm -f -- "${f%.resume}.held"
     [[ -s "$f" || -n "$held" ]] || return 0
-    while read -r how cli c; do
+    while LC_ALL=C read -r how cli c; do
         # (a container once, however often it's noted: "unpause" from a run that was cut off, "start" from this one)
         out="$cli $c"; [[ "$how" == -c ]] && out="-c $out"
         [[ -n "$c" && "$seen" != *$'\n'"$out"$'\n'* ]] || continue
@@ -34228,7 +34228,7 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
         echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c (the next run tries again)"$'\n'
         keep+="$how $cli $c"$'\n'
     done < <(cat -- "$f" 2>/dev/null)
-    while read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
+    while LC_ALL=C read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
         [[ "$how" == off && "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] || continue
         echo "$(date): WARNING: container $c wasn't running when this began, and was started before it ended"
         bad+="container $c wasn't running when this began, and was started before it ended: its files may have been copied while it wrote them"$'\n'
@@ -34263,8 +34263,8 @@ HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a
         else echo "    FAILED: couldn't $how $c"; echo "no $cli $c" >> "$HELD"; FAIL=1; fi
     else
         # (stopped by another job, or by a run of this one that was cut off: it's started again by the last one that needs it so)
-        while IFS= read -r x; do
-            while read -r h n d; do [[ "$h" != -c && "$n $d" == "$cli $c" ]] && by="$x" back="$h"; done < "$x"
+        while IFS= LC_ALL=C read -r x; do
+            while LC_ALL=C read -r h n d; do [[ "$h" != -c && "$n $d" == "$cli $c" ]] && by="$x" back="$h"; done < "$x"
         done < <(bm_ct_notes "$RESUME" resume; [[ -f "$RESUME" ]] && printf '%s\n' "$RESUME")
         if [[ -n "$by" ]]; then
             by="${by##*/}"
@@ -34623,7 +34623,7 @@ bm_mkdir() {   # made as the owner of the nearest folder above it that exists
 }
 bm_keep() {   # bm_keep DIR PREFIX SUFFIX N: only the newest N dumps stay — this one's only (PREFIX<date>SUFFIX:
     # never another container's db-old-… for db-, never a before-restore safety copy)
-    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
+    bm_in "$1" sh -c 'ls -1t -- "$1/$2"[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]"$3" 2>/dev/null | while IFS= LC_ALL=C read -r f; do n=${f##*/}; n=${n#"$2"}; n=${n%"$3"}; [ "$n" \> "$5" ] || printf "%s\n" "$f"; done | tail -n +"$4" | while IFS= LC_ALL=C read -r f; do rm -f -- "$f"; done' sh "$1" "$2" "$3" "$(( $4 + 1 ))" "$(date +%Y-%m-%d_%H%M%S)"     # (ones dated later than now, from a wrong clock, stay out of the count:
     # they took every place, and each new dump went in the run that made it)
 }"""
 
@@ -34795,7 +34795,7 @@ VM_COMMIT_SH = r"""#!/usr/bin/env bash
 V="virsh -c $1"; vm=$2; rc=0
 L=$($V domblklist "$vm" --details) || { echo "$(date): WARNING: couldn't ask for $vm's disks — it may still run on its backup snapshot (*.bm-backup): see the Virtual machines page"; exit 1; }
 # (Type Device Target Source: the path is the rest of the line — it may have spaces)
-while read -r ty dev t ov; do
+while LC_ALL=C read -r ty dev t ov; do
     [[ "$ty" == file && "$dev" == disk ]] || continue
     case "$ov" in *.bm-backup) ;; *) continue ;; esac
     if out=$($V blockcommit "$vm" "$t" --active --shallow --pivot --wait 2>&1); then
@@ -34887,7 +34887,7 @@ def vm_step_bash(st: dict, root: bool = False) -> list[str]:
               f'    else echo "    FAILED: couldn\'t snapshot {_bash_dq(vm)} (qcow2 / raw file disks only)"; FAIL=1',
               # (a snapshot file left from an earlier run whose clean-up failed: libvirt won't make one over it — named,
               # never deleted from here: the VM no longer uses it, but what's in it isn't known)
-              f"        while read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
+              f"        while LC_ALL=C read -r _ty _dev _t _p; do [[ $_p == *.bm-backup ]] && continue; _f=${{_p##*/}}; [[ $_f == *.* ]] && _f=${{_f%.*}}; _o=${{_p%/*}}/$_f.bm-backup; "
               f"[[ $_ty == file && $_dev == disk && -e \"$_o\" ]] && "
               f"echo \"    a leftover snapshot file is in the way: $_o — {_bash_dq(vm)} doesn't use it (it runs on "
               f"its own disks); move it away, then run again\"; done < <({V} domblklist {q(vm)} --details 2>/dev/null | tail -n +3)",
@@ -37773,7 +37773,7 @@ remember() {{   # remember [told]: without "told", what's new stays unwritten (n
             printf '#%s\\n%s' "${{INFO[$K]:-}}" "${{NOW[$K]}}" > "$F.tmp" && mv -f "$F.tmp" "$F"
         else      # (only a part of it could be read: what it had stays)
             [ -s "$F" ] || printf '#%s\\n' "${{INFO[$K]:-}}" > "$F"
-            while IFS= read -r L; do [ -n "$L" ] && ! grep -qxF -- "$L" "$F" && printf '%s\\n' "$L" >> "$F"; done <<< "${{NOW[$K]}}"
+            while IFS= LC_ALL=C read -r L; do [ -n "$L" ] && ! grep -qxF -- "$L" "$F" && printf '%s\\n' "$L" >> "$F"; done <<< "${{NOW[$K]}}"
         fi
     done
 }}
@@ -37784,7 +37784,7 @@ open_elsewhere() {{   # what's still open on what wasn't checked today, each wit
         K="${{F##*/disk-said-}}"; [ -n "${{PASSED[$K]:-}}" ] && continue
         H=$(head -n 1 "$F"); D="" M="" S=""; [[ "$H" == "#"* ]] && IFS='|' read -r D M S _ <<< "${{H#\\#}}"
         M="${{M:-$D}}"; M="${{M:-disk}}"; S="${{S:-$K}}"
-        while IFS= read -r L; do
+        while IFS= LC_ALL=C read -r L; do
             [[ -z "$L" || "$L" == "#"* ]] && continue
             [[ $'\\n'"${{NOW[$K]:-}}" == *$'\\n'"$L"$'\\n'* ]] && continue      # (named above)
             printf '%s %s\\n' "$K" "${{L//@DISK@/"$M ($S)"}}"
@@ -37875,7 +37875,7 @@ if command -v zpool >/dev/null; then
         mapfile -t BADP < <(grep -q "all pools are healthy" <<< "$Z" || {{ sed -n 's/^ *pool: //p' <<< "$Z" | grep . || echo; }})
         # (each pool that's here and isn't named was checked and is fine; an exported one, or one whose disk is away, isn't on this list)
         PASSED[zfs-pools]=1
-        while IFS= read -r P; do [ -n "$P" ] && PASSED["zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"]=1; done < <(zpool list -H -o name 2>/dev/null)
+        while IFS= LC_ALL=C read -r P; do [ -n "$P" ] && PASSED["zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"]=1; done < <(zpool list -H -o name 2>/dev/null)
         for P in "${{BADP[@]}}"; do
             PK=zfs-pools; T="$Z"
             [ -n "$P" ] && {{ PK="zfs-$(tr -c 'A-Za-z0-9_.-' _ <<< "$P" | sed 's/_$//')"
@@ -37888,7 +37888,7 @@ fi
 if command -v btrfs >/dev/null; then
     # (one line per filesystem — once, even mounted at / and /home — and a mount path with a space in it decoded:
     # findmnt writes it as \x20, which btrfs couldn't open, so that disk was never checked)
-    while read -r mraw FK; do
+    while LC_ALL=C read -r mraw FK; do
         m=$(printf '%b' "$mraw"); FK="btrfs-$(tr -cd 'A-Za-z0-9_.-' <<< "$FK")"; INFO[$FK]="Btrfs filesystem at $m||${{FK#btrfs-}}|$(date +%F)"
         ST=$(btrfs device stats "$m" 2>/dev/null); SRC=$?
         E=$(awk '$2!=0' <<< "$ST" | grep .)
@@ -40602,7 +40602,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             sig="" run="" sumr=0 sumc=0 sumw=0
             # progress = reading (files, network replies) or computing, by ANY of them (a busy parent counts); a hung
             # tool may still WRITE (progress lines, keepalives), so writes don't count
-            while read -r p leaf c; do
+            while LC_ALL=C read -r p leaf c; do
                 io=$(awk '/^rchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null)
                 sent=$(awk '/^wchar:/ { print $2 }' "/proc/$p/io" 2>/dev/null); sumw=$(( sumw + ${sent:-0} ))
                 cpu=$(awk '{ sub(/.*\) /, ""); print $12 + $13 }' "/proc/$p/stat" 2>/dev/null)
@@ -40647,7 +40647,7 @@ WATCHDOG_BASH = r"""bm_watchdog() {   # bm_watchdog LOG_FUNCTION [say-only]
             "$logf" "ERROR: no progress for $min minutes in ${names% } - nothing read or computed (a hung network connection, share or disk?). Stopping that step; the job reports it and the next run starts afresh."
             # (only the stuck working programs — never a parent: it sees its step end and reports it)
             ids=""
-            while read -r p leaf c; do ids+="$p:$(started "$p") "; done <<<"$leaves"
+            while LC_ALL=C read -r p leaf c; do ids+="$p:$(started "$p") "; done <<<"$leaves"
             kill -TERM $(awk '{ print $1 }' <<<"$leaves") 2>/dev/null
             sleep "$tick" & wait $!
             for x in $ids; do   # (only what is still that same process: a number reused meanwhile is never touched)
@@ -41820,7 +41820,7 @@ if [[ "$DISK_PCT" -gt 0 ]]; then
         'NR>1 { p=$1; sub("%","",p); sub(/^ *[^ ]+ /,""); if (p+0 >= t) print $0 " is " p "% full" }')
     TODAY=$(date +%F)
     NEW=""
-    while IFS= read -r line; do
+    while IFS= LC_ALL=C read -r line; do
         [[ -z "$line" ]] && continue
         KEY=$(echo "${line% is *}" | md5sum | cut -c1-12)
         if [[ "$(cat "$STATE_DIR/disk-$KEY" 2>/dev/null)" != "$TODAY" ]]; then   # once a day per disk
@@ -51536,7 +51536,7 @@ def uninstall_script(plan: dict, remove_config: bool, remove_app: bool, app_path
                   '    sudo systemctl disable --now "$u" >/dev/null 2>&1; done']
         for tag, src in plan.get("rep_holds") or []:
             L += [f"sudo zfs list -H -t snapshot -o name -d 1 {q(src)} 2>/dev/null | grep '@{REP_PREFIX}-' | "
-                  f"while read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
+                  f"while LC_ALL=C read -r s; do sudo zfs release {q(tag)} \"$s\" 2>/dev/null; done"]
         L += ["sudo rm -rf " + " ".join(q(f) for f in plan["root_files"] +
                                         [f"/etc/systemd/system/{u}" for u in plan["root_units"]]),
               "sudo systemctl daemon-reload",

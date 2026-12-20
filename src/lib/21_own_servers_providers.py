@@ -213,7 +213,7 @@ how_many() {{   # how many files a folder has; nothing said for very many (the w
 had_files() {{ echo "$NOTES.had-files.$(printf '%s' "$1" | md5sum | cut -c1-12)"; }}
 not_mounted() {{   # FOLDER → the place in /etc/fstab it is on, or the usual places for drives, with nothing mounted there
     local T M
-    while read -r T; do
+    while LC_ALL=C read -r T; do
         T=$(printf '%b' "$T"); [[ "$T" == /?* && "${{1%/}}/" == "${{T%/}}/"* ]] || continue
         findmnt -rn -M "$T" >/dev/null 2>&1 || return 0
     done < <(findmnt -srn -o TARGET 2>/dev/null)
@@ -264,7 +264,7 @@ else rm -f "$NOTES.skipped"; fi
 # would be skipped without a word. Local disks inside them are included, as restic jobs do; network / cloud
 # mounts stay out — said in the log)
 DEVS=()
-while read -r M T; do
+while LC_ALL=C read -r M T; do
     M=$(printf '%b' "$M")
     case "$T" in ext2|ext3|ext4|xfs|btrfs|zfs|vfat|exfat|ntfs|ntfs3|fuseblk|f2fs|jfs|bcachefs) ;; *) continue ;; esac
     for S in {" ".join(q(x.rstrip("/") or "/") for x in job["sources"])}; do

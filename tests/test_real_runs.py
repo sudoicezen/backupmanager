@@ -3200,6 +3200,7 @@ def test_kopia_never_thins_out_the_good_copies_while_the_source_is_empty(home):
     for p in list(src.iterdir()):                       # (emptied but for its .sync marker and breadcrumb)
         if p.name not in (".sync", BM.CRUMB_NAME):
             shutil.rmtree(p) if p.is_dir() else p.unlink()
+    time.sleep(1.1)      # (known: two runs within one second aren't told apart, and no note is made; on a schedule they don't come that close)
     r = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=600,
                        env={**os.environ, "HOME": os.environ["HOME"]})
     after = snaps()

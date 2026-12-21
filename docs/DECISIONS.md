@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A restic copy names one snapshot without the job's tag (decided 2026-12-21)](#a-restic-copy-names-one-snapshot-without-the-jobs-tag-decided-2026-12-21)
 - [The weekly check tells the owner (decided 2026-12-20)](#the-weekly-check-tells-the-owner-decided-2026-12-20)
 - [A backup script answers "can you run?" (2026-12-20)](#a-backup-script-answers-can-you-run-2026-12-20)
 - [What no job covers: stopped containers, and no answer (2026-12-20)](#what-no-job-covers-stopped-containers-and-no-answer-2026-12-20)
@@ -132,6 +133,20 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A restic copy names one snapshot without the job's tag (decided 2026-12-21)
+
+restic 0.20 refuses a `copy` that names a snapshot and also filters by tag ("explicit snapshot ids are given") — and it
+says so only after copying, with exit code 1. A copy destination names the run's own snapshot once its last copy went
+through (2026.12.10.195), with the job's tag beside it. So on restic 0.20 every copy after the first counted as failed:
+a false alert each run, and the next run copied every snapshot again — the ones the destination's retention had
+removed came back. Older restic accepted both.
+
+**Chosen:** the tag only when no snapshot is named (the first copy, or after one that didn't happen); a named snapshot
+is this job's already. Tried on restic 0.16.4 and 0.20.0: the copied snapshot keeps its tag either way.
+Found by GitHub's newest-tools run; this computer's restic (0.16.4) never showed it.
+
+**For people already using it:** settings format 47 — the job files are written again once, after a yes.
 
 ## The weekly check tells the owner (decided 2026-12-20)
 

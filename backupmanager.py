@@ -742,7 +742,9 @@ def excl_text(items) -> str:
 # 30-day hold, and a word when a job has almost stopped moving.
 # Format 45 (2026.12.20.2): a sync's programs aren't told that systemd started the run (rclone 1.60 wrote its log another way then).
 # Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes; a failure alert says what to do next.
-SETTINGS_FORMAT = 46
+# Format 47 (after 2026.12.21.1): a restic copy destination names one snapshot without the job's tag (restic 0.20 refused both
+#   together: every copy after the first was a failure, and the next run copied everything again).
+SETTINGS_FORMAT = 47
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -19693,7 +19695,10 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
         fi
         # (only this run's snapshot once the last copy went through: a copy of everything brought back, every run, the
         # older snapshots this destination's own retention had just removed; after a failed copy, all — to catch up)
-        WHICH=()
+        # (the tag picks this job's snapshots only when no snapshot is named: restic 0.20 refuses both together —
+        # "explicit snapshot ids are given" — after copying, so every copy but the first was a failure, and the next run
+        # copied everything again, the snapshots retention had removed too)
+        WHICH=(--tag "${{REPO_TAGS[0]}}")
         if [[ -n "${{SNAP0:-}}" ]] && (( CP_WAS )); then
             WHICH=("$SNAP0")
         else
@@ -19709,9 +19714,9 @@ for (( i = 0; i < ${{#REPOS[@]}}; i++ )); do
             if [[ "$FROM" == *://*@* ]]; then
                 # an address with a login in it goes in the environment, not on the command line (ps shows arguments)
                 RESTIC_FROM_REPOSITORY="$FROM" restic "${{RL[@]}}" copy --from-password-file "${{PASS_FILES[0]}}" \
-                    --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
+                    "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             else
-                restic "${{RL[@]}}" copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" --tag "${{REPO_TAGS[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
+                restic "${{RL[@]}}" copy --from-repo "$FROM" --from-password-file "${{PASS_FILES[0]}}" "${{WHICH[@]}}" >>"$RUN_LOG" 2>&1
             fi
         )
         CRC=$?; (( CRC == 0 )) && touch "$CPOK"; ( exit "$CRC" )   # (its exit status goes on to BACKUP_RC below)

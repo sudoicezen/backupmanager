@@ -120,7 +120,9 @@ def excl_text(items) -> str:
 # 30-day hold, and a word when a job has almost stopped moving.
 # Format 45 (2026.12.20.2): a sync's programs aren't told that systemd started the run (rclone 1.60 wrote its log another way then).
 # Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes; a failure alert says what to do next.
-SETTINGS_FORMAT = 46
+# Format 47 (after 2026.12.21.1): a restic copy destination names one snapshot without the job's tag (restic 0.20 refused both
+#   together: every copy after the first was a failure, and the next run copied everything again).
+SETTINGS_FORMAT = 47
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

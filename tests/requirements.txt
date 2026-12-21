@@ -10,3 +10,4 @@ pyflakes==4.1.0; python_version >= "3.11"
 pyflakes==4.0.3; python_version < "3.11"     # (4.1 needs Python 3.11+)
 shellcheck-py==0.11.0.1     # (ShellCheck itself, for tests/test_shellcheck.py — no system package needed)
 ruff==0.17.7                # (tests/test_code_rules.py: bug-finding rules only, not style)
+pyyaml==6.0.5        # (tests/test_weekly_check.py reads the GitHub workflow)

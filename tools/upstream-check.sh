@@ -15,6 +15,9 @@ latest_github() {      # owner/repo → its newest release's tag, without a lead
 declare -A REPO=([rclone]=rclone/rclone [restic]=restic/restic [borg]=borgbackup/borg [kopia]=kopia/kopia)
 while read -r NAME VER _; do
     [[ -z "$NAME" || "$NAME" == \#* ]] && continue
+    if [[ -z "${REPO[$NAME]:-}" ]]; then
+        echo "❔ $NAME: this check doesn't know where its releases are (add it to REPO in tools/upstream-check.sh)"; ASK=1; continue
+    fi
     if ! NEW=$(set -o pipefail; latest_github "${REPO[$NAME]}") || [[ -z "$NEW" ]]; then
         echo "❔ $NAME: couldn't ask GitHub"; ASK=1; continue
     fi

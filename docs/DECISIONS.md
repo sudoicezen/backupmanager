@@ -142,6 +142,13 @@ Kopia or Textual is out than `tests/newest-tools.txt` and `tests/requirements.tx
 opens one issue in plain words (or adds to the open one) that names the repository's owner, so GitHub emails them.
 Each line says whether it's urgent (a backup or restore broke) or can wait for the next run.
 
+GitHub turns off a public project's scheduled runs after 60 days without activity (its own docs say so), which a
+pause of months would hit: `keep-the-weekly-run-on` switches the workflow on again every week. Whether that alone resets
+GitHub's count isn't proven; GitHub also emails the owner before it turns it off, and the email says what to press. A
+**practice run** (Actions › tests › Run workflow › practice) sends the email at once, to see that it arrives.
+`tests/test_weekly_check.py` runs the steps as GitHub does (`bash -eo pipefail`): run without `-e`, a newer tool ended the
+version step before it said so, and the tests had passed. `tools/sabotage-weekly.py` breaks the check 22 ways: all caught.
+
 Given up: nothing for users; a few GitHub minutes a week. The screenshots stay push-only. Users still get Textual
 only up to the tested major (`TEXTUAL_SPEC`), so a new major shows up in the email before it can reach anyone.
 

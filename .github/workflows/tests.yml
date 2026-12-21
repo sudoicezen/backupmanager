@@ -3,6 +3,11 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      practice:
+        description: "Practice: send the owner's weekly email now, to see that it arrives"
+        type: boolean
+        default: false
   schedule:
     - cron: "17 5 * * 1"   # weekly: everything again (a runner or distro tool that changed shows up), the newest Textual,
                            # and whether newer tools are out; one issue tells the owner when something needs a look
@@ -121,19 +126,32 @@ jobs:
     timeout-minutes: 10
     outputs:
       said: ${{ steps.look.outputs.said }}
-      newer: ${{ steps.look.outputs.newer }}
     steps:
       - uses: actions/checkout@v5
       - id: look
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set +e; OUT=$(bash tools/upstream-check.sh); RC=$?; echo "$OUT"
-          { echo "said<<EOF"; echo "$OUT"; echo "EOF"; echo "newer=$RC"; } >> "$GITHUB_OUTPUT"
+          OUT=$(bash tools/upstream-check.sh) || true; echo "$OUT"   # (its exit code isn't needed: the lines say it all;
+          # and GitHub runs this with -e: without "|| true" a newer tool would end the step before it says so)
+          { echo "said<<EOF"; echo "$OUT"; echo "EOF"; } >> "$GITHUB_OUTPUT"
+  keep-the-weekly-run-on:
+    # GitHub turns off a public project's scheduled runs after 60 days without activity: each weekly run switches it on
+    # again (whether that alone resets GitHub's count isn't proven; GitHub also emails the owner before it turns it off)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh api -X PUT "repos/$GH_REPO/actions/workflows/tests.yml/enable"
   tell-the-owner:
-    # weekly only: one issue in plain words when a check failed or a newer tool is out (a comment if it's still open)
-    needs: [screens, real-tools, python-versions, newest-textual, upstream]
-    if: always() && github.event_name == 'schedule'
+    # weekly only (or a practice run by hand): one issue in plain words when a check failed or a newer tool is out (a comment if it's still open)
+    needs: [screens, real-tools, python-versions, newest-textual, upstream, keep-the-weekly-run-on]
+    if: always() && (github.event_name == 'schedule' || inputs.practice)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -148,8 +166,9 @@ jobs:
           R_PY: ${{ needs.python-versions.result }}
           R_TX: ${{ needs.newest-textual.result }}
           R_UP: ${{ needs.upstream.result }}
+          R_KEEP: ${{ needs.keep-the-weekly-run-on.result }}
+          PRACTICE: ${{ inputs.practice }}
           SAID: ${{ needs.upstream.outputs.said }}
-          NEWER: ${{ needs.upstream.outputs.newer }}
           OWNER: ${{ github.repository_owner }}   # (named, so GitHub emails them)
         run: |
           BAD=""
@@ -158,7 +177,10 @@ jobs:
           [ "$R_PY" = success ] || BAD="$BAD\n- 🟠 The tests failed on the oldest or newest Python."
           [ "$R_TX" = success ] || BAD="$BAD\n- 🟡 The newest Textual (the screens) broke something. Users don't get it yet: can wait."
           [ "$R_UP" = success ] || BAD="$BAD\n- ⚪ Couldn't ask which tool versions are out. Nothing to do."
-          [ "$NEWER" = 1 ] && BAD="$BAD\n- 🟡 A newer tool is out (below). Test it in the next run: can wait."
+          [ "$R_KEEP" = success ] || [ "$PRACTICE" = true ] || BAD="$BAD\n- ⚪ Couldn't keep the weekly check switched on. If GitHub emails that it was turned off: open Actions, pick tests, press Enable workflow."
+          [ "$PRACTICE" = true ] && BAD="$BAD\n- ⚪ A practice run, started by hand: this email arrived, so the weekly one will too."
+          case "$SAID" in *🆕*) BAD="$BAD\n- 🟡 A newer tool is out (below). Test it in the next run: can wait." ;; esac
+          case "$SAID" in *❔*) BAD="$BAD\n- ⚪ Couldn't ask which versions of some tools are out (below). Nothing to do unless it says so every week." ;; esac
           [ -z "$BAD" ] && { echo "all well"; exit 0; }
           BODY=$(printf "@%s the weekly check found something.\n%b\n\nVersions:\n%s\n\nDetails: %s\n\n🔴 = look soon. 🟠 🟡 = the next run. Your backups keep running either way: they don't need the app." "$OWNER" "$BAD" "$SAID" "$RUN")
           OPEN=$(gh issue list --state open --search "Weekly check in:title" --json number -q '.[0].number')

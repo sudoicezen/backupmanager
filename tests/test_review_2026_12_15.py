@@ -8,7 +8,7 @@ import types
 
 import pytest
 
-from conftest import load_bm, needs_root_owned_system, write_state
+from conftest import load_bm, needs_root_owned_system, on_top, write_state
 
 BM = load_bm()
 ROOT = BM.Path(__file__).resolve().parents[1]
@@ -2375,6 +2375,7 @@ def test_ui_a_forms_own_button_does_its_own_thing(name):
         pressed = []
         app.push_screen(BM.FormModal("Look", [{"kind": "button", "id": name, "label": "Go", "on_press": lambda modal: pressed.append(modal)}]))
         await pilot.pause(0.5)
+        await on_top(app, pilot, BM.FormModal)
         app.screen.query_one(f"#f-{name}").press()
         await pilot.pause(0.3)
         assert pressed == [app.screen]
@@ -2394,6 +2395,7 @@ def test_ui_the_config_backup_is_saved_where_you_browse_to(tmp_path, monkeypatch
         form = app.screen
         form.query_one("#f-browse").press()
         await pilot.pause(0.5)
+        await on_top(app, pilot, BM.FolderBrowserModal)
         assert isinstance(app.screen, BM.FolderBrowserModal)
         app.screen.dismiss(str(tmp_path))
         await pilot.pause(0.3)

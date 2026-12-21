@@ -5,22 +5,11 @@ import re
 
 import pytest
 
-from conftest import ROOT_OWNS_SYSTEM, load_bm
+from conftest import ROOT_OWNS_SYSTEM, load_bm, on_top
 
 BM = load_bm()
 VIEWS = sorted(BM.VIEW_TO_CATEGORY)
 SKIP_BUTTONS = {"btn-quit", "btn-restart"}
-
-
-async def on_top(app, pilot, kind, wait: float = 10) -> None:
-    """Wait until a dialog of that kind is the one showing (a slow CI runner: a key sent before it was there went
-    to the page behind it)."""
-    for _ in range(int(wait / 0.05)):
-        if isinstance(app.screen, kind) and app.screen.is_mounted:
-            await pilot.pause(0.1)
-            return
-        await pilot.pause(0.05)
-    raise AssertionError(f"{kind.__name__} never showed: {app.screen_stack}")
 
 
 async def close_popups(app, pilot) -> None:
@@ -97,6 +86,7 @@ async def test_menu_opens_every_category(bm):
         await close_popups(app, pilot)
         app.action_open_menu()
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.NavMenuModal)
         assert isinstance(app.screen, bm.NavMenuModal)
         await close_popups(app, pilot)
 
@@ -113,6 +103,7 @@ async def test_i_agree_dismisses_cleanly(bm):
         await pilot.pause(0.2)
         app.screen.query_one("#form-ok", bm.Button).press()
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.AgreeModal)
         assert isinstance(app.screen, bm.AgreeModal)
         assert app.screen.query_one("#agree-ok", bm.Button).disabled
         app.screen.query_one("#agree-input", bm.Input).value = "I agree"
@@ -2648,6 +2639,7 @@ async def test_long_row_menu_is_grouped(bm, tmp_path):
         assert "__grp:change" in vals
         app.screen.dismiss("__grp:change")
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal)
         sub = [v for _l, v in app.screen.items]
         print("SETTINGS", [l for l, _v in app.screen.items])
@@ -3798,6 +3790,7 @@ async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
             await pilot.pause(0.4)
             app._open_actions_menu(view)
             await pilot.pause(0.2)
+            await on_top(app, pilot, bm.ActionMenuModal)
             assert isinstance(app.screen, bm.ActionMenuModal)
             vals = [v for _l, v in app.screen.items]
             assert page_wide in vals and row_only not in vals, (view, vals)
@@ -3831,6 +3824,7 @@ async def test_actions_menu_is_page_wide_row_menu_is_the_item(bm):
         app._open_actions_menu("view-btrfs", title="≡ a row", extra=[("📋 Copy this row", "__copyrow__")],
                                table_id="btrfs-fs-table")
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal)
         assert [v for _l, v in app.screen.items] == ["__copyrow__"]
         await close_popups(app, pilot)
@@ -3868,6 +3862,7 @@ async def test_form_browse_with_notes_and_scan_select(bm):
         assert app.screen.query_one("#f-key_file", bm.Input).value == "~/.ssh/other"
         app.screen.query_one("#f-key_file-browse", bm.Button).press()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FolderBrowserModal)
         assert isinstance(app.screen, bm.FolderBrowserModal)
         app.pop_screen()
         app.pop_screen()
@@ -3876,6 +3871,7 @@ async def test_form_browse_with_notes_and_scan_select(bm):
         await pilot.pause(0.2)
         app.screen.query_one("#ns-port-choice", bm.Select).value = bm.CUSTOM_CHOICE
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.NetworkScanModal)
         assert isinstance(app.screen, bm.NetworkScanModal)
         assert not app.screen.query_one("#ns-custom-port-row").has_class("hidden")
 
@@ -3952,6 +3948,7 @@ async def test_changed_files_page_and_add_host(bm):
         assert app.query_one("#fh-table", bm.DataTable).row_count >= 1
         app._fh_settings_form()
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)
         await close_popups(app, pilot)
         app._switch_to_view("view-ssh")
@@ -3959,6 +3956,7 @@ async def test_changed_files_page_and_add_host(bm):
         assert not app.query_one("#btn-ssh-add", bm.Button).display    # lives in ≡ Actions now
         app._handle_ssh_button("btn-ssh-add")                          # what that menu entry does
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal)
         await close_popups(app, pilot)
         app._ssh_add_manual()
@@ -3966,6 +3964,7 @@ async def test_changed_files_page_and_add_host(bm):
         assert app.screen.query_one("#f-key_file-browse", bm.Button)
         app.screen.query_one("#f-key_file-browse", bm.Button).press()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FolderBrowserModal)
         assert isinstance(app.screen, bm.FolderBrowserModal)
         await close_popups(app, pilot)
         app.query_one("#btn-sshtab-view-ssh", bm.Button).press()       # the tab you're on: refreshes, says so
@@ -4333,6 +4332,7 @@ async def test_restic_job_with_picked_destinations_and_marker_prompt(bm, tmp_pat
         m.query_one("#r-name", bm.Input).value = "docs"
         m.query_one("#r-repo-pick", bm.Button).press()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal)               # the place menu
         await close_popups(app, pilot)
         src = tmp_path / "docs"
@@ -5691,6 +5691,7 @@ async def test_sync_form_skip_list(bm, tmp_path):
         area.text += "\n*"
         m.query_one("#save", bm.Button).press()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.SyncJobModal)
         assert isinstance(app.screen, bm.SyncJobModal) and not got           # '*' refused
         area.text = "\n".join(ln for ln in area.text.splitlines() if ln.strip() != "*")
         m.query_one("#save", bm.Button).press()
@@ -5719,6 +5720,7 @@ async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
         n = len(app.state.get("syncs", []))
         app._save_sync_job(dict(res), None)
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal) and len(app.state.get("syncs", [])) == n   # not saved yet
         labels = [l for l, _v in app.screen.items]
         assert any(l.startswith("🔐 Encrypt") for l in labels) and any("I trust gd" in l for l in labels)
@@ -5736,6 +5738,7 @@ async def test_new_cloud_sync_asks_before_saving(bm, tmp_path, monkeypatch):
         labels = [l for l, _v in app.screen.items]
         app.screen.dismiss(str(next(i for i, l in enumerate(labels) if l.startswith("Plain files"))))
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.ActionMenuModal)
         assert isinstance(app.screen, bm.ActionMenuModal) and app.screen.title_text != first and "db" in \
             app.screen.title_text
         await close_popups(app, pilot)
@@ -6504,6 +6507,7 @@ async def test_vm_power_menu(bm, monkeypatch):
         assert any("off — turn on" in l for l in labels) and not any(l.startswith("▶ Start it") for l in labels)
         app._vm_power(vm, "destroy")
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.AgreeModal)
         assert isinstance(app.screen, bm.AgreeModal)                 # (pulling the plug: typed confirmation)
         await close_popups(app, pilot)
         assert not any("destroy" in c for c in ran)
@@ -6524,6 +6528,7 @@ async def test_vm_power_menu(bm, monkeypatch):
         vm["state"] = "running"
         app._vm_power(vm, "shutdown")
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.AgreeModal)
         assert isinstance(app.screen, bm.AgreeModal)
         await close_popups(app, pilot)
 
@@ -6972,6 +6977,7 @@ async def test_zfs_unlock_dialog_with_nested_names(bm, monkeypatch):
         await close_popups(app, pilot)
         app._zfs_unlock()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)
         await close_popups(app, pilot)
         app._doctor_rows = [{"sev": "❌", "job": "ZFS tank/secret", "problem": "x", "fix": "ZFS page › 🔓 Unlock",
@@ -8319,6 +8325,7 @@ async def test_addons_menu_and_their_own_page(bm, monkeypatch):
                 break
         app.action_open_menu()
         await pilot.pause(0.4)
+        await on_top(app, pilot, bm.NavMenuModal)
         assert isinstance(app.screen, bm.NavMenuModal)
         await close_popups(app, pilot)
 
@@ -8570,6 +8577,7 @@ async def test_escape_closes_dialogs_but_never_loses_typing(bm):
         app.screen.query_one("#f-a").value = "typed"
         await pilot.press("escape")                                   # (typed: asks first)
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)
         await pilot.press("escape")
         await pilot.pause(0.2)
@@ -8634,6 +8642,7 @@ async def test_guide_step_esc_asks_before_ending_the_guide(bm):
         await pilot.pause(0.4)
         await pilot.press("escape")
         await pilot.pause(0.2)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)                   # (asked, still there)
         await pilot.press("escape")
         await pilot.pause(0.3)
@@ -9062,6 +9071,7 @@ async def test_immich_setup_form_still_validates(bm, tmp_path):
         await close_popups(app, pilot)
         mod._deploy_form(app, None, None)
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)
         v = {"dir": str(tmp_path / "immich-app"), "upload": str(tmp_path / "lib"), "db": str(tmp_path / "pg"),
              "tz": "UTC", "reach": "local"}

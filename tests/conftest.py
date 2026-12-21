@@ -356,3 +356,16 @@ def pytest_collection_modifyitems(items) -> None:
     if seed:
         import random
         random.Random(seed).shuffle(items)
+
+
+async def on_top(app, pilot, kind, wait: float = 10) -> None:
+    """Wait until a window of that kind is the one showing. Use it instead of a fixed pause before looking at a window (2026-12-21:
+    a fixed pause was too short on GitHub's busy computers, again; folder browsers list their folders in a thread, which
+    no pause notices). Wait until a dialog of that kind is the one showing (a slow CI runner: a key sent before it was there went
+    to the page behind it)."""
+    for _ in range(int(wait / 0.05)):
+        if isinstance(app.screen, kind) and app.screen.is_mounted:
+            await pilot.pause(0.1)
+            return
+        await pilot.pause(0.05)
+    raise AssertionError(f"{kind.__name__} never showed: {app.screen_stack}")

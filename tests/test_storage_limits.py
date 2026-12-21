@@ -3,7 +3,7 @@ left = your limit − what your backups there measure; warned at 3 weeks / 90 % 
 size sensor: repositories and the folders each backup copies, measured again when a day old."""
 import time
 
-from conftest import load_bm
+from conftest import load_bm, on_top
 
 BM = load_bm()
 
@@ -125,6 +125,7 @@ async def test_limit_dialog_and_space_window(bm, monkeypatch, tmp_path):
         app.state.update({k: st[k] for k in ("restic_jobs", "repo_sizes")})
         app._limit_dialog()
         await pilot.pause(0.3)
+        await on_top(app, pilot, bm.FormModal)
         assert isinstance(app.screen, bm.FormModal)
         assert [o[1] for o in app.screen.fields[1]["options"]] == ["b2:my-bucket"]
         app.screen.query_one("#f-limit", bm.Input).value = "2 TB"

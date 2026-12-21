@@ -56,10 +56,38 @@ export PATH="${PATH//"$(dirname "$0")":/}"; exec curl "$@"
 
 
 _stand_ins()
+_HOME_OWN = (".stand-ins", ".run")     # (made fresh by each run: never kept, never brought in)
+
+
+def _messy_home() -> None:
+    """The messy-home run (tools/messy-home.sh): BM_DIRTY_HOME=FOLDER starts every worker's home as a copy of what an
+    earlier whole run left behind (kept with BM_KEEP_HOME), so a test that only passes in a clean home fails at once,
+    instead of in one shuffled order out of many. (2026-12-20: six such tests were found one shuffled run at a time.)"""
+    src = os.environ.get("BM_DIRTY_HOME")
+    if not src:
+        return
+    import shutil
+    homes = sorted(p for p in Path(src).iterdir() if p.is_dir())
+    assert homes, f"BM_DIRTY_HOME={src}: no kept home in it"
+    for h in homes:                    # (every worker's leftovers, one over the other)
+        shutil.copytree(h, _HOME, symlinks=True, dirs_exist_ok=True, ignore_dangling_symlinks=True,
+                        ignore=lambda d, names: [n for n in names if d == str(h) and n in _HOME_OWN])
+
+
+_messy_home()
 
 
 def _remove_test_home() -> None:     # (each run made its own throw-away HOME and left it behind: 1 GB after a while)
     import shutil
+    keep = os.environ.get("BM_KEEP_HOME")
+    if keep:                           # (what this worker's tests left behind, for a messy-home run)
+        to = Path(keep) / os.environ.get("PYTEST_XDIST_WORKER", "main")
+        shutil.rmtree(to, ignore_errors=True)
+        try:
+            shutil.copytree(_HOME, to, symlinks=True, ignore=shutil.ignore_patterns(*_HOME_OWN),
+                            ignore_dangling_symlinks=True)
+        except (OSError, shutil.Error) as e:      # (a socket or unreadable file: what could be copied stays)
+            print(f"BM_KEEP_HOME: not all of the home was kept: {e}"[:300], file=sys.stderr)
     shutil.rmtree(_HOME, ignore_errors=True)
 
 

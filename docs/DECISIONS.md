@@ -182,6 +182,11 @@ seconds for a sign of life; now twelve.
 
 ## Three checks on the work itself (decided 2026-12-20)
 
+*Added the same day:* a fourth, **the messy-home run** (`tools/messy-home.sh`). The tests of one worker share a home folder, and six
+tests were found, one shuffled order at a time, that only passed because an earlier test hadn't left something there. Now a whole
+run keeps what each home ends with (`BM_KEEP_HOME`), and the next starts every home from that (`BM_DIRTY_HOME`). Its own tests
+(`tests/test_messy_home.py`) were checked by breaking it six ways; the one that went unnoticed got a test.
+
 The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
 nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for tools and rules, not intentions. Agreed before any new feature:
 

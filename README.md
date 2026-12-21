@@ -350,6 +350,9 @@ What I asked for above all:
 The result is a pretty decent piece of software. If it saves you from losing something that matters, it has done its
 job.
 
+Which ideas were mine, which were Claude's, what Claude got wrong, and how that changed the tests:
+[AI transparency](docs/AI-TRANSPARENCY.md).
+
 ## Changelog
 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).

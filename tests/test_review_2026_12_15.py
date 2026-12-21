@@ -1704,7 +1704,10 @@ def test_ui_emptied_side_needs_i_agree(monkeypatch):
 
     async def check(app, pilot):
         ran = []
-        app.run_worker = lambda *a, **k: ran.append(a)
+        # (the home page's every-3-seconds tick starts a worker of its own: on a slow computer it came during the pauses
+        # below and was counted as the sync starting — only other workers count)
+        app.run_worker = lambda *a, **k: None if "_home_running_tick" in getattr(a[0] if a else None, "__qualname__", "") \
+            else ran.append(a)
         app._sync_emptied_apply(job)
         await pilot.pause(0.4)
         m = app.screen

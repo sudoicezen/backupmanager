@@ -1256,11 +1256,14 @@ async def test_first_backup_guide_walks_to_a_job(bm, monkeypatch, tmp_path):
     monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
     real_which = bm.shutil.which
     monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: real_which(n, *a, **k) or f"/usr/bin/{n}")
+    # (its own world: a my-files.pass or job an earlier test left in the shared home made the guide pick my-files-2)
+    monkeypatch.setattr(bm, "RESTIC_SECRETS_DIR", tmp_path / "secrets")
     dest = tmp_path / "backup-disk"
     app = bm.BackupManagerApp()
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         await close_popups(app, pilot)
+        app.state["restic_jobs"], app.state["backup_jobs"] = [], []
         app._firstrun_guide()
         await pilot.pause(0.4)
         await _fb_step(app, pilot, press="#f-fb-learn")              # ❓ Explain opens the explanation…

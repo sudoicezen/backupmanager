@@ -56,6 +56,9 @@ def main() -> int:
     app = hashlib.sha256((REPO / "backupmanager.py").read_bytes()).hexdigest()[:16]
     todo = breaks_of(lines, int(first or 1), int(last or len(lines)))
     random.Random(a.seed).shuffle(todo)
+    if not todo[:a.max]:        # (a run that breaks nothing proves nothing: no line for before-push.sh then)
+        print("nothing in those lines could be broken: choose others")
+        return 2
     py = os.environ.get("PY") or sys.executable
     with tempfile.TemporaryDirectory(prefix="bm-sabotage-") as t:
         tree = Path(t) / "tree"

@@ -186,6 +186,9 @@ seconds for a sign of life; now twelve.
 tests were found, one shuffled order at a time, that only passed because an earlier test hadn't left something there. Now a whole
 run keeps what each home ends with (`BM_KEEP_HOME`), and the next starts every home from that (`BM_DIRTY_HOME`). Its own tests
 (`tests/test_messy_home.py`) were checked by breaking it six ways; the one that went unnoticed got a test.
+The checks themselves got tests too (`tests/test_check_tools.py`, 21): that found three holes, now closed. The shuffle said "checked"
+after a run narrowed by a marker or `--ignore` (now only arguments known not to choose tests are allowed), sabotage said
+"checked" after breaking nothing, and the push check didn't ask for the messy-home run. Each test was proven to fail on the old tool.
 
 The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
 nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for tools and rules, not intentions. Agreed before any new feature:

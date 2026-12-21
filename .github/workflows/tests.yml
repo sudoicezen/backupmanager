@@ -4,10 +4,10 @@ on:
   pull_request:
   workflow_dispatch:
   schedule:
-    - cron: "17 5 * * 1"   # weekly: the newest Textual (users get updates up to the tested major only)
+    - cron: "17 5 * * 1"   # weekly: everything again (a runner or distro tool that changed shows up), the newest Textual,
+                           # and whether newer tools are out; one issue tells the owner when something needs a look
 jobs:
   screens:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -34,7 +34,6 @@ jobs:
   real-tools:
     # the generated job scripts RUN for real — every engine backs up, restores and is compared (tests/test_real_runs.py)
     # — and the root checks on throw-away file-backed ZFS pools and Btrfs filesystems (tools/root-checks.sh)
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -62,7 +61,6 @@ jobs:
         run: bash tools/immich-check.sh
   python-versions:
     # the oldest and newest Python the app supports (3.10 is the minimum; distros ship 3.10 to 3.14)
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
@@ -96,7 +94,7 @@ jobs:
   screenshots:
     # 🎬 the demo mode's screenshots, refreshed on every push to main (kept on the 'screenshots' branch)
     needs: screens
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -116,3 +114,53 @@ jobs:
           git add -A
           git -c user.name=github-actions -c user.email=actions@users.noreply.github.com commit -q -m "Demo screenshots for ${GITHUB_SHA::7}"
           git push -q -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" screenshots
+  upstream:
+    # weekly (and by hand): is a newer rclone, restic, Borg, Kopia or Textual out than the tests use? (only looks)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      said: ${{ steps.look.outputs.said }}
+      newer: ${{ steps.look.outputs.newer }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: look
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e; OUT=$(bash tools/upstream-check.sh); RC=$?; echo "$OUT"
+          { echo "said<<EOF"; echo "$OUT"; echo "EOF"; echo "newer=$RC"; } >> "$GITHUB_OUTPUT"
+  tell-the-owner:
+    # weekly only: one issue in plain words when a check failed or a newer tool is out (a comment if it's still open)
+    needs: [screens, real-tools, python-versions, newest-textual, upstream]
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          R_SCREENS: ${{ needs.screens.result }}
+          R_TOOLS: ${{ needs.real-tools.result }}
+          R_PY: ${{ needs.python-versions.result }}
+          R_TX: ${{ needs.newest-textual.result }}
+          R_UP: ${{ needs.upstream.result }}
+          SAID: ${{ needs.upstream.outputs.said }}
+          NEWER: ${{ needs.upstream.outputs.newer }}
+          OWNER: ${{ github.repository_owner }}   # (named, so GitHub emails them)
+        run: |
+          BAD=""
+          [ "$R_SCREENS" = success ] || BAD="$BAD\n- 🔴 The app's own tests failed. Urgent if it's a backup or restore test."
+          [ "$R_TOOLS" = success ] || BAD="$BAD\n- 🔴 A backup made with the real tools didn't come back right. Urgent."
+          [ "$R_PY" = success ] || BAD="$BAD\n- 🟠 The tests failed on the oldest or newest Python."
+          [ "$R_TX" = success ] || BAD="$BAD\n- 🟡 The newest Textual (the screens) broke something. Users don't get it yet: can wait."
+          [ "$R_UP" = success ] || BAD="$BAD\n- ⚪ Couldn't ask which tool versions are out. Nothing to do."
+          [ "$NEWER" = 1 ] && BAD="$BAD\n- 🟡 A newer tool is out (below). Test it in the next run: can wait."
+          [ -z "$BAD" ] && { echo "all well"; exit 0; }
+          BODY=$(printf "@%s the weekly check found something.\n%b\n\nVersions:\n%s\n\nDetails: %s\n\n🔴 = look soon. 🟠 🟡 = the next run. Your backups keep running either way: they don't need the app." "$OWNER" "$BAD" "$SAID" "$RUN")
+          OPEN=$(gh issue list --state open --search "Weekly check in:title" --json number -q '.[0].number')
+          if [ -n "$OPEN" ]; then gh issue comment "$OPEN" --body "$BODY"
+          else gh issue create --title "Weekly check: something needs a look" --body "$BODY"; fi

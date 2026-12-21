@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The weekly check tells the owner (decided 2026-12-20)](#the-weekly-check-tells-the-owner-decided-2026-12-20)
 - [A backup script answers "can you run?" (2026-12-20)](#a-backup-script-answers-can-you-run-2026-12-20)
 - [What no job covers: stopped containers, and no answer (2026-12-20)](#what-no-job-covers-stopped-containers-and-no-answer-2026-12-20)
 - ["Does Backrest still run these?" is asked once (2026-12-20)](#does-backrest-still-run-these-is-asked-once-2026-12-20)
@@ -131,6 +132,18 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The weekly check tells the owner (decided 2026-12-20)
+
+The project is looked after in runs with months between them. Until now the weekly GitHub run only tried the newest
+Textual, and a failure there told nobody. Now, every Monday, everything runs again (the app's tests, the real tools,
+the oldest and newest Python, the newest Textual), `tools/upstream-check.sh` looks whether a newer rclone, restic, Borg,
+Kopia or Textual is out than `tests/newest-tools.txt` and `tests/requirements.txt` name, and the `tell-the-owner` job
+opens one issue in plain words (or adds to the open one) that names the repository's owner, so GitHub emails them.
+Each line says whether it's urgent (a backup or restore broke) or can wait for the next run.
+
+Given up: nothing for users; a few GitHub minutes a week. The screenshots stay push-only. Users still get Textual
+only up to the tested major (`TEXTUAL_SPEC`), so a new major shows up in the email before it can reach anyone.
 
 ## A backup script answers "can you run?" (2026-12-20)
 

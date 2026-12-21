@@ -189,6 +189,15 @@ run keeps what each home ends with (`BM_KEEP_HOME`), and the next starts every h
 The checks themselves got tests too (`tests/test_check_tools.py`, 21): that found three holes, now closed. The shuffle said "checked"
 after a run narrowed by a marker or `--ignore` (now only arguments known not to choose tests are allowed), sabotage said
 "checked" after breaking nothing, and the push check didn't ask for the messy-home run. Each test was proven to fail on the old tool.
+*2026-12-21:* the first messy-home run had 113 failures, and most were the check's own. Behind the wall, `/tmp` starts empty, so the
+temp folders got the very names the earlier run's had, and the kept settings "knew" them: 34 of 35 in three files went away with
+fresh names. The script now gives each run a temp folder of its own (`--basetemp`). It also said "checked" after a narrowed run. The
+shuffle's rule for that is now one file both use (`tools/whole-run.sh`). Saving a home at exit lost a worker's whole home when a
+test left a thread running, so it's saved when the session ends. Two homes holding the same link crashed the start. Each has a test that
+failed on the old tool. What was left, 11 tests, were all faults of the tests: the app did the safe thing each time (it won't
+trust a storage that isn't the one recorded, won't overwrite a password file, counts repeated alerts). Two of them were the same
+cause in many tests, so they're fixed once in `tests/conftest.py`: records of a remote's `.sync` marker and the alert memory per job
+name are cleared before and after every test.
 
 The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
 nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for tools and rules, not intentions. Agreed before any new feature:

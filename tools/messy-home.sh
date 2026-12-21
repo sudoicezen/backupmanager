@@ -8,8 +8,12 @@
 DIR="${1:?which folder holds the kept homes?}"; shift
 if ! compgen -G "$DIR/*/" > /dev/null; then echo "messy-home: no kept home in $DIR" >&2; exit 2; fi
 PY="${PY:-python3}"
+. "$(dirname "$0")/whole-run.sh" || exit 2   # (whole: the arguments leave no test out)
 APP=$(sha256sum ../backupmanager.py | cut -c1-16)
-BM_DIRTY_HOME="$DIR" "$PY" -m pytest -q -p no:cacheprovider --timeout=600 -rf "$@"
+# a temp folder of its own: behind the wall /tmp starts empty, so the run's temp folders got the very names the earlier run's had, and
+# the kept settings "knew" them (34 of 35 failures in three files, 2026-12-21). A normal run never meets a temp folder twice.
+BASE=$(mktemp -u -d "${TMPDIR:-/tmp}/messy-XXXXXXXX")
+BM_DIRTY_HOME="$DIR" "$PY" -m pytest -q -p no:cacheprovider --timeout=600 "$@" -rfE --basetemp="$BASE"
 RC=$?
-if [ "$RC" = 0 ]; then echo "checked app $APP: messy"; fi
+if [ "$RC" = 0 ] && whole "$@"; then echo "checked app $APP: messy"; fi
 exit "$RC"

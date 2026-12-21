@@ -1352,6 +1352,7 @@ async def test_first_backup_guide_review_fixes(bm, monkeypatch, tmp_path):
     real_which = bm.shutil.which
     monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: None if n == "kopia" else
                         (real_which(n, *a, **k) or f"/usr/bin/{n}"))
+    monkeypatch.setattr(bm, "RESTIC_SECRETS_DIR", tmp_path / "secrets")   # (passwords an earlier test left: other names)
     bm.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
     kept = bm.RESTIC_SECRETS_DIR / "my-files.pass"
     kept.write_text("the-only-key-to-an-old-backup\n")
@@ -1359,6 +1360,7 @@ async def test_first_backup_guide_review_fixes(bm, monkeypatch, tmp_path):
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         await close_popups(app, pilot)
+        app.state["restic_jobs"], app.state["backup_jobs"] = [], []
         app._firstrun_guide()
         await pilot.pause(0.4)
         await _fb_step(app, pilot, {"engine": "tar"})                 # 1. tar (turns its plugin on)
@@ -1971,6 +1973,8 @@ def test_repository_busy_detection(tmp_path):
     assert BM.repos_of_command(st, ["restic", "-r", "b2:bucket/docs", "check"]) == {"b2:bucket/docs"}
     # a check started from another window is running on that repository
     d = BM.TASKS_DIR / "20261206-000000-abcdef"
+    import shutil
+    shutil.rmtree(d, ignore_errors=True)     # (an earlier run's copy holds the "ended" mark this test writes below)
     d.mkdir(parents=True, exist_ok=True)
     (d / "meta.json").write_text(json.dumps({"title": "🩺 Checking docs", "start": 1, "repos": ["/tmp/repo-docs"]}))
     (d / "pid").write_text(str(os.getpid()))
@@ -1980,6 +1984,7 @@ def test_repository_busy_detection(tmp_path):
     assert "Checking docs" in BM.busy_text(busy)
     (d / "rc").write_text("0")
     assert BM.repo_activity(st, {"/tmp/repo-docs"}) == []
+    shutil.rmtree(d)
 
 
 def test_stop_busy_kills_a_stuck_process():
@@ -2779,6 +2784,10 @@ def test_merge_keeps_the_timer_on_if_any_was_on():
 def test_rename_keeps_the_history(tmp_path):
     import subprocess
     BM.RESTIC_SECRETS_DIR.mkdir(parents=True, exist_ok=True)
+    # (an earlier run's newname.pass is never replaced — the old one is then kept: rightly. This test's own names start clean
+    # and are gone after it; its folder can't be another: the app moves only password files in its own settings folder)
+    for n in ("oldname.pass", "newname.pass"):
+        (BM.RESTIC_SECRETS_DIR / n).unlink(missing_ok=True)
     pw = BM.RESTIC_SECRETS_DIR / "oldname.pass"
     pw.write_text("x\n")
     job = {"name": "oldname", "source": str(tmp_path), "sources": [str(tmp_path)], "repo": str(tmp_path / "repo"),
@@ -2797,6 +2806,7 @@ def test_rename_keeps_the_history(tmp_path):
     assert (BM.RESTIC_LOGS_DIR / "newname-2026-12-01_02-00-00.log").exists()
     assert "restic:newname" in st["repo_sizes"] and notes
     assert BM.job_tag(job) == "oldname"
+    BM.Path(job["password_file"]).unlink()
 
 
 def test_uptime_addon_missing_is_never_silent(monkeypatch, tmp_path):
@@ -2825,6 +2835,7 @@ def test_uptime_addon_missing_is_never_silent(monkeypatch, tmp_path):
     # the status page's service: exits 0 (Restart=on-failure would retry every 15 s for ever), no outbox turn
     assert BM.watch_module_missing({}, "the status web page", outbox=False) == 0 and len(delivered) == 4
     # the Doctor says it too while monitors are on
+    monkeypatch.setattr(BM, "MODULES_DIR", tmp_path / "no-add-ons")       # (an add-on an earlier test installed: not here)
     rows = [r for r in BM.doctor_checks({"monitors": [{"id": "a", "type": "tcp", "name": "n", "target": "x:1"}]})
             if r["job"] == "Uptime monitor"]
     assert rows and rows[0]["sev"] == "❌"
@@ -7676,6 +7687,8 @@ def test_kopia_connection_follows_its_repository_and_vm_snapshot_pieces():
     job = {"name": "kj", "repo": "/srv/kopia/a"}
     kd = BM.CONFIG_DIR / "kopia"
     kd.mkdir(parents=True, exist_ok=True)
+    for f in kd.glob("kj*.config"):          # (an earlier run's connection files for this job name: this test makes its own)
+        f.unlink()
     legacy = kd / "kj.config"
     legacy.write_text('{"storage": {"type": "filesystem", "config": {"path": "/srv/kopia/other"}}}')
     a = BM.kopia_config_path(job, "/srv/kopia/a")
@@ -7980,6 +7993,7 @@ async def test_first_backup_guide_preset_from_a_plugin(bm, monkeypatch, tmp_path
     before each backup (a database dump) are written with it."""
     monkeypatch.setattr(bm.socket, "gethostname", lambda: "homeserver")
     monkeypatch.setattr(bm.shutil, "which", lambda n, *a, **k: f"/usr/bin/{n}")
+    monkeypatch.setattr(bm, "RESTIC_SECRETS_DIR", tmp_path / "secrets")   # (an earlier immich.pass: the job became immich-2)
     src = tmp_path / "photos"
     src.mkdir()
     preset = {"title": "Immich", "name": "immich", "sources": [str(src)], "note": "photos and their database",
@@ -7989,6 +8003,7 @@ async def test_first_backup_guide_preset_from_a_plugin(bm, monkeypatch, tmp_path
     async with app.run_test(size=(180, 55)) as pilot:
         await pilot.pause(0.3)
         await close_popups(app, pilot)
+        app.state["restic_jobs"], app.state["backup_jobs"] = [], []
         app._firstrun_guide(preset=preset)
         await pilot.pause(0.4)
         assert "Step 3" in app.screen.fields[0]["value"] and "Immich" in str(app.screen.fields)

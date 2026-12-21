@@ -647,6 +647,7 @@ def test_the_breadcrumb_is_on_the_drive_before_the_note_about_it(box, disks, mon
     did, fsync = [], os.fsync
     monkeypatch.setattr(BM.os, "fsync", lambda fd: (did.append((os.readlink(f"/proc/self/fd/{fd}"), (BM.CRUMB_STATE_DIR / "r9order.seen").exists())), fsync(fd)))
     other = folder(tmp / "other")
+    (BM.CRUMB_STATE_DIR / "r9order.seen").unlink(missing_ok=True)       # (an earlier run's record of this job name: not this one's)
     assert BM.crumb_write(str(other), "r9order", "source", ["x"])
     assert [(os.path.basename(p).replace(".tmp", ""), s) for p, s in did] == [(BM.CRUMB_NAME, False), ("other", False)]
 

@@ -132,6 +132,7 @@ def _shuffle(tmp_path, *args, rc=0, files=("test_a.py", "test_b.py")):
     (tmp_path / "tools").mkdir(parents=True, exist_ok=True)
     (tmp_path / "tests").mkdir(exist_ok=True)
     shutil.copy(ROOT / "tools" / "shuffle-tests.sh", tmp_path / "tools")
+    shutil.copy(ROOT / "tools" / "whole-run.sh", tmp_path / "tools")
     (tmp_path / "backupmanager.py").write_text("app\n")
     for f in files:
         (tmp_path / "tests" / f).write_text("")
@@ -186,6 +187,43 @@ def test_the_order_hook_really_shuffles(monkeypatch):
     assert order(None) == list(range(60))
     assert order("355") != list(range(60)) and sorted(order("355")) == list(range(60))
     assert order("355") == order("355") and order("355") != order("356")
+
+
+def _messy(tmp_path, *args, rc=0):
+    """Runs a copy of messy-home.sh from tests/ (as the wall does) with a stand-in python that records how it was called."""
+    (tmp_path / "tools").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    (tmp_path / "kept" / "gw0").mkdir(parents=True, exist_ok=True)
+    for t in ("messy-home.sh", "whole-run.sh"):
+        shutil.copy(ROOT / "tools" / t, tmp_path / "tools")
+    (tmp_path / "backupmanager.py").write_text("app\n")
+    py = tmp_path / "py"
+    py.write_text(f'#!/bin/bash\necho "BM_DIRTY_HOME=${{BM_DIRTY_HOME:-}} $*" >> "{tmp_path}/calls"\necho "3 passed"\nexit {rc}\n')
+    py.chmod(0o755)
+    p = _sh(["bash", "../tools/messy-home.sh", str(tmp_path / "kept"), *args], tmp_path / "tests",
+            env={"PATH": os.environ["PATH"], "PY": str(py), "TMPDIR": str(tmp_path)})
+    calls = (tmp_path / "calls").read_text().splitlines() if (tmp_path / "calls").exists() else []
+    return p.returncode, p.stdout, calls
+
+
+def test_messy_a_whole_run_says_checked_and_uses_temp_folders_of_its_own(tmp_path):
+    names = set()
+    for i in range(2):
+        rc, out, calls = _messy(tmp_path / str(i), "-n", "3")
+        assert rc == 0 and STAMP.replace(": shuffle", ": messy") in out.splitlines(), out
+        assert calls[0].startswith(f"BM_DIRTY_HOME={tmp_path / str(i) / 'kept'} "), calls
+        base = [a for a in calls[0].split() if a.startswith("--basetemp=")]
+        assert len(base) == 1 and not Path(base[0][11:]).exists(), calls     # (new each time: pytest empties it)
+        names.add(Path(base[0][11:]).name)
+    assert len(names) == 2                                                    # (never the names of an earlier run)
+
+
+def test_messy_a_choice_of_tests_or_a_failed_run_never_says_checked(tmp_path):
+    for i, args in enumerate([("-k", "sync"), ("test_a.py",), ("--lf",), ("-m", "slow")]):
+        rc, out, _ = _messy(tmp_path / str(i), *args)
+        assert rc == 0 and "checked app" not in out, (args, out)
+    rc, out, _ = _messy(tmp_path / "bad", rc=1)
+    assert rc == 1 and "checked app" not in out
 
 
 # --- tools/sabotage.py ------------------------------------------------------------------------------------------

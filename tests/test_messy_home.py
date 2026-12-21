@@ -26,12 +26,18 @@ def test_its_own_stand_ins_are_fresh():
 '''
 
 
-def _run(tmp_path, name: str, code: str, **env) -> subprocess.CompletedProcess:
+STUCK = '''import threading, time
+def test_leaves_a_thread_running():
+    threading.Thread(target=time.sleep, args=(120,)).start()
+'''
+
+
+def _run(tmp_path, name: str, code: str, *more, **env) -> subprocess.CompletedProcess:
     (tmp_path / name).write_text(code)
     e = {k: v for k, v in os.environ.items() if k not in ("BM_KEEP_HOME", "BM_DIRTY_HOME", "PYTEST_XDIST_WORKER", "HOME")}
     e |= {"PYTHONPATH": str(TESTS), "HOME": str(tmp_path / "outer-home")} | env
     return subprocess.run([sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "-p", "conftest", "-p", "no:randomly",
-                           "--rootdir", str(tmp_path), str(tmp_path / name)], cwd=tmp_path, env=e,
+                           "--rootdir", str(tmp_path), *more, str(tmp_path / name)], cwd=tmp_path, env=e,
                           capture_output=True, text=True, timeout=600)
 
 
@@ -62,3 +68,23 @@ def test_a_kept_homes_own_stand_ins_never_replace_the_runs(tmp_path):
     (kept / ".stand-ins" / "sudo").write_text("#!/bin/sh\nexec /usr/bin/sudo \"$@\"\n")
     r = _run(tmp_path, "test_two.py", NEEDS_CLEAN, BM_DIRTY_HOME=str(tmp_path / "kept"))
     assert r.returncode == 0, r.stdout[-2000:]          # (its own fresh stand-ins: "disabled in tests")
+
+
+def test_a_worker_left_waiting_on_a_thread_still_keeps_its_home(tmp_path):
+    kept = tmp_path / "kept"
+    r = _run(tmp_path, "test_stuck.py", STUCK, "-n", "1", BM_KEEP_HOME=str(kept))
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    assert (kept / "gw0").is_dir(), sorted(p.name for p in kept.iterdir()) if kept.exists() else "nothing kept"
+    assert "sleep" in (kept / "gw0.threads").read_text()                    # (and the thread that held it is named)
+
+
+def test_two_kept_homes_with_the_same_link_both_go_in(tmp_path):
+    for w, to in (("gw0", "first"), ("gw1", "second")):        # (kopia's cli-logs/latest.log is in every worker's home)
+        (tmp_path / "kept" / w / "logs").mkdir(parents=True)
+        os.symlink(to, tmp_path / "kept" / w / "logs" / "latest.log")
+    r = _run(tmp_path, "test_link.py", '''import os
+from pathlib import Path
+def test_the_later_link_won():
+    assert os.readlink(Path(os.environ["HOME"]) / "logs" / "latest.log") == "second"
+''', BM_DIRTY_HOME=str(tmp_path / "kept"))
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]

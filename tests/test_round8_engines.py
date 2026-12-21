@@ -1,6 +1,7 @@
 """Round 8, the Borg, Kopia and tar jobs and the restore drills: each thing run for real (the generated scripts, the
 drills, the form's checks) in a throw-away folder."""
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -174,7 +175,8 @@ def test_tar_list_of_own_archives_survives_a_full_disk(world):
     for _ in range(2):
         run(j)
         time.sleep(1.1)
-    ml = next(p for p in BM.backup_logs_dir("tar").glob(".r8full.made.*") if not p.name.endswith((".said", ".partial")))
+    # (this job's own list: an earlier run's may be in the home too)
+    ml = BM.backup_logs_dir("tar") / f".r8full.made.{hashlib.md5(str(dest).encode()).hexdigest()[:12]}"
     assert len(ml.read_text().split()) == 2
     # (a list that can't be written: its ".new" is the device that's always full)
     new = Path(str(ml) + ".new")
@@ -191,6 +193,7 @@ def test_tar_list_of_own_archives_survives_a_full_disk(world):
     time.sleep(1.1)
     out = run(j)
     assert "couldn't be added to this computer's list" in out and "with warnings" in out
+    ml.rmdir()                         # (not left in the worker's home for the next test)
 
 
 def test_a_tar_run_cut_off_at_its_last_step_is_still_cleaned_up(world):

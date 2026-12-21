@@ -70,17 +70,28 @@ def _messy_home() -> None:
     homes = sorted(p for p in Path(src).iterdir() if p.is_dir())
     assert homes, f"BM_DIRTY_HOME={src}: no kept home in it"
     for h in homes:                    # (every worker's leftovers, one over the other)
-        shutil.copytree(h, _HOME, symlinks=True, dirs_exist_ok=True, ignore_dangling_symlinks=True,
-                        ignore=lambda d, names: [n for n in names if d == str(h) and n in _HOME_OWN])
+        try:
+            shutil.copytree(h, _HOME, symlinks=True, dirs_exist_ok=True, ignore_dangling_symlinks=True,
+                            ignore=lambda d, names: [n for n in names if d == str(h) and n in _HOME_OWN])
+        except shutil.Error as e:      # (a link both homes have, like kopia's latest.log: the later one wins)
+            for a, b, why in e.args[0]:
+                if not (os.path.islink(a) and "File exists" in why):
+                    raise
+                os.unlink(b)
+                os.symlink(os.readlink(a), b)
 
 
 _messy_home()
 
 
-def _remove_test_home() -> None:     # (each run made its own throw-away HOME and left it behind: 1 GB after a while)
+_KEPT = []
+
+
+def _keep_test_home() -> None:
     import shutil
     keep = os.environ.get("BM_KEEP_HOME")
-    if keep:                           # (what this worker's tests left behind, for a messy-home run)
+    if keep and not _KEPT:             # (what this worker's tests left behind, for a messy-home run)
+        _KEPT.append(1)
         to = Path(keep) / os.environ.get("PYTEST_XDIST_WORKER", "main")
         shutil.rmtree(to, ignore_errors=True)
         try:
@@ -88,6 +99,22 @@ def _remove_test_home() -> None:     # (each run made its own throw-away HOME an
                             ignore_dangling_symlinks=True)
         except (OSError, shutil.Error) as e:      # (a socket or unreadable file: what could be copied stays)
             print(f"BM_KEEP_HOME: not all of the home was kept: {e}"[:300], file=sys.stderr)
+        import threading                   # (threads still running then hold the worker at exit: name them)
+        left = [f"{t.name} {getattr(t, '_target', None)!r}" for t in threading.enumerate()
+                if t.is_alive() and not t.daemon and t is not threading.main_thread()]
+        if left:
+            Path(f"{to}.threads").write_text("\n".join(left) + "\n")
+
+
+def pytest_sessionfinish(session) -> None:
+    # kept here, not only at exit: a worker whose tests left a thread running waits for it at exit and is ended
+    # by pytest-xdist before an exit handler runs (test_messy_home.py shows it; one home of three went missing)
+    _keep_test_home()
+
+
+def _remove_test_home() -> None:     # (each run made its own throw-away HOME and left it behind: 1 GB after a while)
+    import shutil
+    _keep_test_home()                  # (a run that ended before its session finished)
     shutil.rmtree(_HOME, ignore_errors=True)
 
 
@@ -242,6 +269,43 @@ def _no_damaged_settings_left(request):
         for f in os.listdir(folder):
             if f.startswith("state.corrupt-") or f == ".damaged-said":
                 os.unlink(os.path.join(folder, f))
+
+
+@pytest.fixture(autouse=True)
+def _no_record_of_a_remote_marker_left():
+    """A test's remote (an rclone S3 server, an alias, a crypt) is new each time, under a name other tests use too (s:bkt/x,
+    farbisync:x): the app's record of the .sync marker it saw there would make the next test's new storage "not the one
+    recorded" (found by the messy-home run, 2026-12-21). Records of this computer's folders name a test's own tmp_path: kept.
+    Before the test too: a home left by an earlier run may hold them."""
+    def forget():
+        folder = Path(os.environ.get("HOME", "/nonexistent"), ".config", "backupmanager", "sync-markers")
+        if "bm-test-home" in str(folder) and folder.is_dir():
+            for f in folder.iterdir():
+                try:
+                    where = next((ln[9:] for ln in f.read_text(errors="replace").splitlines() if ln.startswith("location=")), "/")
+                except OSError:
+                    continue
+                if not where.startswith("/"):
+                    f.unlink(missing_ok=True)
+    forget()
+    yield
+    forget()
+
+
+@pytest.fixture(autouse=True)
+def _no_alert_memory_left():
+    """What was said before, per job name (~/.cache/backupmanager/alert-gate: "still failing", "said today"): tests use the
+    same job names, so a failure alert came out as "still failing: 2 times", or not at all (found by the messy-home run,
+    2026-12-21). A test that checks repeats makes them itself."""
+    def forget():
+        folder = Path(os.environ.get("HOME", "/nonexistent"), ".cache", "backupmanager", "alert-gate")
+        if "bm-test-home" in str(folder) and folder.is_dir():
+            for f in folder.iterdir():
+                if f.is_file():
+                    f.unlink(missing_ok=True)
+    forget()
+    yield
+    forget()
 
 
 @pytest.fixture(autouse=True)

@@ -90,7 +90,8 @@ def main() -> int:
             else:
                 print(f"✅ {n + 1} ({what})", flush=True)
         print(f"{missed} of {min(a.max, len(todo))} breaks went unnoticed")
-        print(f"checked app {app}: sabotage")     # (tools/before-push.sh reads it)
+        if not missed:                  # (tools/before-push.sh reads it: only a run where every break was noticed counts)
+            print(f"checked app {app}: sabotage")
         return 1 if missed else 0
 
 

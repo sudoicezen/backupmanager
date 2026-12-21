@@ -198,6 +198,7 @@ failed on the old tool. What was left, 11 tests, were all faults of the tests: t
 trust a storage that isn't the one recorded, won't overwrite a password file, counts repeated alerts). Two of them were the same
 cause in many tests, so they're fixed once in `tests/conftest.py`: records of a remote's `.sync` marker and the alert memory per job
 name are cleared before and after every test.
+The same day, sabotage was found writing "checked" after a run in which a break went unnoticed (the push check took that as a pass). Now only a run where every break was noticed counts; its test said the opposite and was corrected, and the break it missed (`repo_key("/")`) got a test.
 
 The owner found two faults within minutes of updating to 2026.12.20.3, both in places thousands of tests had gone past: a button inside a window
 nobody pressed, and the Doctor calling healthy syncs broken. The owner asked for tools and rules, not intentions. Agreed before any new feature:

@@ -358,6 +358,46 @@ Which ideas were mine, which were Claude's, what Claude got wrong, and how that 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.21.1
+
+**One page for the programs the app uses.** System had two pages for them: "Packages & Warnings" and "Tool Updates". Now there is one:
+**📦 Programs This App Uses**. It shows what your own jobs need first, what's missing and what has an update. Tick one or several, and one
+button installs or updates them all. On a computer where nothing can be installed from here, it says so for each program. Warnings
+about your system moved to the Setup Doctor.
+
+**A failure alert now says what to do next,** in one or two lines: where to go in the app, or what to check first. A wrong Kopia
+password is named as one.
+
+**A backup that got stuck says so.** When restic did nothing for half an hour and was stopped, the alert said the destination was full,
+even when it had plenty of room. Now it says the backup got stuck, and what to look at.
+
+**Ask a backup whether it can run.** Each backup script now understands `--check`. It only looks: are its programs, lists, password,
+folders, safety markers and destination there? Nothing is backed up and nothing is changed. The Setup Doctor asks each script this way,
+so a broken script or a missing program shows there.
+
+- When a cloud stops answering, a sync notices within minutes, before it starts copying. It could take two hours. And it no longer
+  says that another computer is syncing when really nobody is answering.
+- **Any folder name works in Kopia and tar jobs too.** Their folders and lists are now in small text files beside the script, as with
+  the other backups. A folder name with a line break in it can't be used: you're told when you save, with a command to rename it.
+- A tar job made in the first-backup guide now really leaves out the folders you unticked, also when its main folder has `[`, `*` or
+  `?` in the name.
+- The Setup Doctor tells you when a power cut emptied one of the small list files beside a Borg, Kopia, tar or restic job.
+- Two backups within one second: the one from before files went missing is found and kept then too.
+- **Hiding a progress window can no longer close the app.** It could happen when you pressed Hide just as an update came in, or when a
+  copy to another computer finished after you had hidden its window. The copy itself was not harmed.
+- **Backrest still running?** The Setup Doctor asks once whether Backrest still runs the plans you moved here. Press Enter on that line
+  to answer; it doesn't ask again for those plans.
+- **"Not backed up" sees more.** 🛟 Am I Protected? now also lists the data of stopped containers, and says so when Docker or Podman
+  doesn't answer. Before, it then looked as if there was nothing to back up.
+
+Your job files are written again once, after you say yes (settings format 46); until then they keep running as they are.
+
+**Add-ons** (update them under 🧩 Plugins): Backrest importer 15 (a plan moved again is asked about again).
+
+Behind the scenes: every Monday GitHub now runs all the tests again and looks for new versions of rclone, restic, Borg, Kopia and
+Textual, and tells the maintainer when something needs a look. `docs/AI-TRANSPARENCY.md` says how this app is made with an AI, and
+what each side brought.
+
 ### 2026.12.20.4
 
 **You can choose the folder for your config backup again.** When you pressed "📂 Browse for the folder…" in 💾 Back Up Config Now…, the whole
@@ -482,52 +522,6 @@ Tested in a virtual computer whose power was cut, whose drives were pulled out o
 middle of backups and syncs, more than a hundred times. After each time every file was compared. That's how several of the mistakes above were found.
 
 Also tested on Fedora 45 (restic 0.19, Borg 1.4, Kopia 0.23) as a full restore onto a new computer: every job back, every file the same.
-
-### 2026.12.16.1
-
-**Please update. This release fixes mistakes that could lose files or lock you out.** Every part of the program was read line by line
-and run, and then the fixes were read again. Three things to look at yourself:
-
-**1. Syncs and mounts on an SSH server (SFTP).** Opening one and saving it dropped the first `/` of its path: `nas:/srv/photos` became
-`nas:srv/photos`, a folder in your home there. If you edited one with a full path, look where it points. Other cloud services aren't affected.
-
-**2. Two-way syncs to an encrypted remote.** When the sync was first set up, a file that differed on the two sides could be missed, and the old copy
-replaced the newer one. The replaced copies are in `.backupmanager-kept` for the job's days.
-
-**3. Shares with a space in their name** (like `//nas/My Share`). Their disk was read as full, so files a sync deleted or replaced weren't kept.
-
-**Made easier**
-
-- ♻️ The restore script (`backupmanager-restore.sh`, for rebuilding a computer without this app) now looks at every job's folders before it turns the job on,
-  syncs too. Nothing missing: on. Files missing: it brings them back, a sync the other way round, or leaves the job paused. Tested whole on blank Fedora and
-  Ubuntu machines. **After updating, make a new config backup:** syncs that root runs on a timer weren't in the older ones.
-- 📁 A job with several folders skips one that's away (a drive that's unplugged) and backs up the others. You're told which, and again when
-  it's back. Until then no old backups are removed.
-- 🎛️ Notifications › Advanced: how often a warning that keeps coming back is said, whether "alerts off" still tells you that a job has stopped
-  running, and when a filling disk is worth a message.
-- 🪟 Two open windows no longer overwrite each other's changes. Esc closes every window. The pages work in a small terminal.
-
-**Could lose files**
-
-- SSH hardening's undo didn't work after a power cut.
-- The firewall's and SSH's automatic undo, for when a change locks you out: the firewall's loaded nothing and said it was done.
-- A two-way sync with one side emptied: three presses of Enter removed the good side too. It now asks for "I agree".
-- Merging two syncs dropped the other one's "keep deleted files" days.
-- "Bring the files back": another run of the same sync could delete good files meanwhile.
-- A wrong clock could delete each new restic backup as it was made. Kopia and Borg made a new, empty repository where the disk wasn't connected.
-- Clonezilla to a cloud: disconnected before the image was uploaded.
-- 🗄 Restore a database never worked since 2026.12.09.92.
-- SSH hardening tried a second time within two minutes was undone by the first try, while the app said "hardened"; on a full disk the server's SSH settings
-  were emptied.
-- Borg's "Prune now" could remove the good archives when one was dated ahead. "Merge all" could stop scheduled jobs.
-- Syncs that root runs on a timer were missing from config backups.
-
-**Said ✅ when it wasn't**
-
-- The first-backup guide with a folder left out; tar on a computer that isn't in English; the recovery rehearsal after a failed restore;
-  Kopia's check, which read its own cache; a check whose alert never arrived; "Test" for notifications with nothing set up.
-
-Existing jobs: their files are written again once, after you say yes (settings format 43). Everything found, and what's still open: docs/REVIEW-2026-12-15.md.
 <!-- recent-changes:end -->
 
 ## License

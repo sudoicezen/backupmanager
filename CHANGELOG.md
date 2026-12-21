@@ -5,6 +5,46 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.21.1
+
+**One page for the programs the app uses.** System had two pages for them: "Packages & Warnings" and "Tool Updates". Now there is one:
+**📦 Programs This App Uses**. It shows what your own jobs need first, what's missing and what has an update. Tick one or several, and one
+button installs or updates them all. On a computer where nothing can be installed from here, it says so for each program. Warnings
+about your system moved to the Setup Doctor.
+
+**A failure alert now says what to do next,** in one or two lines: where to go in the app, or what to check first. A wrong Kopia
+password is named as one.
+
+**A backup that got stuck says so.** When restic did nothing for half an hour and was stopped, the alert said the destination was full,
+even when it had plenty of room. Now it says the backup got stuck, and what to look at.
+
+**Ask a backup whether it can run.** Each backup script now understands `--check`. It only looks: are its programs, lists, password,
+folders, safety markers and destination there? Nothing is backed up and nothing is changed. The Setup Doctor asks each script this way,
+so a broken script or a missing program shows there.
+
+- When a cloud stops answering, a sync notices within minutes, before it starts copying. It could take two hours. And it no longer
+  says that another computer is syncing when really nobody is answering.
+- **Any folder name works in Kopia and tar jobs too.** Their folders and lists are now in small text files beside the script, as with
+  the other backups. A folder name with a line break in it can't be used: you're told when you save, with a command to rename it.
+- A tar job made in the first-backup guide now really leaves out the folders you unticked, also when its main folder has `[`, `*` or
+  `?` in the name.
+- The Setup Doctor tells you when a power cut emptied one of the small list files beside a Borg, Kopia, tar or restic job.
+- Two backups within one second: the one from before files went missing is found and kept then too.
+- **Hiding a progress window can no longer close the app.** It could happen when you pressed Hide just as an update came in, or when a
+  copy to another computer finished after you had hidden its window. The copy itself was not harmed.
+- **Backrest still running?** The Setup Doctor asks once whether Backrest still runs the plans you moved here. Press Enter on that line
+  to answer; it doesn't ask again for those plans.
+- **"Not backed up" sees more.** 🛟 Am I Protected? now also lists the data of stopped containers, and says so when Docker or Podman
+  doesn't answer. Before, it then looked as if there was nothing to back up.
+
+Your job files are written again once, after you say yes (settings format 46); until then they keep running as they are.
+
+**Add-ons** (update them under 🧩 Plugins): Backrest importer 15 (a plan moved again is asked about again).
+
+Behind the scenes: every Monday GitHub now runs all the tests again and looks for new versions of rclone, restic, Borg, Kopia and
+Textual, and tells the maintainer when something needs a look. `docs/AI-TRANSPARENCY.md` says how this app is made with an AI, and
+what each side brought.
+
 ### 2026.12.20.4
 
 **You can choose the folder for your config backup again.** When you pressed "📂 Browse for the folder…" in 💾 Back Up Config Now…, the whole

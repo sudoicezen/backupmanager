@@ -256,6 +256,7 @@ def test_sabotage_tells_noticed_from_unnoticed():
     assert "unbroken: 1 passed" in out and "✅" in out and "checked app" in out, out
     rc, out = _sabotage(f"{REPO_KEY}:{first}-{last}", "--files", "test_weekly_check.py", "-k", "quiet_week")
     assert rc == 1 and "❌ nobody noticed" in out and "2 of 2 breaks went unnoticed" in out, out
+    assert "checked app" not in out, out        # (a break nobody noticed: not a pass — it said "checked" until 2026-12-21)
 
 
 def test_sabotage_on_tests_that_fail_already_teaches_nothing():

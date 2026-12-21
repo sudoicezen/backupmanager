@@ -1,6 +1,6 @@
 # How backupmanager is tested
 
-Last updated for version 2026.12.20.4.
+Last updated for version 2026.12.21.1.
 
 A backup tool is only worth something if restores work, so most of the testing runs the real tools on real data.
 This page says what's tested, how often, what a dedicated test campaign found, and which release fixed each
@@ -19,6 +19,7 @@ before release).
 | **real-tools** | Runs each engine's generated job script for real (restic, borg, kopia, tar, rclone, rsync: back up, restore, compare the files); root checks on throw-away ZFS pools and Btrfs filesystems made from files; Immich's database dump and restore with Immich's own Postgres image | about 3½ min |
 | **python-versions** | The whole suite on Python 3.10 (oldest supported) and the newest Python | about 3–4 min each |
 | **newest-textual** | The suite against the newest Textual release (users get the newest; tests pin one) | weekly |
+| **Every Monday** | All of the above again, plus a look for newer rclone, restic, Borg, Kopia and Textual; anything red opens one issue that tells the maintainer | weekly |
 
 Together that's about **15 minutes of test jobs per push**. GitHub's records for the last 58 test runs (releases
 .180 to .204) add up to about 5½ hours of wall-clock test time.
@@ -27,15 +28,29 @@ Together that's about **15 minutes of test jobs per push**. GitHub's records for
 
 | Part | Count | Examples |
 | --- | --- | --- |
-| Screen and logic tests (`tests/test_screens.py`) | 320 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
+| Screen and logic tests (`tests/test_screens.py`) | 321 test functions (several run once per page: 370+ cases) | every page and button; forms refuse bad input; alerts, repeat rules, outbox; the security guards below |
 | Real runs (`tests/test_real_runs.py`) | 176 | a restic backup restored and compared byte for byte; a sync with names like `[draft].txt`; a ZFS resume token from the other side refused; Immich-style Postgres restores; a tar archive with `Müller.jpg` found and restored |
-| The other test files (67 of them) | 1156 | each area on its own: syncs, restores, add-ons, power cuts, odd folder names |
+| The other test files (80 of them) | 1279 | each area on its own: syncs, restores, add-ons, power cuts, odd folder names |
 | Root checks (`tools/root-checks.sh`) | 101 checks | replication on real ZFS (incremental, resume, bookmarks, protected history); Btrfs snapshots; root jobs never reading your home folder |
 | Immich check (`tools/immich-check.sh`) | 10 checks | the add-on's dump step and the app's own restore, against Immich's real Postgres image |
 | Job fingerprint (`tests/test_job_fingerprint.py`) | 1 | any change to the job files the app writes must come with a settings-format bump or a reason in the changelog |
 
 Guards that run in **every** test: no secret may appear on a command line or in the activity log; tests run in a
 throw-away home folder and can't touch the real system (sudo, systemctl, disks and the network are blocked).
+
+### Checks on the tests themselves (before every release, since 2026.12.21.1)
+
+Passing tests only mean something if they would fail when the app is wrong. `tools/before-push.sh` refuses a release until four checks
+have passed on that very app file:
+
+| Check | What it does |
+| --- | --- |
+| **walk** (`tools/walk.py`) | opens every page of the demo and presses every button in every window, as a person would |
+| **sabotage** (`tools/sabotage.py`) | breaks lines of the app one at a time; some test must notice each break |
+| **shuffle** (`tools/shuffle-tests.sh`) | all tests in a random order: a test that passes only after another one is found |
+| **messy home** (`tools/messy-home.sh`) | all tests again, each starting in the leftovers of a whole earlier run, as a real computer is |
+
+The checks have tests of their own (`tests/test_check_tools.py`, `tests/test_messy_home.py`, `tests/test_weekly_check.py`).
 
 ### On real systems
 

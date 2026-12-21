@@ -446,6 +446,7 @@ def test_review2_tier2_and_3(tmp_path, monkeypatch):
     assert BM.repo_key("rest:http://u:pw@nas:8000/a") == "rest:http://nas:8000/a"
     assert BM.repo_key("rest:http://nas:8000/a") != BM.repo_key("rest:http://nas:8000/b")
     assert BM.repo_key("b2:bucket/a/") == "b2:bucket/a"
+    assert BM.repo_key("/") == "/" and BM.repo_key("local:/srv/r/") == BM.repo_key("/srv/r")   # (the top folder stays "/")
     # Backrest --prune: every destination, each in its own subshell
     plan = _br_plan("p", "/repos/a")
     plan["merged_plans"] = [_br_plan("q", "/repos/b")]

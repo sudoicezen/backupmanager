@@ -1685,6 +1685,10 @@ def _in_app(check, size=(100, 30)):
         # gets the same ready-made setup as one with it)
         if "plugins_enabled" not in BM.load_state():
             write_state(BM)
+        st = BM.load_state()     # (settings an earlier test left at an older format: "📦 Settings from an older version" opens
+        if st.get("settings_format", 0) < BM.SETTINGS_FORMAT:     # about 2 s in, after the popups below were closed - 2026-12-22)
+            st["settings_format"] = BM.SETTINGS_FORMAT
+            BM.save_state(st)
         app = BM.BackupManagerApp()
         async with app.run_test(size=size) as pilot:
             await pilot.pause(0.5)

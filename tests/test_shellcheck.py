@@ -39,12 +39,11 @@ def _problems(scripts):
 
 
 def _each(flags, scripts):
-    """ShellCheck over each script, three at a time (2026-12-21: all of them in one call took ~300 s, twice — the whole
-    test past its 600 s on a busy computer; the time limit is only against a hang). (exit code, what it said)."""
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(3) as pool:
-        rs = list(pool.map(lambda f: subprocess.run([SHELLCHECK, *flags, str(f)], capture_output=True, text=True,
-                                                    timeout=600), scripts))
+    """ShellCheck over each script, one at a time (2026-12-21: all of them in one call took ~300 s, twice — the whole
+    test past its 600 s on a busy computer; the time limit is only against a hang). Never several at once: each takes up to
+    ~1.8 GB on the big generated scripts, and three of them with the other workers ran a 15 GB computer out of memory —
+    a test worker was killed (2026-12-22). (exit code, what it said)."""
+    rs = [subprocess.run([SHELLCHECK, *flags, str(f)], capture_output=True, text=True, timeout=600) for f in scripts]
     return types.SimpleNamespace(returncode=max(x.returncode for x in rs), stdout="".join(x.stdout for x in rs))
 
 

@@ -629,6 +629,8 @@ def went_off(tmp_path: Path, jobs: list, how: str) -> None:
 
 def test_the_next_sync_of_a_chain_waits_until_the_first_put_it_right(tmp_path, monkeypatch, quiet):
     _needs("rclone")
+    for n in ("SYNC_STATUS_DIR", "SYNC_LOGS_DIR"):     # (its own: a home where it ran before kept its day-old "waits" note
+        monkeypatch.setattr(BM, n, tmp_path / n)     # and its "waited a day" line, 2026-12-22)
     a, b, c = (tmp_path / x for x in "abc")
     for d in (a, b, c):
         d.mkdir()

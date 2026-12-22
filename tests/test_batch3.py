@@ -501,19 +501,30 @@ async def test_save_a_copy_now_says_what_wasnt_saved(bm, tmp_path, monkeypatch):
 
 
 # ---------- r2-config-5: a file that's a link into your dotfiles folder stays a link when it's put back
-def _dotlink(name):
-    dots = BM.HOME / "dotfiles"
-    dots.mkdir(exist_ok=True)
-    real = dots / name
-    real.write_text("NEW\n")
-    link = BM.HOME / f".{name}"
-    link.unlink(missing_ok=True)
-    link.symlink_to(real)
-    return link, real
+@pytest.fixture
+def dotlink():
+    """Makes ~/.NAME a link into ~/dotfiles; taken away after the test: a home copied with it left a link to nowhere
+    where the next tests write ~/.bashrc (2026-12-22)."""
+    made = []
+
+    def make(name):
+        dots = BM.HOME / "dotfiles"
+        dots.mkdir(exist_ok=True)
+        real = dots / name
+        real.write_text("NEW\n")
+        link = BM.HOME / f".{name}"
+        link.unlink(missing_ok=True)
+        link.symlink_to(real)
+        made.append(link)
+        return link, real
+    yield make
+    for link in made:
+        if link.is_symlink():
+            link.unlink()
 
 
-def test_a_config_restore_keeps_a_dotfiles_link():
-    link, real = _dotlink("bashrc")
+def test_a_config_restore_keeps_a_dotfiles_link(dotlink):
+    link, real = dotlink("bashrc")
     item = {"cat": "shell", "path": str(link), "dest": str(link), "status": "changed", "data": b"OLD\n", "mode": 0o644,
             "root": False, "unit": None, "member": "m"}
     rep = BM.apply_config_restore([item], {"shell"}, False, False)
@@ -522,8 +533,8 @@ def test_a_config_restore_keeps_a_dotfiles_link():
     assert rep["through_links"] == [f"{link} → {real}"]
 
 
-def test_an_earlier_version_put_back_keeps_a_dotfiles_link():
-    link, real = _dotlink("gitconfig")
+def test_an_earlier_version_put_back_keeps_a_dotfiles_link(dotlink):
+    link, real = dotlink("gitconfig")
     ok, msg = BM.fh_restore_user(str(link), b"OLD\n", 0o644)
     assert ok and link.is_symlink() and real.read_text() == "OLD\n", (ok, msg)
     assert str(real) in msg

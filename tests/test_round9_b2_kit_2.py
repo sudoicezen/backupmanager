@@ -649,12 +649,13 @@ def test_markers_come_back_with_their_folder(tmp_path):
             (m / ".sync").unlink()
             (a / ".sync").unlink()
             app._markers_after_restore([str(a), str(m)])
-            for _ in range(100):
-                await pilot.pause(0.05)
-                if asked:
+            for _ in range(200):     # (until its own question: a home where the app ran before may have it say something else
+                await pilot.pause(0.05)     # first, as it starts - 2026-12-22)
+                if any(yes for _b, yes in asked):
                     break
-            assert (a / ".sync").exists() and not (m / ".sync").exists() and len(asked) == 1 and str(m) in asked[0][0]
-            asked[0][1]()
+            mine = [(b, yes) for b, yes in asked if str(m) in b or str(a) in b]
+            assert (a / ".sync").exists() and not (m / ".sync").exists() and len(mine) == 1 and mine[0][1], asked
+            mine[0][1]()
             assert BM.marker_status(str(m))["state"] == "ok"
             app.state.update(restic_jobs=[], syncs=[])
     asyncio.run(go())

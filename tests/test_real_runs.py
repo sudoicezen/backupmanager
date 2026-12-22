@@ -973,9 +973,19 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
     me = socket.gethostname()
     assert ok(me, 45)                       # (this computer's, 45 minutes old: stale for sure)
     assert not ok(me, 5)                    # (renewed 5 minutes ago: maybe a same-named computer's live run — .230)
-    restic_here = subprocess.run(["pgrep", "-x", "restic"], capture_output=True).returncode == 0
-    if not restic_here:                     # (other test workers' real restic runs count as "a restic runs here")
-        assert ok(me, 10)                   # (10 minutes old, its process gone, no restic running: left over)
+    def restic_runs():                      # (other test workers' real restic runs count as "a restic runs here")
+        return subprocess.run(["pgrep", "-x", "restic"], capture_output=True).returncode == 0
+
+    def ok_unless_restic_ran(*a, **k):
+        # (asked before AND after: a worker's restic that started in between made it "live", 2026-12-21 messy run)
+        # (and three tries: a short restic run can start and end inside one; a real fault says no every time)
+        for _ in range(3):
+            before = restic_runs()
+            if ok(*a, **k) or before or restic_runs():
+                return True
+            time.sleep(1)
+        return False
+    assert ok_unless_restic_ran(me, 10)     # (10 minutes old, its process gone, no restic running: left over)
     # (fresh and its process is still a restic: a live lock — never; .228: a number since reused by another program
     # doesn't count as alive)
     live_dir = tmp_path / "live"
@@ -988,8 +998,7 @@ def test_restic_unlocks_only_its_own_old_locks(tmp_path):
     finally:
         live.kill()
         live.wait()
-    if not restic_here:
-        assert ok(me, 10, pid=os.getpid())  # (its number now belongs to something that isn't restic)
+    assert ok_unless_restic_ran(me, 10, pid=os.getpid())  # (its number now belongs to something that isn't restic)
     assert not ok("other-computer", 45)     # (another computer's: never)
 
 

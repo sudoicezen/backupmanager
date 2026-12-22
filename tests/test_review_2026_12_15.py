@@ -1709,7 +1709,7 @@ def test_ui_emptied_side_needs_i_agree(monkeypatch):
         app.run_worker = lambda *a, **k: None if "_home_running_tick" in getattr(a[0] if a else None, "__qualname__", "") \
             else ran.append(a)
         app._sync_emptied_apply(job)
-        await pilot.pause(0.4)
+        await on_top(app, pilot, BM.AgreeModal)
         m = app.screen
         assert isinstance(m, BM.AgreeModal) and "1 day" in m.body + m.footer and "DELETED" in m.body
         await pilot.press("enter")
@@ -2167,7 +2167,7 @@ def test_advanced_choices_in_the_forms():
         await pilot.pause(0.4)
         assert "waits for your answer" in str(m.query_one("#s-adv-status", BM.Label).render())
         m.query_one("#s-advanced", BM.Button).press()
-        await pilot.pause(0.5)
+        await on_top(app, pilot, BM.FormModal)    # (2026-12-21: on top but not built yet, collect() found no fields)
         f = app.screen
         assert isinstance(f, BM.FormModal)
         v = f.collect()

@@ -270,3 +270,34 @@ def test_every_check_has_tests_of_its_own(tool):
     """A check nobody has tested is a promise, not a check (the owner, 2026-12-20)."""
     text = "".join(p.read_text() for p in (ROOT / "tests").glob("test_*.py"))
     assert f"tools/{tool}" in text or f'"{tool}"' in text, f"tools/{tool} has no test that runs it"
+
+
+# --- tools/real-sudo-check.py -------------------------------------------------------------------------------------
+
+def _real_sudo_check():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("real_sudo_check", ROOT / "tools" / "real-sudo-check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_real_sudo_check_types_only_into_sudos_own_question():
+    """Its first version typed the test password whenever a line said "password" (a step's name, sudo's "3 incorrect
+    password attempts"): into the terminal with echo on, so it was printed, and two steps were lost."""
+    prompt = _real_sudo_check().PROMPT
+    for asks in (b"[sudo] password for bmsudo: ", b"[sudo: authenticate] Password: ", b"Password:"):
+        assert prompt.search(asks), asks
+    for says in (b'@@{"step": "refuses-before-password", "ok": true', b"sudo: 3 incorrect password attempts",
+                 b"Sorry, try again.", b"[sudo] password for bmsudo: \r\nok"):
+        assert not prompt.search(says), says
+
+
+def test_real_sudo_check_runs_only_on_a_marked_throwaway_computer(tmp_path, monkeypatch):
+    mod = _real_sudo_check()
+    monkeypatch.setattr(mod, "MARK", str(tmp_path / "not-there"))
+    ran = []
+    monkeypatch.setattr(mod, "sh", lambda *a, **k: ran.append(a))
+    monkeypatch.setattr(sys, "argv", ["real-sudo-check.py"])
+    assert mod.main() == 2
+    assert ran == []          # (not even sudo -n true: nothing touched before the mark is seen)

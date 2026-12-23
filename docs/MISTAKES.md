@@ -32,6 +32,8 @@ Ids are findings in the reviews of December 2026.
 | A window looked at after a fixed pause | three screen tests red on GitHub's busy computers: a folder browser lists in a thread no pause notices | `on_top(app, pilot, Kind)` from conftest, never a pause alone |
 | A service's state read as the feature's | `systemctl is-active ufw` says active with ufw turned off | read the tool's own setting (`ENABLED=` in /etc/ufw/ufw.conf) or ask its status |
 | A test that leaves something in the shared home | a test made `~/.bashrc` a link into its own temp folder; in a home kept for the next run the link pointed nowhere, and two later tests couldn't write `~/.bashrc` | a test takes away what it put in the home (a fixture), or uses its own folders (`monkeypatch.setattr(BM, "SYNC_LOGS_DIR", tmp_path / …)`) |
+| A test reads every job's log in the shared home | the two-way-sync test read the whole day's sync log; another test's job had logged a file name that isn't UTF-8, and the read broke (full run, 2026-12-23) | read only your own job's lines (`[jobid]`), with `errors="replace"` |
+| A test run whose count line was never printed | `-q` given twice (`pt.sh` has one already) hides pytest's "N passed" line; the run looked fine but gave no result | one `-q`; read the line with the numbers before calling a run green |
 | Sped up a test by running its tool in parallel, without looking at memory | ShellCheck three at a time, ~1.8 GB each: with the other workers a 15 GB computer ran out of memory and a test worker was killed | measure a tool's memory before running several at once; time limits are cheaper than parallel runs |
 
 ## Before a fix

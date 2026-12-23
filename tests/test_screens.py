@@ -1500,8 +1500,12 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
                               timeout=120).returncode
     assert run() == 0                                   # the first run: the baseline
     assert run() == 0                                   # both sides empty: not an error any more
-    log = "\n".join(p.read_text(errors="replace") for p in BM.HOME.rglob("sync-*.log"))
-    assert "Nothing to sync yet - both sides are empty" in log
+    def own_log() -> str:
+        # (the day's log is shared by every job in this worker's home: only this job's lines, and another test's file
+        # name that isn't UTF-8 must not break the read - it did, once, in the full run of 2026-12-23)
+        return "\n".join(x for p in BM.HOME.rglob("sync-*.log") for x in p.read_text(errors="replace").splitlines() if "[e1]" in x)
+    log = own_log()
+    assert "Nothing to sync yet - both sides are empty" in log, log[-2000:]
     (b / "doc.txt").write_text("hello")                 # the other computer put a file there
     assert run() == 0
     assert (a / "doc.txt").read_text() == "hello" and (b / "doc.txt").exists()
@@ -1514,8 +1518,8 @@ def test_two_way_sync_with_an_empty_side(tmp_path):
     assert run() == 0
     assert run() == 0
     assert (b / "doc.txt").read_text() == "hello again"
-    log = "\n".join(p.read_text() for p in BM.HOME.rglob("sync-*.log"))
-    assert "How files are compared changed" in log
+    log = own_log()
+    assert "How files are compared changed" in log, log[-2000:]
     # 2026.12.10.155 (owner's report: deletes didn't reach the other computer): everything deleted on one side is
     # HELD — not undone, not copied on its own; you decide: apply it (the other side's files are moved aside, not
     # destroyed) or bring them back

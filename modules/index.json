@@ -74,10 +74,10 @@
   },
   "wireguard.py": {
    "id": "wireguard",
-   "version": 14,
-   "sha256": "3f3302d67407fb9112f042b5b9fd66994987c3cbb007289f8c6702e9a3c9407a",
+   "version": 15,
+   "sha256": "7dc82922b91a1143532c5ef4e0a001af10d20a63a6524f1e38746a13e17c3a21",
    "core_min": "2026.12.22.1",
-   "notes": "NAT's network interface is picked from a list of this computer's own, and can be changed later in ⚙ Settings; a name that isn't there is refused, and a tunnel saved with one says so"
+   "notes": "A device's config can be saved as a copy locked with a password, to send by email; 📥 Import Config… opens such a .gpg file with its password"
   }
  }
 }

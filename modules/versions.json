@@ -22,9 +22,9 @@
       "notes": "a database's emptied folder keeps its owner; works on computers whose language isn't English"
     },
     "wireguard": {
-      "version": 14,
+      "version": 15,
       "core_min": "2026.12.10.254",
-      "notes": "NAT's network interface is picked from a list of this computer's own, and can be changed later in ⚙ Settings; a name that isn't there is refused, and a tunnel saved with one says so"
+      "notes": "A device's config can be saved as a copy locked with a password, to send by email; 📥 Import Config… opens such a .gpg file with its password"
     },
     "firewall": {
       "version": 5,

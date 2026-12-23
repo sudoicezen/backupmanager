@@ -361,6 +361,8 @@
         fields = [
             {"kind": "input", "id": "file", "label": "WireGuard .conf file:", "value": str(HOME / "Downloads") + "/",
              "placeholder": "~/Downloads/my-vpn.conf"},
+            {"kind": "input", "id": "pw", "label": "Its password (only for a locked .gpg file you were sent):", "value": "",
+             "password": True},
             {"kind": "input", "id": "name", "label": "Interface name (blank = from the file name):", "value": ""},
             {"kind": "checkbox", "id": "start", "value": False, "label": "Start it now"},
             {"kind": "checkbox", "id": "boot", "value": False, "label": "Start at boot"},
@@ -380,10 +382,10 @@
 
         def validate(v: dict) -> str | None:
             f = Path(os.path.expanduser(v["file"].strip()))
-            text, why = read_typed_file(str(f))
+            text, why = wg_read_conf_file(str(f), v.get("pw", ""))
             if why:
                 return why + (". Use 🔍 Add Existing Tunnels for the configs in that folder." if f.parent == WG_DIR else ".")
-            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+            name = v["name"].strip() or wg_import_name(f)
             bad = wg_iface_problem(name)
             if bad or name in names:
                 return bad or f"A tunnel named {name} exists — type another interface name."
@@ -411,8 +413,8 @@
             if not v:
                 return
             f = Path(os.path.expanduser(v["file"].strip()))
-            name = v["name"].strip() or re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
-            text, why = read_typed_file(str(f))
+            name = v["name"].strip() or wg_import_name(f)
+            text, why = wg_read_conf_file(str(f), v.get("pw", ""))
             conf, priv = parse_wg_conf(text) if not why else (None, "")
             if not conf:      # (changed or gone since it was looked at)
                 self._show_text("📥 Import", f"{why or f'{f} changed meanwhile'}. Nothing was imported.")
@@ -428,7 +430,7 @@
                  "routing": {"mode": "full" if full else "imported"}}
             for i, p in enumerate(t["peers"]):
                 p.setdefault("name", "server" if i == 0 else f"peer{i + 1}")
-            note = f"Imported from {f}. You can delete that file now."
+            note = f"Imported from {f}. You can delete that file now" + (" (and the email it came with)." if wg_conf_locked(f) else ".")
             if conf["left_out"]:
                 note = (f"Imported from {f}. Keep that file: these lines of it were NOT taken over (a kill switch in them doesn't work "
                         "here):\n" + "\n".join(f"  {x}" for x in conf["left_out"]))
@@ -756,13 +758,61 @@
         conf = Path(p["conf_file"]).read_text(errors="replace")
         text = (f"Config for {p['name']} ({p['conf_file']} — it holds the device's private key: delete the file once "
                 "the device has it; after that, 🔁 Re-issue makes a new one):\n\n" + conf)
-        if shutil.which("qrencode"):
-            self._confirm(f"📱 {p['name']}", text.replace("[", "\\["), "Show QR Code (for phones)",
-                          lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(p['conf_file'])}"]],
-                                                           f"Scan this with the WireGuard app on {p['name']}:"),
-                          "primary")
-        else:
-            self._show_text(f"📱 {p['name']}", text + "\n(Install qrencode for a QR code for phones.)")
+        self._wg_peer_offer(f"📱 {p['name']}", text, p["name"], p["conf_file"])
+
+    def _wg_peer_offer(self, title: str, text: str, name: str, conf_file: str) -> None:
+        """A device's config on the screen, with the ways to get it onto the device: a QR code for a phone, or a copy
+        locked with a password to send by email."""
+        def more() -> None:
+            items = []
+            if shutil.which("qrencode"):
+                items.append(("📱 Show a QR code (for phones)",
+                              lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(conf_file)}"]],
+                                                               f"Scan this with the WireGuard app on {name}:")))
+            items.append(("🔒 Save a copy locked with a password (to send by email)…", lambda: self._wg_peer_lock(name, conf_file)))
+            self._menu_fns(f"📤 Get the config onto {name}", items)
+        self._confirm(title, text.replace("[", "\\[") + ("" if shutil.which("qrencode") else
+                      "\n(Install qrencode for a QR code for phones.)"), "📤 QR code / locked copy…", more, "primary")
+
+    def _wg_peer_lock(self, name: str, conf_file: str) -> None:
+        """💾 A password-locked copy of a device's config, to email: the app makes the password and shows it once - it's told
+        by phone or text, never in the same email. 📥 Import Config… opens it (or gpg -d anywhere)."""
+        if not self.require_dep_ids(["gpg"], "A locked copy"):
+            return
+        where = HOME / "Downloads" if (HOME / "Downloads").is_dir() else HOME
+        fields = [
+            {"kind": "input", "id": "dest", "label": "Save the locked copy as:", "value": str(where / (Path(conf_file).name + ".gpg"))},
+            {"kind": "note", "value": "[dim]You'll get a password of 7 everyday words, shown once. Send the file by email; "
+                                      "tell the password by phone or text — never in the same email.[/dim]"},
+        ]
+
+        def validate(v: dict) -> str | None:
+            d = Path(os.path.expanduser(v["dest"].strip()))
+            if not v["dest"].strip() or not d.name.endswith(".gpg"):
+                return "The file name must end with .gpg."
+            if d.exists() or d.is_symlink():
+                return f"{d} is there already — type another name."
+            if not d.parent.is_dir():
+                return f"The folder {d.parent} doesn't exist."
+            return None
+
+        def go(v: dict | None) -> None:
+            if not v:
+                return
+            d = Path(os.path.expanduser(v["dest"].strip()))
+            pw = wg_lock_words()
+            ok, err = wg_lock_conf(conf_file, d, pw)
+            if not ok:
+                self._result("🔒 Locked copy", False, f"It couldn't be saved: {err}")
+                return
+            self._show_text(f"🔒 Locked copy for {name}", (
+                f"Saved: {d}\n\nIts password (shown only now — write it down):\n\n    {pw}\n\n"
+                "• Send the file by email.\n• Tell the password by phone or text message — never in the same email.\n"
+                "• On the other computer: 📥 Import Config… in Backup Manager opens it with the password.\n"
+                f"  Without Backup Manager: gpg -d {d.name} > {d.name[:-4]}\n"
+                "• Once the device works, delete the email and the file: whoever has both the file and the password "
+                "can use the tunnel. (🔁 Re-issue makes the old config stop working.)"))
+        self.push_screen(FormModal(f"🔒 A locked copy of {name}'s config", fields, "Save", "success", validate), go)
 
     @staticmethod
     def _wg_peer_route(p: dict) -> str:
@@ -881,13 +931,7 @@
                 return
             text = (f"{msg}\n\nConfig for {peer['name']} (saved as {peer['conf_file']} — copy it to the device, "
                     "then delete it; it contains the device's private key):\n\n" + conf)
-            if shutil.which("qrencode"):
-                self._confirm(f"Device '{peer['name']}' added", text.replace("[", "\\["), "Show QR Code (for phones)",
-                              lambda: self._run_terminal_steps([["sh", "-c", f"qrencode -t ansiutf8 < {shlex.quote(peer['conf_file'])}"]],
-                                                               f"Scan this with the WireGuard app on {peer['name']}:"),
-                              "primary")
-            else:
-                self._show_text(f"Device '{peer['name']}' added", text + "\n(Install qrencode for a QR code for phones.)")
+            self._wg_peer_offer(f"Device '{peer['name']}' added", text, peer["name"], peer["conf_file"])
 
         self.push_screen(FormModal(f"➕ Add a device to {t['name']}", fields, "Create", "success", validate), go)
 

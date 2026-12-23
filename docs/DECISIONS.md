@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A device's config, locked with a password to send by email (owner, 2026-12-22)](#a-devices-config-locked-with-a-password-to-send-by-email-owner-2026-12-22)
 - [The "is it a secret?" answer is remembered per file (owner, 2026-12-22)](#the-is-it-a-secret-answer-is-remembered-per-file-owner-2026-12-22)
 - [Stopped containers start again last-stopped-first (owner, 2026-12-21)](#stopped-containers-start-again-last-stopped-first-owner-2026-12-21)
 - [NAT's interface is picked from a list, never only typed (owner, 2026-12-21)](#nats-interface-is-picked-from-a-list-never-only-typed-owner-2026-12-21)
@@ -136,6 +137,23 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A device's config, locked with a password to send by email (owner, 2026-12-22)
+
+The owner wanted to email a WireGuard config to a relative ("couldn't we just tar it with a password?"). A config holds
+the device's private key: whoever has the file can use the tunnel.
+
+- **Chosen:** 🔒 Save a copy locked with a password (from 📤 in the device's config window, after ➕ Add Device and from the
+  device's own menu). It's gpg's own password lock (`--symmetric`, AES-256, the slowest password stretching gpg offers),
+  the same tool the config backup already uses. The app makes the password: 7 words from a list of 256 everyday words
+  (56 bits, easy to read out on the phone) and shows it once; it's kept nowhere. The window says to tell it by phone or
+  text, never in the same email. 📥 Import Config… opens a `.gpg` file with its password (into a folder only you can read,
+  removed at once); without the app, `gpg -d` does, and the window says so.
+- **Not chosen:** a zip or 7z with a password (zip's old lock is weak, and 7z isn't on every Linux); a password the user
+  types (people pick short ones, and the file travels by email). A QR code stays the way for phones.
+- **For existing users:** nothing changes until they use it; the device files themselves are left as they were. The
+  window after ➕ Add Device now has one 📤 button for the QR code and the locked copy (it was "Show QR Code").
+- WireGuard add-on 15; no app version.
 
 ## The "is it a secret?" answer is remembered per file (owner, 2026-12-22)
 

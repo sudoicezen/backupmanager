@@ -607,6 +607,82 @@ def parse_wg_conf(text: str) -> tuple[dict, str]:
     return iface, priv
 
 
+# --- a device's config locked with a password, to send by email (owner, 2026-12-22) ---
+# 256 everyday words (8 bits each): easy to read out on the phone and to type.
+WG_LOCK_WORDS = tuple((
+    'apple arrow baker bamboo banjo barrel basket beach beaver bell bench berry bike bird blanket block boat '
+    'bottle bowl box bread brick bridge brush bucket bunny butter button cabin cactus cake camel camera candle '
+    'canoe carpet carrot castle cat cello chair chalk cherry chess chicken circle clock cloud clover coat cobra '
+    'coconut coffee comet cookie copper corn cotton cow crab crayon cricket crown cup curtain daisy desk diamond '
+    'dinner doctor dog dolphin donkey door dragon drum duck eagle earth egg elbow engine fabric falcon farm '
+    'feather fence field finger fire fish flag flute forest fork fossil fox frog garden ginger giraffe glass glove '
+    'goat gold grape grass guitar hammer harbor hat hawk helmet hill honey horse house iron island jacket jam '
+    'jelly jungle kettle key kitten ladder lake lamp lemon letter lily lion lizard lobster magnet mango maple '
+    'marble meadow melon mirror monkey moon moose motor mountain mouse muffin music needle nest noodle oak ocean '
+    'olive onion orange otter owl paddle panda paper parrot peach peanut pencil penguin pepper piano pickle pigeon '
+    'pillow pine pirate planet plum pocket pony potato pumpkin puppy rabbit radio rainbow river robin robot rocket '
+    'rose ruby saddle salmon sand scarf school shadow sheep shell ship shoe silver sister skate sled snail snow '
+    'soap sock sofa spider spoon squash star station stone storm sugar summer sun swan table tiger toast tomato '
+    'tractor train tree truck tulip turtle umbrella valley velvet violin wagon walnut water whale wheel window '
+    'winter wolf wood yellow zebra acorn badger cereal dentist fiddle hippo kayak lantern tunnel walrus'
+).split())
+# (gpg's slowest password stretching: each guess at a stolen file costs far more)
+WG_LOCK_S2K = ["--s2k-mode", "3", "--s2k-digest-algo", "SHA512", "--s2k-count", "65011712"]
+
+
+def wg_lock_words(n: int = 7) -> str:
+    """A new password of n random words (7 → 56 bits, stretched by gpg)."""
+    return " ".join(secrets.choice(WG_LOCK_WORDS) for _ in range(n))
+
+
+def wg_lock_conf(src, dest, password: str) -> tuple[bool, str]:
+    """Write a password-locked copy of a device's config (gpg, AES-256) to dest; only you can read it. The password
+    goes to gpg on its input, never on a command line. (ok, why not)."""
+    dest = Path(os.path.expanduser(str(dest)))
+    ok, err = _gpg_run(["--symmetric", "--cipher-algo", "AES256", *WG_LOCK_S2K, "-o", str(dest), str(src)], password)
+    if not ok:
+        with contextlib.suppress(OSError):
+            dest.unlink()
+        return False, err
+    with contextlib.suppress(OSError):
+        os.chmod(dest, 0o600)
+    return True, ""
+
+
+def wg_conf_locked(path) -> bool:
+    return str(path).strip().lower().endswith(".gpg")
+
+
+def wg_import_name(f) -> str:
+    """The interface name an imported file gets: its name without the last ending, and a locked file's .gpg (at most 15 letters)."""
+    f = Path(str(f))
+    if wg_conf_locked(f):
+        f = f.with_suffix("")
+    return re.sub(r"[^A-Za-z0-9_=+.-]", "", f.stem)[:15]
+
+
+def wg_read_conf_file(path: str, password: str = "") -> tuple[str, str]:
+    """(the text of a WireGuard config someone chose, why it can't be read). A password-locked one (.gpg) is opened with
+    password, into a folder only you can read next to your own device configs, and removed at once."""
+    if not wg_conf_locked(path):
+        return read_typed_file(path)
+    look = path_look(path)
+    if look != "file":
+        return "", cant_look_text(path) if look == "?" else f"{path} isn't a file"
+    if not password:
+        return "", "That file is locked with a password: type the password you were given."
+    if not gpg_binary():
+        return "", "Opening a locked file needs gpg (package gnupg)."
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".bm-wg-open-", dir=CONFIG_DIR) as d:
+        out = Path(d) / "device.conf"
+        ok, err = _gpg_run(["--decrypt", "-o", str(out), os.path.expanduser(str(path))], password)
+        if not ok:
+            return "", ("Wrong password (or the file was damaged on the way)." if re.search(r"(?i)bad session key|bad passphrase|decryption failed", err)
+                        else f"The locked file couldn't be opened: {err}")
+        return out.read_text(errors="replace"), ""
+
+
 # --- WireGuard tunnels set up outside this tool (wg-quick configs, NetworkManager, running interfaces) ---
 def wg_find_existing(known: set[str]) -> list[dict]:
     """Tunnels on this computer that aren't in the list yet. Works without root (a cached sudo adds the

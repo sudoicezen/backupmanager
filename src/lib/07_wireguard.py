@@ -85,26 +85,74 @@ def resolve_targets(text: str) -> tuple[list[str], str]:
     return list(dict.fromkeys(out)), ""
 
 
-def local_lan_networks() -> list[str]:
-    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
-    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
-    nets = []
-    # (tunnels by what they are, not only by name: an imported one is called after its file. Its own networks counted as this
-    # computer's LAN were kept OUT of it, and after "Everything" nearly the whole internet was)
+_NOT_LAN_PREFIXES = ("lo", "wg", "docker", "br-", "virbr", "veth", "vnet", "lxc", "tun", "tap", "zt")
+
+
+def tunnel_ifaces() -> set[str]:
+    """Network interfaces that are tunnels by what they are, not only by name: an imported one is called after its file."""
     tunnels = set()
     for kind in ("wireguard", "tun", "ovpn", "ovpn-dco"):      # (ovpn: OpenVPN's, done by the kernel)
         rc2, links = _run_quiet(["ip", "-j", "link", "show", "type", kind], timeout=10)
         with contextlib.suppress(ValueError, TypeError, AttributeError):
             tunnels |= {x.get("ifname", "") for x in json.loads(links or "[]")} if rc2 == 0 else set()
+    return tunnels
+
+
+def is_lan_iface(dev: str, tunnels: set[str]) -> bool:
+    """A real network of this computer — not a tunnel, a container's or a VM's bridge, or loopback."""
+    return bool(dev) and dev not in tunnels and not dev.startswith(_NOT_LAN_PREFIXES)
+
+
+def local_lan_networks() -> list[str]:
+    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
+    nets = []
+    # (tunnels by what they are: their own networks counted as this computer's LAN were kept OUT of it, and after
+    # "Everything" nearly the whole internet was)
+    tunnels = tunnel_ifaces()
     try:
         for r in json.loads(out) if rc == 0 else []:
             dev = r.get("dev", "")
             dst = r.get("dst", "")
-            if "/" in dst and dev not in tunnels and not dev.startswith(("wg", "docker", "br-", "virbr", "veth", "lxc", "tun", "tap", "zt")):
+            if "/" in dst and is_lan_iface(dev, tunnels):
                 nets.append(str(ipaddress.ip_network(dst, strict=False)))
     except (ValueError, TypeError):
         pass
     return list(dict.fromkeys(nets))
+
+
+def nat_iface_choices(keep: str = "") -> list[tuple[str, str]]:
+    """The interfaces NAT can send a tunnel's traffic out of, for a list to pick from (owner, 2026-12-21: a typed name
+    that doesn't exist — br0 for bridge0 — left NAT doing nothing, without a word). The one this computer reaches the
+    internet through comes first; `keep` (the one saved) is always offered. Each says its addresses."""
+    default, tunnels = default_route_iface(), tunnel_ifaces()
+    addrs: dict[str, list[str]] = {}
+    rc, out = _run_quiet(["ip", "-4", "-j", "addr", "show"], timeout=10)
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        for x in json.loads(out or "[]") if rc == 0 else []:
+            addrs[x.get("ifname", "")] = [f"{a.get('local')}/{a.get('prefixlen')}" for a in x.get("addr_info") or []
+                                          if a.get("local")]
+    rc, links = _run_quiet(["ip", "-j", "link", "show"], timeout=10)
+    names: list[str] = []
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        names = sorted({x.get("ifname", "") for x in json.loads(links or "[]")} - {""}) if rc == 0 else []
+    names = names or sorted(addrs)
+    names = [n for n in names if n in (default, keep) or is_lan_iface(n, tunnels)]
+    names.sort(key=lambda n: (n != default, n))
+    out_list = []
+    for n in names:
+        a = ", ".join(addrs.get(n) or []) or "no IPv4 address"
+        out_list.append((f"{n} — {a}" + (" (this computer's way to the internet)" if n == default else ""), n))
+    return out_list
+
+
+def nat_iface_problem(name: str) -> str | None:
+    """Why NAT can't use this interface name, or None."""
+    if wg_iface_problem(name):
+        return "That isn't an interface name (letters, digits or _=+.-, up to 15)."
+    if not wg_iface_up(name):      # (any interface that exists, up or not)
+        return f"There's no network interface called {name} on this computer (`ip -br link` lists them)."
+    return None
 
 
 def default_route_iface() -> str:

@@ -328,3 +328,32 @@ def test_a_merge_takes_the_more_careful_hold_and_says_so(quiet, x, y, want):
     BM.merge_jobs(a, b, "daily", "keep", "backup", "restic")
     assert BM.generate_restic_backup_files(a, {"restic_jobs": [a]})[0]
     assert f"\nHELD_DAYS={want} " in (BM.SCRIPTS_DIR / "restic-backup-ma.sh").read_text()
+
+
+def test_a_long_history_is_read_quickly_and_secrets_still_stay_out(quiet, monkeypatch, tmp_path):
+    """Writing all job files loads the history once per file, and each load asked "a secret?" for every entry: with a few
+    thousand entries that was minutes of a frozen-looking window (2026-12-22). Now each path is asked once — and a secret
+    is still found, also after the folders moved, and an SSH key whose .pub came later."""
+    d = BM.fh_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    paths = [str(BM.HOME / f"notes/file{n}.txt") for n in range(3000)]
+    (d / "index.json").write_text(json.dumps({"files": {p: {} for p in paths}, "versions": [{"path": p, "stored": None} for p in paths]}))
+    asked = []
+    real = BM._fh_secret_path
+    monkeypatch.setattr(BM, "_fh_secret_path", lambda p: asked.append(p) or real(p))
+    BM._FH_SECRET_SEEN.clear()
+    for _ in range(20):
+        assert len(BM.fh_load()["versions"]) == 3000
+    assert len(asked) <= 3000, f"asked {len(asked)} times for 3000 paths"
+    # still secrets: in the settings folder, after it moved, and a key that got its .pub later
+    assert BM.fh_secret_path(str(BM.CONFIG_DIR / "x.pass"))
+    monkeypatch.setattr(BM, "CONFIG_DIR", tmp_path / "cfg2")
+    assert BM.fh_secret_path(str(tmp_path / "cfg2" / "x.pass"))
+    ssh = tmp_path / "ssh"
+    ssh.mkdir()
+    monkeypatch.setattr(BM, "SSH_DIR", ssh)
+    key = ssh / "work"
+    key.write_text("k")
+    assert not BM.fh_secret_path(str(key))
+    (ssh / "work.pub").write_text("p")
+    assert BM.fh_secret_path(str(key))

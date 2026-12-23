@@ -22,9 +22,9 @@
       "notes": "a database's emptied folder keeps its owner; works on computers whose language isn't English"
     },
     "wireguard": {
-      "version": 13,
+      "version": 14,
       "core_min": "2026.12.10.254",
-      "notes": "a found tunnel that was started or stopped shows it after a refresh"
+      "notes": "NAT's network interface is picked from a list of this computer's own, and can be changed later in ⚙ Settings; a name that isn't there is refused, and a tunnel saved with one says so"
     },
     "firewall": {
       "version": 5,

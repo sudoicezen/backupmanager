@@ -61,7 +61,7 @@ bm_ct_wanted() {   # FILE.resume CLI NAME → another job that's running needs i
     return 1
 }
 bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
-    local f="$1" how cli c out st on by bad="" keep="" seen=$'\n' held=""
+    local f="$1" how cli c out st on by bad="" keep="" later="" seen=$'\n' held=""
     [[ -n "$f" ]] || return 0
     # (what this very run held, not what a run that was killed left behind)
     [[ "$(head -n 1 -- "${f%.resume}.held" 2>/dev/null)" == "$$ $(bm_ct_since $$)" ]] && held=$(tail -n +2 -- "${f%.resume}.held")
@@ -109,9 +109,21 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
             echo "$(date): WARNING: container $c isn't there any more — not started again"; bad+="container $c was stopped for this, and isn't there any more: start its app by hand"$'\n'
             continue
         fi
+        later+="$how $cli $c"$'\n'      # (tried once more after the others: one may need another one up first)
+    done < <(tac -- "$f" 2>/dev/null)   # (the last one stopped first: one that runs inside another's network — traefik in gerbil's
+                                        # — was stopped before it, and can only start after it, 2026-12-21)
+    while LC_ALL=C read -r how cli c; do
+        [[ -n "$c" ]] || continue
+        bm_ct_lock "$f"
+        st=$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)
+        if [[ "$st" != "true false" ]]; then
+            for out in 2 5 0; do "$cli" "$how" "$c" >/dev/null 2>&1 200>&- 204>&- 206>&- && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
+        else out=ok; fi
+        bm_ct_unlock
+        if [[ "$out" == ok ]]; then echo "$(date): ${how/unpause/resum}ed container $c again (after the others)"; continue; fi
         echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c (the next run tries again)"$'\n'
-        keep+="$how $cli $c"$'\n'
-    done < <(cat -- "$f" 2>/dev/null)
+        keep="$how $cli $c"$'\n'"$keep"      # (kept in the order they were stopped: the next run starts them from the end too)
+    done <<<"$later"
     while LC_ALL=C read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
         [[ "$how" == off && "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] || continue
         echo "$(date): WARNING: container $c wasn't running when this began, and was started before it ended"
@@ -190,7 +202,9 @@ def left_stopped() -> list[dict]:
             if Path(f"/proc/{int(pid)}/stat").read_text().rsplit(") ", 1)[1].split()[19] == since:
                 continue                                   # (its run is going on)
         still = False
-        for how, cli, name in {tuple(x.split(None, 2)) for x in lines if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")}:
+        # (in the order to start them: the last one stopped first, as the job does — not by name)
+        for how, cli, name in dict.fromkeys(tuple(x.split(None, 2)) for x in reversed(lines)
+                                            if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")):
             pre = ["sudo", "-n"] if f.parent == Path(ROOT_LIB_DIR) else []
             rc, st = _run_quiet(pre + [cli, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name], timeout=15)
             if (rc == 0 and st.strip() == "true false") or (rc != 0 and "no such" in st.lower()):
@@ -201,7 +215,7 @@ def left_stopped() -> list[dict]:
             out.append({"job": f.stem, "name": name, "cmd": shlex.join((["sudo"] if pre else []) + [cli, how, name]), "asked": rc == 0})
         if not still and f.parent == HOOKS_DIR:
             _forget_note(f, lines)
-    return sorted(out, key=lambda x: (x["job"], x["name"]))
+    return sorted(out, key=lambda x: x["job"])     # (stable: each job's in the order to start them)
 
 
 def pre_hook_bash(hook: str) -> str:

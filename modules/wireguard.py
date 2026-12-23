@@ -93,26 +93,74 @@ def resolve_targets(text: str) -> tuple[list[str], str]:
     return list(dict.fromkeys(out)), ""
 
 
-def local_lan_networks() -> list[str]:
-    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
-    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
-    nets = []
-    # (tunnels by what they are, not only by name: an imported one is called after its file. Its own networks counted as this
-    # computer's LAN were kept OUT of it, and after "Everything" nearly the whole internet was)
+_NOT_LAN_PREFIXES = ("lo", "wg", "docker", "br-", "virbr", "veth", "vnet", "lxc", "tun", "tap", "zt")
+
+
+def tunnel_ifaces() -> set[str]:
+    """Network interfaces that are tunnels by what they are, not only by name: an imported one is called after its file."""
     tunnels = set()
     for kind in ("wireguard", "tun", "ovpn", "ovpn-dco"):      # (ovpn: OpenVPN's, done by the kernel)
         rc2, links = _run_quiet(["ip", "-j", "link", "show", "type", kind], timeout=10)
         with contextlib.suppress(ValueError, TypeError, AttributeError):
             tunnels |= {x.get("ifname", "") for x in json.loads(links or "[]")} if rc2 == 0 else set()
+    return tunnels
+
+
+def is_lan_iface(dev: str, tunnels: set[str]) -> bool:
+    """A real network of this computer — not a tunnel, a container's or a VM's bridge, or loopback."""
+    return bool(dev) and dev not in tunnels and not dev.startswith(_NOT_LAN_PREFIXES)
+
+
+def local_lan_networks() -> list[str]:
+    """Directly attached IPv4 networks (not tunnels, containers or VM bridges)."""
+    rc, out = _run_quiet(["ip", "-4", "-j", "route", "show", "scope", "link"], timeout=10)
+    nets = []
+    # (tunnels by what they are: their own networks counted as this computer's LAN were kept OUT of it, and after
+    # "Everything" nearly the whole internet was)
+    tunnels = tunnel_ifaces()
     try:
         for r in json.loads(out) if rc == 0 else []:
             dev = r.get("dev", "")
             dst = r.get("dst", "")
-            if "/" in dst and dev not in tunnels and not dev.startswith(("wg", "docker", "br-", "virbr", "veth", "lxc", "tun", "tap", "zt")):
+            if "/" in dst and is_lan_iface(dev, tunnels):
                 nets.append(str(ipaddress.ip_network(dst, strict=False)))
     except (ValueError, TypeError):
         pass
     return list(dict.fromkeys(nets))
+
+
+def nat_iface_choices(keep: str = "") -> list[tuple[str, str]]:
+    """The interfaces NAT can send a tunnel's traffic out of, for a list to pick from (owner, 2026-12-21: a typed name
+    that doesn't exist — br0 for bridge0 — left NAT doing nothing, without a word). The one this computer reaches the
+    internet through comes first; `keep` (the one saved) is always offered. Each says its addresses."""
+    default, tunnels = default_route_iface(), tunnel_ifaces()
+    addrs: dict[str, list[str]] = {}
+    rc, out = _run_quiet(["ip", "-4", "-j", "addr", "show"], timeout=10)
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        for x in json.loads(out or "[]") if rc == 0 else []:
+            addrs[x.get("ifname", "")] = [f"{a.get('local')}/{a.get('prefixlen')}" for a in x.get("addr_info") or []
+                                          if a.get("local")]
+    rc, links = _run_quiet(["ip", "-j", "link", "show"], timeout=10)
+    names: list[str] = []
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        names = sorted({x.get("ifname", "") for x in json.loads(links or "[]")} - {""}) if rc == 0 else []
+    names = names or sorted(addrs)
+    names = [n for n in names if n in (default, keep) or is_lan_iface(n, tunnels)]
+    names.sort(key=lambda n: (n != default, n))
+    out_list = []
+    for n in names:
+        a = ", ".join(addrs.get(n) or []) or "no IPv4 address"
+        out_list.append((f"{n} — {a}" + (" (this computer's way to the internet)" if n == default else ""), n))
+    return out_list
+
+
+def nat_iface_problem(name: str) -> str | None:
+    """Why NAT can't use this interface name, or None."""
+    if wg_iface_problem(name):
+        return "That isn't an interface name (letters, digits or _=+.-, up to 15)."
+    if not wg_iface_up(name):      # (any interface that exists, up or not)
+        return f"There's no network interface called {name} on this computer (`ip -br link` lists them)."
+    return None
 
 
 def default_route_iface() -> str:
@@ -928,6 +976,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             r = tun.get("routing") or {}
             if tun.get("role") == "server":
                 route = "NAT to " + tun["wan"] if tun.get("nat") else "tunnel only"
+                if tun.get("nat") and nat_iface_problem(tun.get("wan") or ""):   # (a name typed wrong: NAT does nothing)
+                    route = f"⚠️ NAT to {tun.get('wan') or '?'}: no such interface here — fix it in ⚙ Settings"
                 where = f"listens :{tun.get('listen_port')}"
             else:
                 route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
@@ -1124,6 +1174,40 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                          lambda v: (self._wg_new_server() if v["role"] == "server" else self._wg_new_client())
                          if v else None)
 
+    def _wg_wan_fields(self, nat: bool, wan: str) -> list[dict]:
+        """NAT and the interface it sends out of: picked from this computer's own (a typed name that didn't exist left NAT
+        doing nothing); ✏️ for a name the list doesn't show."""
+        choices = nat_iface_choices(keep=wan)
+        known = {n for _l, n in choices}
+        pick = wan if wan in known else (choices[0][1] if choices and not wan else "__other")
+        return [
+            {"kind": "checkbox", "id": "nat", "value": nat,
+             "label": "Let devices reach my network and the internet through this computer — turns on IP "
+                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
+            {"kind": "select", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
+             "value": pick, "options": [*choices, ("✏️ Another name (type it below)", "__other")]},
+            {"kind": "input", "id": "wan_other", "label": "…its name, only with ✏️ Another name:",
+             "value": wan if pick == "__other" else ""},
+        ]
+
+    @staticmethod
+    def _wg_wan(v: dict) -> str:
+        return (v.get("wan_other") or "").strip() if v.get("wan") == "__other" else (v.get("wan") or "").strip()
+
+    @classmethod
+    def _wg_wan_problem(cls, v: dict) -> str | None:
+        if not v.get("nat"):
+            return None
+        wan = cls._wg_wan(v)
+        if not wan:
+            return "Pick the network interface for NAT, or type its name."
+        bad = nat_iface_problem(wan)
+        if bad:
+            return bad
+        if not shutil.which("iptables"):
+            return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
+        return None
+
     def _wg_new_server(self) -> None:
         fw = firewall_kind()
         wan = default_route_iface()
@@ -1135,11 +1219,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             {"kind": "input", "id": "endpoint", "label": "How devices reach this computer — public IP or DNS name "
                                                          "(used in their configs; forward the UDP port on your router):",
              "value": socket.getfqdn() if "." in socket.getfqdn() else ""},
-            {"kind": "checkbox", "id": "nat", "value": False,
-             "label": "Let devices reach my network and the internet through this computer — turns on IP "
-                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
-            {"kind": "input", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
-             "value": wan},
+            *self._wg_wan_fields(False, wan),
             {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
                                       "devices can reach everything it can. IP forwarding stays on until reboot "
                                       "after the tunnel stops.[/yellow]"},
@@ -1167,11 +1247,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                 return "Address must look like 10.8.0.1/24."
             if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "Port must be 1–65535."
-            if v["nat"] and not v["wan"].strip():
-                return "Enter the network interface for NAT (e.g. eth0)."
-            if v["nat"] and not shutil.which("iptables"):
-                return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
-            return None
+            return self._wg_wan_problem(v)
 
         def go(v: dict | None) -> None:
             if not v:
@@ -1184,7 +1260,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             port = int(v["port"])
             t = {"name": v["name"].strip(), "role": "server", "address": v["address"].strip(), "listen_port": port,
                  "public_key": pub, "endpoint_host": v["endpoint"].strip(), "nat": bool(v["nat"]),
-                 "wan": v["wan"].strip(), "peers": []}
+                 "wan": self._wg_wan(v), "peers": []}
             self._wg_finish_new(t, priv, v["start"], v["boot"], self._wg_fw_steps(fw, port) if v.get("fw") else [],
                                 f"Server public key: {pub}\nNext: ➕ Add Device… or 📦 Deploy to Hosts…")
 
@@ -1538,8 +1614,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
         return peer, conf
 
     def _wg_settings(self) -> None:
-        """⚙ A tunnel's connection settings after it was made: MTU; for a tunnel to a server, that server's address
-        (when it moved) and the keep-alive."""
+        """⚙ A tunnel's connection settings after it was made: MTU; for a server, NAT and its interface; for a tunnel to a
+        server, that server's address (when it moved) and the keep-alive."""
         t = self._wg_selected(editing=True)
         if not t:
             return
@@ -1555,6 +1631,9 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                                                      "home routers; 0 = off):",
                         "value": str(srv.get("keepalive") or "0")}]
 
+        server = t.get("role") == "server"
+        if server:
+            fields += self._wg_wan_fields(bool(t.get("nat")), t.get("wan") or "")
         via = wg_via_tunnel(wg_ssh_client(), t) if wg_ssh_client() else False
         if via:
             fields.append({"kind": "checkbox", "id": "ok_cut", "value": False,
@@ -1572,7 +1651,7 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                     return "Server address: host:port, e.g. vpn.example.com:51820."
                 if not v["keepalive"].strip().isdecimal() or int(v["keepalive"]) > 3600:
                     return "Keep-alive: seconds, 0 to 3600."
-            return None
+            return self._wg_wan_problem(v) if server else None
 
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
@@ -1580,6 +1659,8 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
             before = json.loads(json.dumps(t))
             was_up = wg_iface_up(t["name"])
             t["mtu"] = v["mtu"].strip()
+            if server:
+                t["nat"], t["wan"] = bool(v["nat"]), self._wg_wan(v) if v["nat"] else (t.get("wan") or "")
             if client:
                 was = srv.get("endpoint", "")
                 srv["endpoint"] = v["endpoint"].strip()

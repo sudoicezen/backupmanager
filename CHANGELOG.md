@@ -5,6 +5,24 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.22.1
+
+**A restic backup that also copies to a second place no longer fails every night with restic 0.20.** The newest restic
+refuses a copy that names one snapshot and also gives the job's tag. It copied the snapshot, then reported an error. So
+every copy after the first was called a failure, and the next run copied every snapshot again, bringing back the old ones
+your second place's own clean-up had just removed. Now only the snapshot is named. Your job files are written again once,
+after you say yes (settings format 47).
+
+- **Containers a backup stopped are started again last-stopped-first,** and one that still won't start is tried again after
+  the others. A container that runs inside another one's network (Pangolin's traefik inside gerbil's) was started before
+  that one, couldn't start, and stayed down after every backup. (The same job-file rewrite as above.)
+- **WireGuard add-on (14): NAT's network interface is picked from a list** of this computer's own, each with its address,
+  the one to the internet first. A typed name that wasn't there (`br0` for `bridge0`) left NAT doing nothing, without a
+  word. Such a name is now refused, a tunnel saved with one says so on the page, and it can be changed later in ⚙ Settings.
+- **Writing all job files again no longer seems stuck with a long file history.** The app checked every saved version for
+  passwords each time it saved a file, which could take minutes with a few thousand versions. Now each file is checked once,
+  and secrets are still left out.
+
 ### 2026.12.21.1
 
 **One page for the programs the app uses.** System had two pages for them: "Packages & Warnings" and "Tool Updates". Now there is one:

@@ -15,6 +15,8 @@
             r = tun.get("routing") or {}
             if tun.get("role") == "server":
                 route = "NAT to " + tun["wan"] if tun.get("nat") else "tunnel only"
+                if tun.get("nat") and nat_iface_problem(tun.get("wan") or ""):   # (a name typed wrong: NAT does nothing)
+                    route = f"⚠️ NAT to {tun.get('wan') or '?'}: no such interface here — fix it in ⚙ Settings"
                 where = f"listens :{tun.get('listen_port')}"
             else:
                 route = {"full": "everything", "split": "only some networks", "tunnel": "tunnel network",
@@ -211,6 +213,40 @@
                          lambda v: (self._wg_new_server() if v["role"] == "server" else self._wg_new_client())
                          if v else None)
 
+    def _wg_wan_fields(self, nat: bool, wan: str) -> list[dict]:
+        """NAT and the interface it sends out of: picked from this computer's own (a typed name that didn't exist left NAT
+        doing nothing); ✏️ for a name the list doesn't show."""
+        choices = nat_iface_choices(keep=wan)
+        known = {n for _l, n in choices}
+        pick = wan if wan in known else (choices[0][1] if choices and not wan else "__other")
+        return [
+            {"kind": "checkbox", "id": "nat", "value": nat,
+             "label": "Let devices reach my network and the internet through this computer — turns on IP "
+                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
+            {"kind": "select", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
+             "value": pick, "options": [*choices, ("✏️ Another name (type it below)", "__other")]},
+            {"kind": "input", "id": "wan_other", "label": "…its name, only with ✏️ Another name:",
+             "value": wan if pick == "__other" else ""},
+        ]
+
+    @staticmethod
+    def _wg_wan(v: dict) -> str:
+        return (v.get("wan_other") or "").strip() if v.get("wan") == "__other" else (v.get("wan") or "").strip()
+
+    @classmethod
+    def _wg_wan_problem(cls, v: dict) -> str | None:
+        if not v.get("nat"):
+            return None
+        wan = cls._wg_wan(v)
+        if not wan:
+            return "Pick the network interface for NAT, or type its name."
+        bad = nat_iface_problem(wan)
+        if bad:
+            return bad
+        if not shutil.which("iptables"):
+            return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
+        return None
+
     def _wg_new_server(self) -> None:
         fw = firewall_kind()
         wan = default_route_iface()
@@ -222,11 +258,7 @@
             {"kind": "input", "id": "endpoint", "label": "How devices reach this computer — public IP or DNS name "
                                                          "(used in their configs; forward the UDP port on your router):",
              "value": socket.getfqdn() if "." in socket.getfqdn() else ""},
-            {"kind": "checkbox", "id": "nat", "value": False,
-             "label": "Let devices reach my network and the internet through this computer — turns on IP "
-                      "forwarding and adds NAT (iptables) rules while the tunnel is up"},
-            {"kind": "input", "id": "wan", "label": "Network interface towards your LAN / internet (for NAT):",
-             "value": wan},
+            *self._wg_wan_fields(False, wan),
             {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
                                       "devices can reach everything it can. IP forwarding stays on until reboot "
                                       "after the tunnel stops.[/yellow]"},
@@ -254,11 +286,7 @@
                 return "Address must look like 10.8.0.1/24."
             if not v["port"].strip().isdecimal() or not 1 <= int(v["port"]) <= 65535:
                 return "Port must be 1–65535."
-            if v["nat"] and not v["wan"].strip():
-                return "Enter the network interface for NAT (e.g. eth0)."
-            if v["nat"] and not shutil.which("iptables"):
-                return "NAT needs iptables (iptables-nft), which isn't installed — untick NAT or install it."
-            return None
+            return self._wg_wan_problem(v)
 
         def go(v: dict | None) -> None:
             if not v:
@@ -271,7 +299,7 @@
             port = int(v["port"])
             t = {"name": v["name"].strip(), "role": "server", "address": v["address"].strip(), "listen_port": port,
                  "public_key": pub, "endpoint_host": v["endpoint"].strip(), "nat": bool(v["nat"]),
-                 "wan": v["wan"].strip(), "peers": []}
+                 "wan": self._wg_wan(v), "peers": []}
             self._wg_finish_new(t, priv, v["start"], v["boot"], self._wg_fw_steps(fw, port) if v.get("fw") else [],
                                 f"Server public key: {pub}\nNext: ➕ Add Device… or 📦 Deploy to Hosts…")
 
@@ -625,8 +653,8 @@
         return peer, conf
 
     def _wg_settings(self) -> None:
-        """⚙ A tunnel's connection settings after it was made: MTU; for a tunnel to a server, that server's address
-        (when it moved) and the keep-alive."""
+        """⚙ A tunnel's connection settings after it was made: MTU; for a server, NAT and its interface; for a tunnel to a
+        server, that server's address (when it moved) and the keep-alive."""
         t = self._wg_selected(editing=True)
         if not t:
             return
@@ -642,6 +670,9 @@
                                                                      "home routers; 0 = off):",
                         "value": str(srv.get("keepalive") or "0")}]
 
+        server = t.get("role") == "server"
+        if server:
+            fields += self._wg_wan_fields(bool(t.get("nat")), t.get("wan") or "")
         via = wg_via_tunnel(wg_ssh_client(), t) if wg_ssh_client() else False
         if via:
             fields.append({"kind": "checkbox", "id": "ok_cut", "value": False,
@@ -659,7 +690,7 @@
                     return "Server address: host:port, e.g. vpn.example.com:51820."
                 if not v["keepalive"].strip().isdecimal() or int(v["keepalive"]) > 3600:
                     return "Keep-alive: seconds, 0 to 3600."
-            return None
+            return self._wg_wan_problem(v) if server else None
 
         def go(v: dict | None) -> None:
             if not v or not self._prime_sudo():
@@ -667,6 +698,8 @@
             before = json.loads(json.dumps(t))
             was_up = wg_iface_up(t["name"])
             t["mtu"] = v["mtu"].strip()
+            if server:
+                t["nat"], t["wan"] = bool(v["nat"]), self._wg_wan(v) if v["nat"] else (t.get("wan") or "")
             if client:
                 was = srv.get("endpoint", "")
                 srv["endpoint"] = v["endpoint"].strip()

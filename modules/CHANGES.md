@@ -117,6 +117,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **14** (2026-12-21) — NAT's network interface is picked from a list of this computer's own (each with its address; the one to the internet first), and can be changed later in ⚙ Settings. A typed name that isn't there is refused: NAT did nothing with one, without a word. A tunnel saved with such a name says so on the page.
 - **13** (2026-12-20) — a found tunnel that was started or stopped shows it after a refresh.
 - **12** (2026-12-20) — re-issuing a device keeps its own config file: two devices named the same way never overwrite each other's private key.
 - **11** (2026-12-20) — a config is on the disk before it takes the old one's place, here and on the other computer.

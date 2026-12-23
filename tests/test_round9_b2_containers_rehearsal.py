@@ -31,7 +31,11 @@ case "$1" in
           for _ in $(seq 400); do [[ -e "$D/wait.$n" ]] || break; sleep 0.1; done ;;
     pause) echo "true true" > "$D/ct/$n" ;;
     unpause) [[ "$(cat "$D/ct/$n")" == "true true" ]] || { echo "not paused" >&2; exit 1; }; echo "true false" > "$D/ct/$n" ;;
-    start) [[ -f "$D/ct/$n" ]] && echo "true false" > "$D/ct/$n" ;;
+    start) [[ -f "$D/ct/$n" ]] || exit 1
+           # (needs.NAME: it runs inside that one's network — network_mode: service:X — and can't start while that one is down)
+           if [[ -f "$D/needs.$n" ]] && [[ "$(cat "$D/ct/$(cat "$D/needs.$n")")" != "true false" ]]; then
+               echo "Error response from daemon: cannot join network of a non running container" >&2; exit 1; fi
+           echo "true false" > "$D/ct/$n" ;;
 esac
 """
 
@@ -45,6 +49,7 @@ class World:
         for n in ("SCRIPTS_DIR", "SYSTEMD_USER_DIR", "RESTIC_LOGS_DIR", "HOOKS_DIR"):
             monkeypatch.setattr(BM, n, tmp_path / n)
             (tmp_path / n).mkdir()
+        monkeypatch.setattr(BM, "SYNC_LOGS_DIR", tmp_path / "SYNC_LOGS_DIR")     # (its own: the shared one holds other tests' syncs, 2026-12-22)
         monkeypatch.setattr(BM, "run_systemctl_user", lambda *a, **k: (True, ""))
         monkeypatch.setattr(BM, "container_cli_plain", lambda: "docker")
         (tmp_path / "ct").mkdir()
@@ -148,6 +153,39 @@ def test_a_container_that_couldnt_be_started_is_tried_again(tmp_path, monkeypatc
     n = len(w.calls("start"))
     assert w.run() == 0 and len(w.calls("start")) == n + 1 and w.ct("web") == "true false"      # (an ordinary run: once)
     assert not w.note.exists() and not w.note.with_suffix(".held").exists()
+
+
+def test_a_container_that_wont_start_is_given_time_between_tries(tmp_path, monkeypatch):
+    """A service that needs a moment gets it: 2, 5 and 10 seconds between the first tries, 2 and 5 after the others — never a
+    wait after the last try, and never all tries at once (break-it check, 2026-12-22: no test noticed the waits gone)."""
+    w = World(tmp_path, monkeypatch)
+    w.env.pop("BM_RESUME_WAIT")
+    fake(tmp_path / "bin", "sleep", f'echo "$1" >> {shlex.quote(str(tmp_path))}/slept\n')
+    w.ct("web", "true false")
+    w.job("sync", "slowsync", "web")
+    (tmp_path / "gone.after.stop").touch()
+    w.run()
+    assert w.ct("web") == "false false", w.out()[-2500:]
+    slept = (tmp_path / "slept").read_text().split() if (tmp_path / "slept").exists() else []
+    assert " 2 5 10 2 5 " in f" {' '.join(slept)} ", (slept, w.out()[-2500:])
+
+
+@pytest.mark.parametrize("order", [("traefik", "gerbil", "pangolin"), ("gerbil", "traefik", "pangolin")])
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_container_inside_anothers_network_is_started_after_it(tmp_path, monkeypatch, kind, order):
+    """2026-12-21, a Pangolin stack: traefik runs in gerbil's network (network_mode: service:gerbil). The job stopped traefik,
+    gerbil, pangolin and started them again in that same order: traefik couldn't start while gerbil was down, and stayed down.
+    The last one stopped is started first, and one that still won't start is tried again after the others — whatever order
+    the step lists them in."""
+    w = World(tmp_path, monkeypatch)
+    for c in order:
+        w.ct(c, "true false")
+    (tmp_path / "needs.traefik").write_text("gerbil\n")
+    w.job(kind, f"net{kind}", *order)
+    assert w.run() == 0, w.out()[-2500:]
+    assert [w.ct(c) for c in order] == ["true false"] * 3, w.out()[-2500:]
+    assert not w.note.exists() and "start it by hand" not in w.out(), w.out()[-2500:]
+    assert [x.split()[-1] for x in w.calls("start")][:1] == ["pangolin"]     # (the last one stopped, first)
 
 
 @pytest.mark.parametrize("kind", KINDS)

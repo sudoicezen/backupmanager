@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.21.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.22.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -30800,7 +30800,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "50fe30467bc37b6755e50c46ec8b575596d7afa5c4cfd507f92773752d5d1271", "requires": [],
+                  "sha256": "3f3302d67407fb9112f042b5b9fd66994987c3cbb007289f8c6702e9a3c9407a", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -30846,7 +30846,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 14, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 13, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 14, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 14, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 
@@ -34405,7 +34405,7 @@ bm_ct_wanted() {   # FILE.resume CLI NAME → another job that's running needs i
     return 1
 }
 bm_resume_containers() {   # start / unpause the containers the pre-steps stopped — also after a failure
-    local f="$1" how cli c out st on by bad="" keep="" seen=$'\n' held=""
+    local f="$1" how cli c out st on by bad="" keep="" later="" seen=$'\n' held=""
     [[ -n "$f" ]] || return 0
     # (what this very run held, not what a run that was killed left behind)
     [[ "$(head -n 1 -- "${f%.resume}.held" 2>/dev/null)" == "$$ $(bm_ct_since $$)" ]] && held=$(tail -n +2 -- "${f%.resume}.held")
@@ -34453,9 +34453,21 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
             echo "$(date): WARNING: container $c isn't there any more — not started again"; bad+="container $c was stopped for this, and isn't there any more: start its app by hand"$'\n'
             continue
         fi
+        later+="$how $cli $c"$'\n'      # (tried once more after the others: one may need another one up first)
+    done < <(tac -- "$f" 2>/dev/null)   # (the last one stopped first: one that runs inside another's network — traefik in gerbil's
+                                        # — was stopped before it, and can only start after it, 2026-12-21)
+    while LC_ALL=C read -r how cli c; do
+        [[ -n "$c" ]] || continue
+        bm_ct_lock "$f"
+        st=$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)
+        if [[ "$st" != "true false" ]]; then
+            for out in 2 5 0; do "$cli" "$how" "$c" >/dev/null 2>&1 200>&- 204>&- 206>&- && { out=ok; break; }; [[ "$out" == 0 ]] || sleep "${BM_RESUME_WAIT:-$out}"; done
+        else out=ok; fi
+        bm_ct_unlock
+        if [[ "$out" == ok ]]; then echo "$(date): ${how/unpause/resum}ed container $c again (after the others)"; continue; fi
         echo "$(date): WARNING: couldn't $how container $c — start it by hand"; bad+="container $c is still down: $cli $how $c (the next run tries again)"$'\n'
-        keep+="$how $cli $c"$'\n'
-    done < <(cat -- "$f" 2>/dev/null)
+        keep="$how $cli $c"$'\n'"$keep"      # (kept in the order they were stopped: the next run starts them from the end too)
+    done <<<"$later"
     while LC_ALL=C read -r how cli c; do      # (found stopped, so nothing was noted: one of root's jobs may have stopped it, or one of yours)
         [[ "$how" == off && "$("$cli" inspect -f '{{.State.Running}} {{.State.Paused}}' "$c" 2>/dev/null)" == "true false" ]] || continue
         echo "$(date): WARNING: container $c wasn't running when this began, and was started before it ended"
@@ -34534,7 +34546,9 @@ def left_stopped() -> list[dict]:
             if Path(f"/proc/{int(pid)}/stat").read_text().rsplit(") ", 1)[1].split()[19] == since:
                 continue                                   # (its run is going on)
         still = False
-        for how, cli, name in {tuple(x.split(None, 2)) for x in lines if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")}:
+        # (in the order to start them: the last one stopped first, as the job does — not by name)
+        for how, cli, name in dict.fromkeys(tuple(x.split(None, 2)) for x in reversed(lines)
+                                            if len(x.split(None, 2)) == 3 and x.split()[1] in ("docker", "podman")):
             pre = ["sudo", "-n"] if f.parent == Path(ROOT_LIB_DIR) else []
             rc, st = _run_quiet(pre + [cli, "inspect", "-f", "{{.State.Running}} {{.State.Paused}}", name], timeout=15)
             if (rc == 0 and st.strip() == "true false") or (rc != 0 and "no such" in st.lower()):
@@ -34545,7 +34559,7 @@ def left_stopped() -> list[dict]:
             out.append({"job": f.stem, "name": name, "cmd": shlex.join((["sudo"] if pre else []) + [cli, how, name]), "asked": rc == 0})
         if not still and f.parent == HOOKS_DIR:
             _forget_note(f, lines)
-    return sorted(out, key=lambda x: (x["job"], x["name"]))
+    return sorted(out, key=lambda x: x["job"])     # (stable: each job's in the order to start them)
 
 
 def pre_hook_bash(hook: str) -> str:
@@ -48753,10 +48767,28 @@ def _fh_stored_path(v: dict, d: Path | None = None) -> Path:
     return own if os.path.exists(own) else d / "v" / v["stored"]
 
 
+_FH_SECRET_SEEN: dict = {}
+
+
 def fh_secret_path(path: str) -> bool:
     """Passwords, logins, keys and root's private copies: never copied into the history (it lives in your home
-    folder and goes into config backups — a root-only secret would end up readable by your user)."""
+    folder and goes into config backups — a root-only secret would end up readable by your user).
+    Remembered per path: every load of the history asks it for each entry, and writing all job files loads it hundreds
+    of times — minutes with a long history (2026-12-22). SSH keys are looked at each time (their .pub may come later)."""
     p = str(path)
+    if Path(p).parent == SSH_DIR:
+        return _fh_secret_path(p)
+    key = (p, str(HOME), str(CONFIG_DIR), str(BR_SECRET_DIR), str(CRED_DIR), str(ROOT_REP_DIR), str(ROOT_SYNC_STATE_DIR),
+           str(OUTBOX_BASE), str(ROOT_LIB_DIR))     # (folders tests move: never an answer for another one)
+    hit = _FH_SECRET_SEEN.get(key)
+    if hit is None:
+        if len(_FH_SECRET_SEEN) > 100000:
+            _FH_SECRET_SEEN.clear()
+        hit = _FH_SECRET_SEEN[key] = _fh_secret_path(p)
+    return hit
+
+
+def _fh_secret_path(p: str) -> bool:
     # (/etc/wireguard written out: WG_DIR lives in a module that may not be installed)
     dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, Path("/etc/wireguard"), ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
     name = secret_base_name(os.path.basename(p))

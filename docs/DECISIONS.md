@@ -8,6 +8,9 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The "is it a secret?" answer is remembered per file (owner, 2026-12-22)](#the-is-it-a-secret-answer-is-remembered-per-file-owner-2026-12-22)
+- [Stopped containers start again last-stopped-first (owner, 2026-12-21)](#stopped-containers-start-again-last-stopped-first-owner-2026-12-21)
+- [NAT's interface is picked from a list, never only typed (owner, 2026-12-21)](#nats-interface-is-picked-from-a-list-never-only-typed-owner-2026-12-21)
 - [A restic copy names one snapshot without the job's tag (decided 2026-12-21)](#a-restic-copy-names-one-snapshot-without-the-jobs-tag-decided-2026-12-21)
 - [The weekly check tells the owner (decided 2026-12-20)](#the-weekly-check-tells-the-owner-decided-2026-12-20)
 - [A backup script answers "can you run?" (2026-12-20)](#a-backup-script-answers-can-you-run-2026-12-20)
@@ -133,6 +136,46 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The "is it a secret?" answer is remembered per file (owner, 2026-12-22)
+
+Writing all job files again (the once-per-format rewrite) loads the file history for every file it saves, and every load
+asked `fh_secret_path` about every entry: about 1.2 million questions and over 7 minutes with ~4,600 entries, found when
+the Doctor test timed out in a cluttered home. The answer is now remembered per path, together with the folders it depends
+on (tests move them), so a moved settings folder never gets an old answer. SSH keys are asked each time: whether a key is
+private depends on a `.pub` beside it, which may come later. Weighed: loading the index once for the whole rewrite — a
+bigger change to how history is saved, for the same gain. A test counts the questions and proves secrets still stay out.
+
+## Stopped containers start again last-stopped-first (owner, 2026-12-21)
+
+A pre-backup step that stops containers started them again in the order it had stopped them. On the owner's VPS the
+Pangolin stack's traefik runs inside gerbil's network (`network_mode: service:gerbil`); stopped traefik, gerbil, pangolin,
+it was started traefik first, couldn't join a network that wasn't there, and stayed down after the backup (the alert said
+"start it by hand"; a reboot didn't help either).
+
+**Chosen:** the last one stopped is started first, and one that still won't start is tried once more after all the others.
+Reading `depends_on` / `network_mode` from compose files was weighed: more code and more ways to be wrong, while the two
+simple rules cover any order a step lists. The Doctor's "left stopped" rows list them in the same order. Asked first, the
+owner said: fix it if other stacks can meet it too.
+
+**For the owner's own stack:** stopping isn't needed at all there — the backup's way home runs through those containers.
+A ➕ Dump SQLite step copies Pangolin's database while it runs.
+
+**For people already using it:** their job files are written again with the settings-format 47 rewrite of this release.
+
+## NAT's interface is picked from a list, never only typed (owner, 2026-12-21)
+
+A WireGuard server's NAT sends the tunnel's traffic out of one network interface. It was a text box, filled in with the
+one the internet goes through; a name typed over it was never checked. On the owner's server `br0` was saved for
+`bridge0`: the tunnel came up, NAT did nothing, and a phone reached the server but nothing behind it.
+
+**Chosen:** a list of this computer's own interfaces with their addresses, the internet one first, chosen already. Left
+out: loopback, tunnels (by name and by kind, as the LAN list already did — one shared rule now), containers' and VMs'
+bridges. "✏️ Another name" stays for an interface the list doesn't show, and a name that isn't on this computer is
+refused. NAT and its interface can be changed later in ⚙ Settings (a tunnel had to be made again for it). A tunnel saved
+with a missing name says so on the page.
+
+**For people already using it:** nothing changes until they open ⚙ Settings; a wrong saved name shows ⚠️ on the page.
 
 ## A restic copy names one snapshot without the job's tag (decided 2026-12-21)
 

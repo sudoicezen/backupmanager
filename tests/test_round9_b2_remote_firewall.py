@@ -1,6 +1,7 @@
 """Round 9 of the microscope review, batch 2, area remote-firewall: the order of ufw's rules, scp, WireGuard, SSH keys, shares.
 Every test runs the thing itself: the function, the script, or the app without a screen."""
 import copy
+import json
 import os
 import pwd
 import shutil
@@ -719,3 +720,72 @@ async def test_an_import_keeps_out_the_servers_it_can_find(bm, monkeypatch, tmp_
         if first:
             assert "office.example.com" in note and t["routing"]["exclude"] == ["198.51.100.7/32", "203.0.113.9/32"]
             assert not bm.wg_covers(t["peers"][1]["allowed_ips"], "203.0.113.9") and t["peers"][0]["allowed_ips"] == "10.20.0.0/16"
+
+
+def _links(monkeypatch, exist=("enp6s0", "bridge0", "wg0", "wg1", "docker0", "veth12", "virbr0", "vnet9", "lo", "office")):
+    """A computer like the owner's server: its address on a bridge, tunnels, containers and VMs beside it."""
+    addrs = {"bridge0": "192.168.1.4", "wg1": "10.8.0.1", "virbr0": "192.168.122.1", "lo": "127.0.0.1"}
+
+    def run(cmd, timeout=0, **k):
+        if cmd == ["ip", "-4", "-j", "route", "show", "default"]:
+            return 0, json.dumps([{"dst": "default", "dev": "bridge0"}])
+        if cmd == ["ip", "-j", "link", "show"]:
+            return 0, json.dumps([{"ifname": n} for n in exist])
+        if cmd[:5] == ["ip", "-j", "link", "show", "type"]:
+            return 0, json.dumps([{"ifname": "office"}] if cmd[-1] == "wireguard" else [])
+        if cmd == ["ip", "-4", "-j", "addr", "show"]:
+            return 0, json.dumps([{"ifname": n, "addr_info": [{"local": a, "prefixlen": 24}]} for n, a in addrs.items()])
+        return 1, ""
+    monkeypatch.setattr(BM, "_run_quiet", run)
+    monkeypatch.setattr(BM, "wg_iface_up", lambda name: name in exist)
+
+
+def test_nat_is_picked_from_this_computers_own_interfaces(monkeypatch):
+    """The owner, 2026-12-21: NAT was set to br0 on a server whose interface is bridge0 — typed, never checked, and NAT
+    did nothing. The list holds this computer's real networks, the way to the internet first; never a tunnel (by name
+    or by kind), a container's, a VM's or loopback."""
+    _links(monkeypatch)
+    ch = BM.nat_iface_choices()
+    assert [n for _l, n in ch] == ["bridge0", "enp6s0"]
+    assert "192.168.1.4/24" in ch[0][0] and "internet" in ch[0][0] and "no IPv4 address" in ch[1][0]
+    assert [n for _l, n in BM.nat_iface_choices(keep="vnet9")][-1] == "vnet9"     # (the saved one is always there)
+    assert BM.nat_iface_problem("bridge0") is None
+    assert "no network interface called br0" in BM.nat_iface_problem("br0")
+    assert BM.nat_iface_problem("a b") and BM.nat_iface_problem("")
+
+
+def test_nat_interface_in_the_forms(monkeypatch):
+    """New server: the list, its first entry chosen; a name that isn't there refused. ⚙ Settings: a server's NAT can be
+    changed later, and a tunnel saved with a missing name opens on ✏️ with that name, refused until it's fixed."""
+    _links(monkeypatch)
+    monkeypatch.setattr(BM.shutil, "which", lambda x: "/usr/sbin/" + x)
+    app = _bare(monkeypatch, wg_tunnels=[])
+    monkeypatch.setattr(app, "_wg_finish_new", lambda t, *a: app.state["wg_tunnels"].append(t))
+    monkeypatch.setattr(BM, "wg_genkey", lambda: ("priv", "pub"))
+    app._wg_new_server()
+    modal, cb = app.windows[-1]
+    v = _answers(modal)
+    assert v["wan"] == "bridge0"
+    validate = modal.validate
+    assert validate(_answers(modal, nat=True)) is None
+    assert "br0" in validate(_answers(modal, nat=True, wan="__other", wan_other="br0"))
+    assert validate(_answers(modal, nat=False, wan="__other", wan_other="br0")) is None    # (no NAT: not asked)
+    cb(_answers(modal, nat=True))
+    t = app.state["wg_tunnels"][-1]
+    assert t["nat"] and t["wan"] == "bridge0"
+    # a tunnel saved with a name that isn't here: ⚙ Settings opens on ✏️ with it, and takes the right one
+    t["wan"] = "br0"
+    monkeypatch.delenv("SSH_CONNECTION", raising=False)
+    monkeypatch.setattr(app, "_wg_selected", lambda *a, **k: t)
+    monkeypatch.setattr(app, "refresh_wg_page", lambda: None)
+    monkeypatch.setattr(app, "_prime_sudo", lambda *a, **k: True)
+    monkeypatch.setattr(BM, "apply_wg_tunnel", lambda t, priv="": (True, "ok"))
+    app._wg_settings()
+    modal, cb = app.windows[-1]
+    v = _answers(modal)
+    assert (v["wan"], v["wan_other"], v["nat"]) == ("__other", "br0", True)
+    validate = modal.validate
+    assert "br0" in validate(v)
+    cb(_answers(modal, wan="bridge0"))
+    assert t["wan"] == "bridge0" and t["nat"]
+    assert BM.wg_nat_rules(t)[0][1].endswith("-o bridge0 -j MASQUERADE")

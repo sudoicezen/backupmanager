@@ -97,10 +97,28 @@ def _fh_stored_path(v: dict, d: Path | None = None) -> Path:
     return own if os.path.exists(own) else d / "v" / v["stored"]
 
 
+_FH_SECRET_SEEN: dict = {}
+
+
 def fh_secret_path(path: str) -> bool:
     """Passwords, logins, keys and root's private copies: never copied into the history (it lives in your home
-    folder and goes into config backups — a root-only secret would end up readable by your user)."""
+    folder and goes into config backups — a root-only secret would end up readable by your user).
+    Remembered per path: every load of the history asks it for each entry, and writing all job files loads it hundreds
+    of times — minutes with a long history (2026-12-22). SSH keys are looked at each time (their .pub may come later)."""
     p = str(path)
+    if Path(p).parent == SSH_DIR:
+        return _fh_secret_path(p)
+    key = (p, str(HOME), str(CONFIG_DIR), str(BR_SECRET_DIR), str(CRED_DIR), str(ROOT_REP_DIR), str(ROOT_SYNC_STATE_DIR),
+           str(OUTBOX_BASE), str(ROOT_LIB_DIR))     # (folders tests move: never an answer for another one)
+    hit = _FH_SECRET_SEEN.get(key)
+    if hit is None:
+        if len(_FH_SECRET_SEEN) > 100000:
+            _FH_SECRET_SEEN.clear()
+        hit = _FH_SECRET_SEEN[key] = _fh_secret_path(p)
+    return hit
+
+
+def _fh_secret_path(p: str) -> bool:
     # (/etc/wireguard written out: WG_DIR lives in a module that may not be installed)
     dirs = (BR_SECRET_DIR, CRED_DIR, ROOT_REP_DIR, Path("/etc/wireguard"), ROOT_SYNC_STATE_DIR, OUTBOX_BASE)
     name = secret_base_name(os.path.basename(p))

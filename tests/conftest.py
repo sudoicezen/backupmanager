@@ -64,8 +64,8 @@ def _messy_home() -> None:
     earlier whole run left behind (kept with BM_KEEP_HOME), so a test that only passes in a clean home fails at once,
     instead of in one shuffled order out of many. (2026-12-20: six such tests were found one shuffled run at a time.)"""
     src = os.environ.get("BM_DIRTY_HOME")
-    if not src:
-        return
+    if not src or os.environ.get("BM_DIRTY_HOME_DONE"):     # (a program a test starts gets a clean home, as in any run: each one
+        return                                             # copied all kept homes again, ~90 s, and terminal tests ran out of time, 2026-12-22)
     import shutil
     homes = sorted(p for p in Path(src).iterdir() if p.is_dir())
     assert homes, f"BM_DIRTY_HOME={src}: no kept home in it"
@@ -82,6 +82,14 @@ def _messy_home() -> None:
 
 
 _messy_home()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _messy_home_only_here():
+    """Set only where tests run (the workers, or the one process): the programs they start skip _messy_home()."""
+    if os.environ.get("BM_DIRTY_HOME"):
+        os.environ["BM_DIRTY_HOME_DONE"] = "1"
+    yield
 
 
 _KEPT = []

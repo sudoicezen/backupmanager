@@ -34,7 +34,7 @@ def test_leaves_a_thread_running():
 
 def _run(tmp_path, name: str, code: str, *more, **env) -> subprocess.CompletedProcess:
     (tmp_path / name).write_text(code)
-    e = {k: v for k, v in os.environ.items() if k not in ("BM_KEEP_HOME", "BM_DIRTY_HOME", "PYTEST_XDIST_WORKER", "HOME")}
+    e = {k: v for k, v in os.environ.items() if k not in ("BM_KEEP_HOME", "BM_DIRTY_HOME", "BM_DIRTY_HOME_DONE", "PYTEST_XDIST_WORKER", "HOME")}
     e |= {"PYTHONPATH": str(TESTS), "HOME": str(tmp_path / "outer-home")} | env
     return subprocess.run([sys.executable, "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider", "-p", "conftest", "-p", "no:randomly",
                            "--rootdir", str(tmp_path), *more, str(tmp_path / name)], cwd=tmp_path, env=e,
@@ -88,3 +88,23 @@ def test_the_later_link_won():
     assert os.readlink(Path(os.environ["HOME"]) / "logs" / "latest.log") == "second"
 ''', BM_DIRTY_HOME=str(tmp_path / "kept"))
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+
+
+def test_a_program_a_test_starts_gets_a_clean_home(tmp_path):
+    """Each program a test starts loads conftest too: it copied all kept homes again (several GB, ~90 s), and the tests that
+    start the app in a terminal ran out of time (2026-12-22). The tests' own home is messy, the programs' homes clean — and
+    with -n 1 too, where a worker, not the first process, runs the tests."""
+    kept = tmp_path / "kept"
+    assert _run(tmp_path, "test_one.py", LEAVE, BM_KEEP_HOME=str(kept)).returncode == 0
+    code = '''import os, subprocess, sys
+from pathlib import Path
+CHILD = "import os, sys; sys.path.insert(0, sys.argv[1]); import conftest; from pathlib import Path; " \\
+        "print('CHILD', (Path(os.environ['HOME']) / '.config/backupmanager/restic-secrets/my-files.pass').exists())"
+def test_mine_is_messy_its_programs_clean():
+    assert (Path(os.environ["HOME"]) / ".config/backupmanager/restic-secrets/my-files.pass").exists()
+    r = subprocess.run([sys.executable, "-c", CHILD, os.environ["PYTHONPATH"]], capture_output=True, text=True, timeout=120)
+    assert "CHILD False" in r.stdout, r.stdout + r.stderr
+'''
+    for more in ((), ("-n", "1")):
+        r = _run(tmp_path, "test_child.py", code, *more, BM_DIRTY_HOME=str(kept))
+        assert r.returncode == 0 and "1 passed" in r.stdout, (more, r.stdout[-2000:] + r.stderr[-2000:])

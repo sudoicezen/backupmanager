@@ -250,6 +250,7 @@ def test_sabotage_that_breaks_nothing_never_says_checked():
     assert rc == 2 and "could be broken" in out and "checked app" not in out, out
 
 
+@pytest.mark.timeout(1800)   # (only against a hang: two sabotage runs, each several pytest runs, took >600 s on a busy computer, 2026-12-22)
 def test_sabotage_tells_noticed_from_unnoticed():
     first, last = _lines_of(REPO_KEY, "def repo_key")
     rc, out = _sabotage(f"{REPO_KEY}:{first}-{last}", "--files", "test_screens.py", "-k", "test_review2_tier2_and_3")

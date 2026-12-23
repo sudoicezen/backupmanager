@@ -5,6 +5,7 @@ Each add-on's own history, newest first (since 2026.12.10.254, add-ons have thei
 
 ## Docker / Podman (`container_common`)
 
+- **15** (2026-12-23) — 📂 Other Files… in a stack's editor lists the settings files its containers have mounted from its folder (for Pangolin: config/config.yml and Traefik's traefik_config.yml and dynamic_config.yml), leaving out databases, logs and big or binary files. Keys and certificates (acme.json, *.key, *.pem) are listed but never opened. Each file is checked before saving (YAML, JSON, TOML), its version before is kept (🕘 Earlier Versions, per file), and 💾 Save & 🔄 Restart restarts only the containers that use it.
 - **14** (2026-12-20) — a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say "nothing was done" while it goes on.
 - **13** (2026-12-20) — 🕘 Earlier Versions lists only the versions of the files open in the editor (an override file's
   version was loaded over compose.yaml); ♻ Restore of a stack that's down asks about an override file next to it first, as ▶ Up does.

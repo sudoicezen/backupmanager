@@ -2,9 +2,9 @@
   "_about": "Each add-on's version (bump it when its file changes — tools/build.py refuses otherwise), the oldest backupmanager it works with, and a line on what's new. Add-ons ship on their own; see docs/ADDONS.md.",
   "modules": {
     "container_common": {
-      "version": 14,
+      "version": 15,
       "core_min": "2026.12.10.254",
-      "notes": "a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say \"nothing was done\" while it goes on"
+      "notes": "📂 Other Files… in a stack's editor opens the other settings files its containers use from its folder (Pangolin's config.yml, Traefik's files): checked before saving, the version before kept, and only the containers that use the file restarted"
     },
     "docker": {
       "version": 1,

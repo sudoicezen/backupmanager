@@ -1169,14 +1169,15 @@ def history_dir(engine: str, stack: str):
     return bm.CONFIG_DIR / "compose-history" / engine / re.sub(r"[^A-Za-z0-9_.-]", "_", stack)
 
 
-def save_history(engine: str, stack: str, path: str, text: str, keep: int = 15) -> None:
+def save_history(engine: str, stack: str, path: str, text: str, keep: int = 15, key: str = "") -> None:
+    """Keep the version of a file before it's saved over (key: its name among the stack's kept versions, if not its own name)."""
     if not text:
         return
     d = history_dir(engine, stack)
     try:
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
-        base = os.path.basename(path)
+        base = key or os.path.basename(path)
         f = d / f"{base}.{time.strftime('%Y-%m-%d_%H%M%S')}"
         f.write_text(text, encoding="utf-8")
         os.chmod(f, 0o600)
@@ -1188,6 +1189,121 @@ def save_history(engine: str, stack: str, path: str, text: str, keep: int = 15) 
                             [{"type": "file", "path": str(f)}])
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# a stack's other settings files: what its containers have mounted from inside its folder (owner, 2026-12-22: Pangolin
+# keeps config/config.yml and Traefik's files beside its compose file)
+SETTINGS_SKIP_DIRS = {"db", "database", "logs", "log", "cache", ".cache", ".git", "node_modules", "__pycache__", "tmp"}
+SETTINGS_SKIP_ENDS = (".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".log", ".gz",
+                      ".zip", ".tar", ".bak", ".pid", ".sock", ".lock")
+SETTINGS_LOCKED = (("acme.json", "certificates and their private keys (Let's Encrypt)"),
+                   (".key", "a private key"), (".pem", "a key or certificate"), (".p12", "a key bundle"),
+                   (".pfx", "a key bundle"))
+SETTINGS_MAX_BYTES = 256 * 1024
+
+
+def settings_locked(path: str) -> str:
+    """Why a file is shown but never opened here ("" = it may be)."""
+    n = os.path.basename(path).lower()
+    return next((why for end, why in SETTINGS_LOCKED if n == end or (end.startswith(".") and n.endswith(end))), "")
+
+
+def _settings_text_file(path: str) -> bool:
+    """A small text file (not a database, log, archive or picture)."""
+    if os.path.basename(path).lower().endswith(SETTINGS_SKIP_ENDS) or os.path.islink(path):
+        return False
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > SETTINGS_MAX_BYTES:
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+    except PermissionError:
+        return True              # (root's own file: read with sudo when it's opened)
+    except OSError:
+        return False
+    return b"\0" not in head
+
+
+def stack_settings_files(stack_dir: str, binds: list[tuple[str, str]], skip: set[str] | None = None,
+                         most: int = 300) -> list[dict]:
+    """The settings files a stack's containers use from inside its folder. binds: (service, host path) of each bind
+    mount; none known (the stack is down) = the folder itself, used by no one in particular. Each file: path, rel (to
+    the folder), services (that have it mounted), single (mounted as the file itself), locked (why it isn't opened).
+    Databases, logs and big or binary files are left out; compose files and .env (skip) too: they have their editor."""
+    top = os.path.realpath(stack_dir or "/nonexistent").rstrip("/")
+    if not stack_dir or not os.path.isdir(top):
+        return []
+    skip = {os.path.realpath(x) for x in (skip or set())}
+    found: dict[str, dict] = {}
+
+    def add(real: str, svc: str, single: bool) -> None:
+        if real in skip or not (real.startswith(top + "/")) or not (settings_locked(real) or _settings_text_file(real)):
+            return
+        e = found.setdefault(real, {"path": real, "rel": os.path.relpath(real, top), "services": [], "single": False,
+                                    "locked": settings_locked(real)})
+        if svc and svc not in e["services"]:
+            e["services"].append(svc)
+        e["single"] = e["single"] or single
+
+    for svc, src in (binds or [("", top)]):
+        real = os.path.realpath(src)
+        if not (real == top or real.startswith(top + "/")):
+            continue                      # (outside the stack's folder: not this editor's to change)
+        if os.path.isfile(real):
+            add(real, svc, True)
+            continue
+        for root, dirs, files in os.walk(real):
+            depth = os.path.relpath(root, real).count(os.sep)
+            dirs[:] = sorted(d for d in dirs if d.lower() not in SETTINGS_SKIP_DIRS and depth < 4 and
+                             not os.path.islink(os.path.join(root, d)))
+            for f in sorted(files):
+                if len(found) >= most:
+                    break
+                add(os.path.join(root, f), svc, False)
+    return sorted(found.values(), key=lambda e: (e["rel"].count("/"), e["rel"]))
+
+
+def settings_check(path: str, text: str) -> tuple[str, str]:
+    """("ok" | "bad" | "unchecked", what was found) for a settings file's text: YAML, JSON and TOML are read as such."""
+    n = path.lower()
+    if n.endswith((".yml", ".yaml")):
+        try:
+            import yaml  # type: ignore
+        except Exception:  # noqa: BLE001
+            tab = next((i + 1 for i, l in enumerate(text.splitlines()) if l[:len(l) - len(l.lstrip())].count("\t")), 0)
+            return ("bad", f"line {tab}: a tab is used for indenting — YAML only allows spaces.") if tab else \
+                ("unchecked", "Not checked: Python's YAML reader isn't installed (package python3-yaml).")
+        try:
+            list(yaml.safe_load_all(text))
+            return "ok", "✅ The YAML reads without errors."
+        except yaml.MarkedYAMLError as e:   # type: ignore[attr-defined]
+            mk = e.problem_mark
+            return "bad", (f"line {mk.line + 1}: " if mk else "") + (e.problem or str(e)).strip()
+        except Exception as e:  # noqa: BLE001
+            return "bad", str(e).strip()
+    if n.endswith(".json"):
+        try:
+            json.loads(text or "null")
+            return "ok", "✅ The JSON reads without errors."
+        except ValueError as e:
+            return "bad", str(e)
+    if n.endswith(".toml"):
+        try:
+            import tomllib
+        except ImportError:
+            return "unchecked", "Not checked: needs Python 3.11 or newer."
+        try:
+            tomllib.loads(text)
+            return "ok", "✅ The TOML reads without errors."
+        except ValueError as e:
+            return "bad", str(e)
+    return "unchecked", "A plain text file: not checked."
+
+
+def settings_history_key(rel: str) -> str:
+    """Its name among the stack's kept versions: the path inside the folder, so two config.yml never mix."""
+    return "files__" + re.sub(r"[^A-Za-z0-9_.-]", "_", rel.replace("/", "__"))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1255,6 +1371,7 @@ class ComposeEditor(bm.ModalScreen):
                 yield B("💾 Save", variant="success", id="ce-save")
                 yield B("💾 Save & Apply (up -d)", variant="primary", id="ce-apply")
                 yield B("🕘 Earlier Versions…", id="ce-hist")
+                yield B("📂 Other Files…", id="ce-other")
                 yield B("Close", id="ce-close")
 
     def on_mount(self) -> None:
@@ -1337,6 +1454,9 @@ class ComposeEditor(bm.ModalScreen):
             self._save(apply=bid == "ce-apply")
         elif bid == "ce-hist":
             self._history()
+        elif bid == "ce-other":
+            # (opened over this editor: what's typed here stays until this one is closed)
+            self.page.other_files(self.stack)
 
     def action_save(self) -> None:
         self._save(False)
@@ -1476,6 +1596,156 @@ class ComposeEditor(bm.ModalScreen):
             {"kind": "select", "id": "f", "label": "Version:", "options": opts, "value": opts[0][1]}],
             "Load", "primary"), go)
 
+
+
+class StackFileEditor(bm.ModalScreen):
+    """One of a stack's other settings files (config/config.yml, Traefik's files…): checked before it's saved, the
+    version before kept, and only the containers that have it mounted restarted."""
+    DEFAULT_CSS = """
+    StackFileEditor { align: center middle; }
+    #sf-box { width: 98%; height: 96%; border: round $accent; background: $surface; padding: 0 1; }
+    #sf-text { height: 1fr; }
+    #sf-buttons { height: auto; }
+    #sf-buttons Button { margin-right: 1; }
+    """
+    BINDINGS = [bm.Binding("escape", "close", "Close"), bm.Binding("ctrl+s", "save", "Save")]
+
+    def __init__(self, page, stack: dict, entry: dict, text: str):
+        super().__init__()
+        self.page, self.stack, self.entry, self.orig = page, stack, entry, text
+
+    def compose(self):
+        L, B = bm.Label, bm.Button
+        e, svcs = self.entry, self.entry["services"]
+        with bm.Container(id="sf-box"):
+            yield L(f"📝 {self.stack['name']} — {e['rel']}  [dim](Ctrl+S saves · Esc closes)[/dim]", classes="modal-title")
+            yield L(f"📄 {e['path']}" + (f"  ·  used by: {', '.join(svcs)}" if svcs else ""))
+            yield ComposeEditor._area(self, self.orig, "sf-text", e["path"].lower().endswith((".yml", ".yaml")))
+            yield L("", id="sf-check")
+            with bm.Horizontal(id="sf-buttons"):
+                yield B("✔ Check", id="sf-check-btn")
+                yield B("💾 Save", variant="success", id="sf-save")
+                if svcs:
+                    yield B(f"💾 Save & 🔄 Restart {', '.join(svcs)}"[:60], variant="primary", id="sf-restart")
+                yield B("🕘 Earlier Versions…", id="sf-hist")
+                yield B("📂 Other File…", id="sf-other")
+                yield B("Close", id="sf-close")
+
+    def on_mount(self) -> None:
+        self._check()
+
+    def _text(self) -> str:
+        return self.query_one("#sf-text", bm.TextArea).text
+
+    def _check(self) -> tuple[str, str]:
+        state, msg = settings_check(self.entry["path"], self._text())
+        self.query_one("#sf-check", bm.Label).update(("❌ " if state == "bad" else "") + msg.replace("[", "\\[") +
+                                                     ("  ·  [bold]unsaved changes[/bold]" if self._text() != self.orig else ""))
+        return state, msg
+
+    def on_text_area_changed(self, event) -> None:
+        self._check()
+
+    def on_button_pressed(self, event) -> None:
+        event.stop()
+        bid = event.button.id
+        if bid == "sf-close":
+            self.action_close()
+        elif bid == "sf-check-btn":
+            self._check()
+        elif bid in ("sf-save", "sf-restart"):
+            self._save(restart=bid == "sf-restart")
+        elif bid == "sf-hist":
+            self._history()
+        elif bid == "sf-other":
+            self._leave(lambda: self.page.other_files(self.stack, self.entry["rel"]))
+
+    def action_save(self) -> None:
+        self._save(False)
+
+    def action_close(self) -> None:
+        self._leave(None)
+
+    def _leave(self, then) -> None:
+        """Close (and then open another file): unsaved changes are asked about first."""
+        def go() -> None:
+            self.dismiss(None)
+            if then:
+                then()
+        if self._text() != self.orig:
+            self.app._confirm("Leave without saving?", f"Your changes to {self.entry['rel']} will be lost.",
+                              "Discard Changes", go, "warning")
+        else:
+            go()
+
+    def _save(self, restart: bool) -> None:
+        state, msg = self._check()
+        if state == "bad":
+            self.app._confirm(f"⚠️ {self.entry['rel']} doesn't read", f"{msg}\n\nThe program that uses it will probably "
+                              "refuse it, or stop at its next start. Save it anyway?", "Save Anyway",
+                              lambda: self._write(False), "warning")
+            return
+        self._write(restart)
+
+    def _write(self, restart: bool) -> None:
+        new, e = self._text(), self.entry
+        if new == self.orig:
+            if restart:
+                self._restart()
+            else:
+                self.app._result("💾 Save", True, "Nothing had changed.")
+            return
+        eng, name = self.page.eng.name, self.stack["name"]
+        save_history(eng, name, e["path"], self.orig, key=settings_history_key(e["rel"]))
+        ok, err = write_text(e["path"], new)
+        if not ok and ("password" in err.lower() or "sudo" in err.lower()) and self.app._prime_sudo():
+            ok, err = write_text(e["path"], new)
+        if not ok:
+            self.app._result("💾 Save", False, f"Couldn't save {e['path']}: {err}")
+            return
+        self.orig = new
+        self._check()
+        if restart:
+            self._restart()
+            return
+        who = ", ".join(e["services"])
+        self.app._result("💾 Save", True, f"Saved {e['path']}.\n\nThe version before is kept (🕘 Earlier Versions brings "
+                         "it back).\n\n" + (f"{who} use the new settings after a restart (💾 Save & 🔄 Restart)" + (
+                                            ": the file is mounted on its own, so they don't see the new one before." if e["single"]
+                                            else ", unless they read the file again by themselves.") if who else
+                                            "The stack uses the new settings the next time it starts."))
+
+    def _restart(self) -> None:
+        svcs, s = self.entry["services"], self.stack
+        if not s.get("running"):
+            self.app._result("🔄 Restart", True, f"Saved. {s['name']} isn't running: it uses the new settings when it's "
+                             "started (▶ Up).")
+            return
+        self.dismiss(None)
+        self.page._managed(s, "Restart", lambda: self.page._stack_cmd(
+            s, f"🔄 {s['name']}: restarting {', '.join(svcs)}", "restart", *svcs))
+
+    def _history(self) -> None:
+        d = history_dir(self.page.eng.name, self.stack["name"])
+        key = settings_history_key(self.entry["rel"])
+        files = sorted((f for f in d.glob(key + ".*") if f.name.rsplit(".", 1)[0] == key), reverse=True) if d.exists() else []
+        if not files:
+            self.app._result("🕘 Earlier versions", True, "No earlier versions of this file yet — one is kept every time you save.")
+            return
+        opts = [(f"saved before {f.name.rsplit('.', 1)[-1].replace('_', ' ')}", str(f)) for f in files[:40]]
+
+        def go(v) -> None:
+            if not v:
+                return
+            ta = self.query_one("#sf-text", bm.TextArea)
+            text = open(v["f"], encoding="utf-8", errors="replace").read()
+            ta.load_text(text) if hasattr(ta, "load_text") else setattr(ta, "text", text)
+            self._check()
+            self.app.notify("Loaded into the editor — 💾 Save to keep it.", timeout=6)
+        self.app.push_screen(bm.FormModal(f"🕘 Earlier versions of {self.entry['rel']}", [
+            {"kind": "note", "value": "Loads the version into the editor (nothing is saved until you press 💾 Save)."},
+            {"kind": "select", "id": "f", "label": "Version:", "options": opts, "value": opts[0][1]}],
+            "Load", "primary"), go)
 
 def _explain_compose_error(msg: str) -> str:
     m = msg.lower()
@@ -3041,6 +3311,77 @@ echo ">>> ✅ Restored {name} — start its containers again."
             return
         self.app.push_screen(ComposeEditor(self, s, path, c, env_path, e, files),
                              lambda _r: self.refresh(True))
+
+    def _stack_binds(self, s: dict) -> list[tuple[str, str]] | None:
+        """(service, host path) of every bind mount the stack's containers have; [] when it has none made; None when the
+        engine didn't answer."""
+        names = [c.get("name", "") for c in s.get("containers") or [] if c.get("name")]
+        if not names:
+            return []
+        info = self.eng.inspect(*names)
+        if info is None:
+            return None
+        out = []
+        for c in info:
+            lab = (c.get("Config") or {}).get("Labels") or {}
+            svc = lab.get("com.docker.compose.service") or lab.get("io.podman.compose.service") or ""
+            out += [(svc, m["Source"]) for m in c.get("Mounts") or [] if m.get("Type") == "bind" and m.get("Source")]
+        return out
+
+    def other_files(self, s: dict, current: str = "") -> None:
+        """📂 The stack's other settings files: what its containers have mounted from inside its folder."""
+        if not s.get("dir"):
+            self.app._result("📂 Other files", False, f"Where {s['name']}'s folder is isn't known, so its files can't be listed.")
+            return
+        self.app.set_status(f"📂 Looking for {s['name']}'s settings files…")
+
+        def work() -> None:
+            binds = self._stack_binds(s)
+            skip = set(self._stack_files(s)) | {os.path.join(s["dir"], ".env")}
+            files = stack_settings_files(s["dir"], binds or [], skip)
+            self.app.call_from_thread(self._pick_other_file, s, files, binds is None, current)
+        self.app.run_worker(work, thread=True, group="cm-other-files")
+
+    def _pick_other_file(self, s: dict, files: list[dict], unasked: bool, current: str) -> None:
+        self.app.set_status("")
+        if not files:
+            self.app._result("📂 Other files", True, f"{s['name']}'s containers use no other settings files from its folder "
+                             f"({s['dir']}) — only the compose file and .env, which the editor already shows."
+                             + (f"\n\n({self.eng.name} didn't answer, so the whole folder was looked through.)" if unasked else ""))
+            return
+        opts = [(("🔒 " if e["locked"] else "") + e["rel"] + (f" — {', '.join(e['services'])}" if e["services"] else "")
+                 + (f" — not opened here: {e['locked']}" if e["locked"] else ""), e["rel"]) for e in files]
+        first = next((e["rel"] for e in files if not e["locked"] and e["rel"] != current), files[0]["rel"])
+        note = ("Files the stack's containers have mounted from its folder (databases, logs and big files are left out). "
+                "Each is checked before it's saved, and the version before is kept.")
+        if unasked:
+            note += f" {self.eng.name} didn't answer, so the whole folder is listed, and no container can be restarted from here."
+
+        def go(v) -> None:
+            if v:
+                self.open_other_file(s, next(e for e in files if e["rel"] == v["f"]))
+        self.app.push_screen(bm.FormModal(f"📂 {s['name']}: its other settings files", [
+            {"kind": "note", "value": note},
+            {"kind": "select", "id": "f", "label": "Open:", "options": opts, "value": first}], "Open", "primary"), go)
+
+    def open_other_file(self, s: dict, e: dict) -> None:
+        if e["locked"]:
+            self.app._result("🔒 " + e["rel"], False, f"{e['path']} holds {e['locked']}. It isn't opened here: shown on the "
+                             "screen, a key can be read over your shoulder or kept in the terminal's scrollback, and a "
+                             "changed byte breaks it. The program that made it looks after it.")
+            return
+        text, err = read_text(e["path"], strict=True)
+        if text is None and err == "permission" and self.app._prime_sudo():
+            text, err = read_text(e["path"], strict=True)
+        if err == NOT_UTF8:
+            self.app._result("📝 Edit", False, f"{e['path']} holds characters that aren't UTF-8. Edited here, they'd be "
+                             "changed for good, so it isn't opened; nothing was changed.")
+            return
+        if text is None:
+            self.app._result("📝 Edit", False, f"Couldn't read {e['path']}: " + ("it's only readable by root, and sudo "
+                             "wasn't given." if err == "permission" else err))
+            return
+        self.app.push_screen(StackFileEditor(self, s, e, text))
 
     def open_folder(self) -> None:
         def chosen(folder) -> None:

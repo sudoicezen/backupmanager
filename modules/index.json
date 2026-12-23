@@ -11,10 +11,10 @@
   },
   "container_common.py": {
    "id": "container_common",
-   "version": 14,
-   "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b",
+   "version": 15,
+   "sha256": "b7927e45c22dec78cc7d3cf1d7e879d1664c7dc2823c3d73d320f92db1b6c1c1",
    "core_min": "2026.12.20.1",
-   "notes": "a compose file that includes others is no longer called broken; deleting a stack whose compose file is gone doesn't say \"nothing was done\" while it goes on"
+   "notes": "📂 Other Files… in a stack's editor opens the other settings files its containers use from its folder (Pangolin's config.yml, Traefik's files): checked before saving, the version before kept, and only the containers that use the file restarted"
   },
   "disktools.py": {
    "id": "disktools",

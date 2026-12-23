@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)](#a-stacks-other-settings-files-are-edited-in-the-docker-add-on-owner-2026-12-22)
 - [A device's config, locked with a password to send by email (owner, 2026-12-22)](#a-devices-config-locked-with-a-password-to-send-by-email-owner-2026-12-22)
 - [The "is it a secret?" answer is remembered per file (owner, 2026-12-22)](#the-is-it-a-secret-answer-is-remembered-per-file-owner-2026-12-22)
 - [Stopped containers start again last-stopped-first (owner, 2026-12-21)](#stopped-containers-start-again-last-stopped-first-owner-2026-12-21)
@@ -137,6 +138,25 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)
+
+Pangolin keeps its settings beside its compose file: config/config.yml, and Traefik's traefik_config.yml and
+dynamic_config.yml. The editor only opened the compose file and .env. The owner chose to build it into the Docker add-on,
+not a separate one.
+
+- **Which files:** what the stack's containers have mounted from inside its folder (read from the containers themselves,
+  so it's what they really use, whatever .env or override made them); a stack that's down: its folder. Left out:
+  databases (db/, *.sqlite), logs, caches, links, binary files and files over 256 KB; nothing outside the folder.
+- **Never opened:** acme.json, *.key, *.pem, *.p12, *.pfx: listed with a 🔒 and why. On the screen a key can be read over a
+  shoulder or stay in the scrollback, and one changed byte breaks it; the program that made it looks after it.
+- **Before saving:** YAML, JSON and TOML are read as such; a file that doesn't read is asked about ("Save anyway"). Without
+  Python's YAML reader only tabs are caught, and the window says it wasn't checked.
+- **Kept versions:** per file, under its path in the folder (two config.yml never mix), beside the compose file's.
+- **Restart:** 💾 Save & 🔄 Restart restarts only the containers that have the file mounted (`compose restart` of their
+  services), never the whole stack. A file mounted on its own is replaced when it's saved, so its containers see it only
+  after a restart: the window says so.
+- **For existing users:** nothing changes until they press 📂 Other Files…. Docker add-on 15; no app version.
 
 ## A device's config, locked with a password to send by email (owner, 2026-12-22)
 

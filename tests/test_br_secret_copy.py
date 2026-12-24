@@ -175,7 +175,8 @@ def test_the_copy_is_stamped_only_when_it_is_all_there(world, monkeypatch):
         w["copy"].rmdir()
     os.chmod(w["copy"].parent, 0o500)                      # (the copy's folder can't be made; its own mode it puts right itself)
     try:
-        assert BM.br_secret_copy_refresh()[0] is False and not BM.br_secret_copy_fresh()
+        # (said in plain words, as the Doctor shows it: not Python's "[Errno 13] … path")
+        assert BM.br_secret_copy_refresh() == (False, "Permission denied") and not BM.br_secret_copy_fresh()
     finally:
         os.chmod(w["copy"].parent, 0o700)
 

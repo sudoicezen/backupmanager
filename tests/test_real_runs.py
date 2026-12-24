@@ -3761,6 +3761,9 @@ def _fake_discord(tmp_path, monkeypatch):
     return said
 
 
+# (about 15 real backups: on a busy computer, in one shuffled order, over 600 s as a whole three times, 2026-12-23/24, while no single run
+# took 240 s; the limit is there against a hang, and _run says what a run that slow waits on)
+@pytest.mark.timeout(1200)
 @pytest.mark.parametrize("engine", ["restic", "borg", "kopia", "tar"])
 def test_a_folder_that_is_away_is_skipped(home, engine, monkeypatch):
     """The owner, 2026-12-15: treat each source folder like a destination. One that's offline — or suddenly empty — is

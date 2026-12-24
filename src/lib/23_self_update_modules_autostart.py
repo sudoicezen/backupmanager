@@ -42,7 +42,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b", "requires": [], "view": "",
+                         "sha256": "b7927e45c22dec78cc7d3cf1d7e879d1664c7dc2823c3d73d320f92db1b6c1c1", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "3f3302d67407fb9112f042b5b9fd66994987c3cbb007289f8c6702e9a3c9407a", "requires": [],
+                  "sha256": "7dc82922b91a1143532c5ef4e0a001af10d20a63a6524f1e38746a13e17c3a21", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -103,7 +103,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 14, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 14, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 15, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 15, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 

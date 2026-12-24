@@ -5,6 +5,28 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.23.1
+
+**The scheduled config backup now holds your imported Backrest plans' passwords.** Only root can read them, and a
+backup that runs on a timer has no password to ask root with, so each night's backup left them out (and said so). Now
+the app keeps a copy of them that only you can read, made whenever it has your password: when you save a plan, run a
+config backup by hand, or use the Doctor's fix. The nightly backup uses that copy, but only while it's the same as
+root's: once root's files change, it's left out again, with a warning, until the app has your password again. A
+restore puts them back in root's folder.
+
+Why not a night job with "read any file" rights, as once planned: that job would take its list of files from your own
+settings, so anything running as you could slip `/etc/shadow` into a backup you can read. The copy only holds your own
+passwords, which your other jobs keep in your home folder anyway.
+
+- **The Doctor** says once when the copy is missing or older than root's files, with a fix that asks for your password
+  once. When everything is current, it says nothing.
+- **The app never tries sudo on its own for this:** it refreshes the copy only within ten minutes of you giving it your
+  password (each try is written in the system's log).
+- **Add-ons since 2026.12.22.1:** WireGuard (15) saves a device's config as a copy locked with a password, to send by
+  email, and 📥 Import Config… opens it. Docker / Podman (15): 📂 Other Files… in a stack's editor opens the other settings
+  files its containers use from its folder (Pangolin's config.yml, Traefik's files), checked before saving, with kept
+  versions and a restart of only the containers that use the file.
+
 ### 2026.12.22.1
 
 **A restic backup that also copies to a second place no longer fails every night with restic 0.20.** The newest restic

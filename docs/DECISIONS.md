@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [The nightly config backup holds the imported plans' passwords from a copy of your own (owner, 2026-12-23)](#the-nightly-config-backup-holds-the-imported-plans-passwords-from-a-copy-of-your-own-owner-2026-12-23)
 - [A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)](#a-stacks-other-settings-files-are-edited-in-the-docker-add-on-owner-2026-12-22)
 - [A device's config, locked with a password to send by email (owner, 2026-12-22)](#a-devices-config-locked-with-a-password-to-send-by-email-owner-2026-12-22)
 - [The "is it a secret?" answer is remembered per file (owner, 2026-12-22)](#the-is-it-a-secret-answer-is-remembered-per-file-owner-2026-12-22)
@@ -138,6 +139,34 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## The nightly config backup holds the imported plans' passwords from a copy of your own (owner, 2026-12-23)
+
+Imported Backrest plans keep their password, environment and rclone files in `/etc/backupmanager/backrest/`, root's
+only (root jobs are sealed). A scheduled config backup runs as you without a password, so it couldn't read them; on the
+owner's server each night's backup named them as left out. On 2026-12-21 the owner approved the shelved "read any file"
+job (`CAP_DAC_READ_SEARCH`, below) for this. Weighed again before building it, it was dropped.
+
+- **Why not the read-any-file job:** the config backup takes the list of what to read from your own settings and
+  folders. With the right to read any file, anything running as you could add `/etc/shadow` or root's SSH keys to that
+  list and find them in the next night's archive, which you can read. Keeping the list root's own would need a second,
+  sealed copy of the whole config backup.
+- **Chosen:** a copy of those files that only you can read (`~/.config/backupmanager/backrest-secrets/`, folder 0700,
+  files 0600), made with sudo whenever the app has your password: listing the config backup's files with sudo (Run Now,
+  its page), the Doctor's fix, and a check every 30 seconds while the app was given your password in the last ten
+  minutes. That check never asks and never tries sudo otherwise (each `sudo -n` is logged).
+- **Never a stale copy:** every write into root's folder ends with a rename there (`ROOT_INSTALL_SH`), and so does a
+  delete, so the folder's change time (with its inode) says when it moved on. The copy is stamped with it, only when the
+  folder didn't change while it was read; the nightly backup uses the copy only while the stamp matches, also checked
+  again just before each file is read. A stale copy is left out and named, as before. Writing the same password again
+  also counts as a change (the install script's work file), which only means one more refresh.
+- **What it costs:** those passwords now also sit in your home folder, like every other job's. They're filed as secrets
+  everywhere (never in 🗂 file history, left out of a backup without passwords). Root's own folder stays root's.
+- **Users:** looked at the config backup (list, archive, restore: the archive holds them under root's path, so a restore
+  puts them back there), the Doctor (one row, nothing when current), file history (secret), the uninstall (the settings
+  folder goes as a whole). Job scripts, units and the restore kit don't change: no new settings format.
+- Tested on a throw-away VM with real sudo and a root folder: copy, a night with a current copy (both files in), a new
+  password (left out), refreshed (the new one in).
 
 ## A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)
 
@@ -1580,7 +1609,7 @@ the report travels with the 📮 outbox note), the config backup and before-back
 (below). Order of the rest, owner-approved 2026-12-14: Backrest "convert" (check first) → a check of a stack's compose
 file → the read-any-file job last.
 
-**The read-any-file job: shelved (owner, 2026-12-14).** Weighed again after the rest shipped: most data is in home
+**The read-any-file job: shelved (owner, 2026-12-14), and dropped for the config backup (2026-12-23: see "The nightly config backup holds the imported plans' passwords from a copy of your own").** Weighed again after the rest shipped: most data is in home
 folders (a normal job reads it); Docker set up the recommended way (PUID/PGID, folders made by you, bind mounts) writes
 readable files; the owner's own main plan turned out readable as him but for one cache folder; the root-owned leftovers
 have better fixes the 🔍 check already explains (`chown` once, PUID / `user:`, a dump step for databases — a live

@@ -79,6 +79,12 @@ def _messy_home() -> None:
                     raise
                 os.unlink(b)
                 os.symlink(os.readlink(a), b)
+    # The clock notes say when this computer last ran something: in a home kept days ago, that's days ago with gaps of seconds,
+    # which the app rightly takes for a clock that jumped, and it holds every clean-up by age for 14 days. Not leftovers of
+    # a test, only of the home's age: they go. (2026-12-24: two tests failed only because the kept home was 3 days old.)
+    home = Path(_HOME)
+    for note in [home / ".cache" / "backupmanager" / "clock", *home.glob("scripts/logs/*/.*.clock")]:
+        note.unlink(missing_ok=True)
 
 
 _messy_home()

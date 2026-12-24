@@ -35,6 +35,8 @@ Ids are findings in the reviews of December 2026.
 | A test reads every job's log in the shared home | the two-way-sync test read the whole day's sync log; another test's job had logged a file name that isn't UTF-8, and the read broke (full run, 2026-12-23) | read only your own job's lines (`[jobid]`), with `errors="replace"` |
 | A test run whose count line was never printed | `-q` given twice (`pt.sh` has one already) hides pytest's "N passed" line; the run looked fine but gave no result | one `-q`; read the line with the numbers before calling a run green |
 | Sped up a test by running its tool in parallel, without looking at memory | ShellCheck three at a time, ~1.8 GB each: with the other workers a 15 GB computer ran out of memory and a test worker was killed | measure a tool's memory before running several at once; time limits are cheaper than parallel runs |
+| A test waits for any window or question, not its own | the markers test and the ZFS delete test stopped at the first question on screen; in a home where the app ran before, a start-up question came first and the test read the wrong one (shuffled and messy-home runs, 2026-12-23) | wait until the window holds what the test is about (its own path or name), then read it |
+| A kept home used days later, with its clock notes | the app and the job scripts saw a home last used 3 days before (with runs seconds apart) as a clock that jumped, and held every clean-up by age: two tests failed only in the messy-home run (2026-12-24) | conftest drops the clock notes from a kept home; a note that says when it was made belongs to the home's age, not to the mess |
 
 ## Before a fix
 

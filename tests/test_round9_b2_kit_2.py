@@ -651,7 +651,7 @@ def test_markers_come_back_with_their_folder(tmp_path):
             app._markers_after_restore([str(a), str(m)])
             for _ in range(200):     # (until its own question: a home where the app ran before may have it say something else
                 await pilot.pause(0.05)     # first, as it starts - 2026-12-22)
-                if any(yes for _b, yes in asked):
+                if any(yes for b, yes in asked if str(m) in b or str(a) in b):
                     break
             mine = [(b, yes) for b, yes in asked if str(m) in b or str(a) in b]
             assert (a / ".sync").exists() and not (m / ".sync").exists() and len(mine) == 1 and mine[0][1], asked

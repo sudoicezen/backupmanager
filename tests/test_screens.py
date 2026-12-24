@@ -3399,7 +3399,8 @@ def test_plugins_cover_menu_and_upgrade_keeps_pages():
             "view-notify", "view-schedule", "view-fleet", "view-cfgbak", "view-trash", "view-files", "view-discover",
             "view-exclude", "view-modules", "view-logs", "view-activity", "view-doctor", "view-debug",
             "view-updates", "view-syscheck", "view-k8s"}
-    menu = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items}
+    menu = {v for items in BM.CATEGORY_UTILITIES.values() for _l, v in items
+            if not v.startswith("addon:")}      # (the add-ons that are on: the app fills those in as it runs, not pages)
     assert menu - core <= set(BM.PLUGIN_OF_VIEW), menu - core - set(BM.PLUGIN_OF_VIEW)
     for pid, p in BM.PLUGINS.items():
         assert p["goal"] and p["group"], pid                    # every plugin is a question in the guided setup
@@ -6204,13 +6205,14 @@ async def test_zfs_dataset_menu(bm, tmp_path, monkeypatch):
         monkeypatch.setattr(bm, "zfs_destroy_plan", lambda n: {"children": ["tank/photos/raw"], "snapshots": 12,
                                                                "mounts": [mp, "/home"], "counted": True})
         app._zds_delete(ds)
-        for _ in range(30):
+        text = ""
+        for _ in range(100):        # (until its own form, filled in: a home where the app ran before may ask something else first)
             await pilot.pause(0.1)
-            if isinstance(app.screen, bm.FormModal):
+            m = app.screen
+            text = " ".join(str(x.render()) for x in m.query(bm.Label)) if isinstance(m, bm.FormModal) else ""
+            if "tank/photos/raw" in text:
                 break
-        m = app.screen
-        assert isinstance(m, bm.FormModal)
-        text = " ".join(str(x.render()) for x in m.query(bm.Label))
+        assert isinstance(m, bm.FormModal), m
         assert "12 snapshot" in text and "tank/photos/raw" in text and "restic job 'pics'" in text
         assert "PROTECTED" in text and "/home" in text          # (review: a dataset inside it is mounted at /home)
         assert m.validate({"confirm": "tank/photos"}) and not m.validate({"confirm": "tank/photos", "override": True})

@@ -1,6 +1,6 @@
 {
  "format": 1,
- "core": "2026.12.22.1",
+ "core": "2026.12.23.1",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
@@ -13,7 +13,7 @@
    "id": "container_common",
    "version": 15,
    "sha256": "b7927e45c22dec78cc7d3cf1d7e879d1664c7dc2823c3d73d320f92db1b6c1c1",
-   "core_min": "2026.12.20.1",
+   "core_min": "2026.12.23.1",
    "notes": "📂 Other Files… in a stack's editor opens the other settings files its containers use from its folder (Pangolin's config.yml, Traefik's files): checked before saving, the version before kept, and only the containers that use the file restarted"
   },
   "disktools.py": {
@@ -76,7 +76,7 @@
    "id": "wireguard",
    "version": 15,
    "sha256": "7dc82922b91a1143532c5ef4e0a001af10d20a63a6524f1e38746a13e17c3a21",
-   "core_min": "2026.12.22.1",
+   "core_min": "2026.12.23.1",
    "notes": "A device's config can be saved as a copy locked with a password, to send by email; 📥 Import Config… opens such a .gpg file with its password"
   }
  }

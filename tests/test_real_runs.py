@@ -54,12 +54,22 @@ def _run(script: Path, timeout: int = 300) -> subprocess.CompletedProcess:
     # the same job in this worker then found it "already running" and backed up nothing)
     p = subprocess.Popen(["bash", str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                          env={**os.environ, "HOME": os.environ["HOME"]}, start_new_session=True)
+    import threading
+
+    def slow():     # (what a run that takes this long waits on: printed, so a hang that the test's own time limit cuts off still says it)
+        print(f"{script.name} still running after 240 s:\n" + subprocess.run(
+            ["ps", "-o", "pid,etimes,stat,wchan:20,args", "--forest", "-s", str(p.pid)], capture_output=True, text=True).stdout, flush=True)
+    watch = threading.Timer(240, slow)
+    watch.daemon = True
+    watch.start()
     try:
         out, err = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, 9)
         out, err = p.communicate()
         raise AssertionError(f"{script.name} hung:\n{out[-2000:]}\n{err[-2000:]}") from None
+    finally:
+        watch.cancel()
     r = subprocess.CompletedProcess(p.args, p.returncode, out, err)
     assert r.returncode == 0, f"{script.name} failed ({r.returncode}):\n{r.stdout[-2000:]}\n{r.stderr[-2000:]}"
     return r

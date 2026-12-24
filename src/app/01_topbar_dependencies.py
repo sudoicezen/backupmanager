@@ -119,13 +119,31 @@
                             "try again.")
             return False
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            self._sudo_given_at = time.monotonic()
             return True
         with self.suspend():
             print("\n>>> Root privileges are needed for this operation.\n")
             if distro_family() == "suse":   # (older openSUSE installs set sudo to ask for root's own password)
                 print("    (openSUSE may ask for the ROOT password here, not yours.)\n")
             ok = subprocess.run(["sudo", "-v"]).returncode == 0
+        if ok:
+            self._sudo_given_at = time.monotonic()
         return ok
+
+    def _br_secret_copy_tick(self) -> None:
+        """Your copy of root's files for imported plans (for the nightly config backup) kept current - only within ten minutes
+        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged)."""
+        if not self.state.get("backrest_jobs") or time.monotonic() - getattr(self, "_sudo_given_at", -1e9) > 600 \
+                or br_secret_copy_fresh():
+            return
+        self._br_secret_copy_work()
+
+    @work(thread=True, exclusive=True, group="br-secret-copy")
+    def _br_secret_copy_work(self) -> None:
+        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            ok, msg = br_secret_copy_refresh()
+            if not ok:
+                debug_swallowed(f"br_secret_copy_refresh: {msg}")
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)

@@ -1740,6 +1740,7 @@ class BackupManagerApp(App):
         self.set_interval(2.0, self._engine_live_tick)
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
+        self.set_interval(30.0, self._br_secret_copy_tick)     # (the nightly config backup's copy of root's plan files)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
         if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)

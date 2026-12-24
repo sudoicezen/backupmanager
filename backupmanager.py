@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.22.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.23.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -28843,6 +28843,7 @@ def related_crontab(root: bool = False) -> str:
 
 
 CFGBAK_SECRET_DIRS = {"secrets", "cfgbak-passwords", "discord-channels", "wireguard",
+                      "backrest-secrets",   # (BR_SECRET_COPY: your copy of root's files for imported plans)
                       "luks-headers",   # (an encrypted disk's header: with an old password, it opens the disk)
                       "activity-snapshots",   # (whole copies of the settings file, logins and all)
                       "deleted",   # (deleted jobs kept for undo: whole entries, a plan's cloud keys too)
@@ -29347,6 +29348,75 @@ def cfgbak_plan_files(state: dict) -> list[Path]:
     return out
 
 
+# Your own copy of what root keeps for imported Backrest plans (owner, 2026-12-23): the scheduled config backup runs
+# without your password and can't read root's folder, so it uses this copy - only while it's current. Every write
+# into root's folder ends with a rename there (ROOT_INSTALL_SH), so the folder's change time says when it moved on.
+BR_SECRET_COPY = CONFIG_DIR / "backrest-secrets"
+BR_SECRET_COPY_STAMP = BR_SECRET_COPY / ".copied-at"
+
+
+def br_secret_kept(name: str) -> bool:
+    """One of root's files for the plans that a config backup holds (not a copy a restore made, not a work file)."""
+    return not name.startswith(".") and ".bak-" not in name and ".new-" not in name and (
+        name.endswith((".pass", ".env", ".sh", ".strict", ".repo", ".rclone.conf")) or ".rclone-" in name)
+
+
+def _br_secret_dir_mark() -> str:
+    try:
+        st = os.stat(BR_SECRET_DIR)
+    except OSError:
+        return ""
+    return f"{st.st_ino}:{st.st_mtime_ns}"
+
+
+def br_secret_copy_fresh() -> bool:
+    """Is your copy what root's folder holds now? (no folder of root's: nothing to copy, so yes)"""
+    mark = _br_secret_dir_mark()
+    if not mark:
+        return True
+    try:
+        return BR_SECRET_COPY_STAMP.read_text().strip() == mark
+    except OSError:
+        return False
+
+
+def br_secret_copy_refresh() -> tuple[bool, str]:
+    """With sudo at hand: your copy brought up to date (a folder only you can read; each file 0600). Stamped only when
+    root's folder didn't change while it was read."""
+    mark = _br_secret_dir_mark()
+    if not mark:
+        return True, "root keeps no files for imported plans"
+    rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
+    if rc != 0:
+        return False, "needs your password"
+    names = sorted({os.path.basename(x.strip()) for x in out.splitlines() if x.strip()} - {""})
+    names = [n for n in names if br_secret_kept(n)]
+    try:
+        BR_SECRET_COPY.mkdir(parents=True, exist_ok=True)
+        os.chmod(BR_SECRET_COPY, 0o700)
+        for n in names:
+            r = subprocess.run(["sudo", "-n", "cat", "--", str(BR_SECRET_DIR / n)], capture_output=True, timeout=15)
+            if r.returncode != 0:
+                return False, f"{n} couldn't be read"
+            tmp = BR_SECRET_COPY / f".{n}.part"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(r.stdout)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, BR_SECRET_COPY / n)
+        for f in BR_SECRET_COPY.iterdir():         # (a plan removed since: its files go from the copy too)
+            if f.is_file() and not f.name.startswith(".") and f.name not in names:
+                f.unlink()
+        if _br_secret_dir_mark() != mark:
+            return False, "root's folder changed while it was copied"
+        BR_SECRET_COPY_STAMP.write_text(mark + "\n")
+        os.chmod(BR_SECRET_COPY_STAMP, 0o600)
+    except OSError as e:
+        return False, e.strerror or str(e)
+    return True, f"{len(names)} file(s) copied"
+
+
 def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[dict]:
     """Every file backupmanager created or depends on, grouped by category.
 
@@ -29372,7 +29442,8 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     skip_dirs = {"venv", "bisync-initialized", "__pycache__", "run",   # (run: private settings for one command)
                  "restoring",   # (what a restore on THIS computer is bringing back)
                  "tasks", "tmp",   # (what's running here now, its environment too, and work files)
-                 "modules", "official-plugins"}   # (add-on files: checked by their own fingerprints, never restored)
+                 "modules", "official-plugins",   # (add-on files: checked by their own fingerprints, never restored)
+                 BR_SECRET_COPY.name}   # (your copy of root's files for the plans: in the backup under root's own paths)
     # bin/: the program copies the timers run — only CFGBAK_BIN_KEPT go along (backupmanager.py's copy never)
     # 🗂 earlier versions of your rclone.conf (its passwords and tokens) go along only when your rclone remotes do
     try:
@@ -29455,18 +29526,24 @@ def collect_config_files(state: dict, rclone_conf: Path | None = None) -> list[d
     add("reference", Path("/etc/fstab"), root=True)
     if state.get("backrest_jobs"):   # migrated Backrest plans: their password / env files live in a root folder
         rc, out = _run_quiet(["sudo", "-n", "find", str(BR_SECRET_DIR), "-maxdepth", "1", "-type", "f"], timeout=15)
-        # (couldn't look — no password at hand, on a timer: the files the plans must have, so the backup says they aren't in
-        # it. They were left out without a word, and a restored plan couldn't open its repository)
-        for p in [Path(x.strip()) for x in out.splitlines()] if rc == 0 else cfgbak_plan_files(state):
-            if ".bak-" in p.name:     # (the copy a restore made of what it replaced)
-                continue
-            # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use)
-            if p.suffix in (".pass", ".env", ".sh", ".strict", ".repo") or p.name.endswith((".pre.sh", ".rclone.conf")) \
-                    or ".rclone-" in p.name:   # (root's copies of key files an rclone config names)
+        if rc == 0 and not br_secret_copy_fresh():
+            br_secret_copy_refresh()        # (your password is at hand: your own copy kept current for the nights)
+        # (couldn't look — no password at hand, on a timer: your own copy of them, while it's current; else the files the plans
+        # must have, so the backup says they aren't in it. They were left out without a word, and a restored plan couldn't
+        # open its repository)
+        fresh = rc != 0 and br_secret_copy_fresh() and BR_SECRET_COPY.is_dir()
+        listed = [Path(x.strip()) for x in out.splitlines()] if rc == 0 else \
+            [BR_SECRET_DIR / f.name for f in sorted(BR_SECRET_COPY.iterdir()) if f.is_file()] if fresh else cfgbak_plan_files(state)
+        for p in listed:
+            # (.rclone.conf / .repo: root's own copies of an rclone config and of a login address the plans use; .rclone-…:
+            # of key files an rclone config names. Not .bak-…: the copy a restore made of what it replaced)
+            if br_secret_kept(p.name):
                 key = str(p)
                 if key not in found:
                     found[key] = {"cat": "secrets", "path": key, "size": 0, "mode": 0o600, "root": True,
                                   "unit": None, "readable": False}
+                    if fresh:
+                        found[key].update(copy=str(BR_SECRET_COPY / p.name), readable=True)
 
     order = {c: i for i, (c, _) in enumerate(CFGBAK_CATEGORIES)}
     items = sorted(found.values(), key=lambda e: (order.get(e["cat"], 99), e["path"]))
@@ -29575,7 +29652,12 @@ def build_config_archive(entries: list[dict], cats: set[str], workdir: Path, pas
             if progress:
                 progress(f"Reading {i + 1}/{len(chosen)}: {e['path']}")
             try:
-                data = _read_file_bytes(e["path"], e["root"])
+                try:
+                    data = _read_file_bytes(e["path"], e["root"])
+                except PermissionError:
+                    if not e.get("copy") or not br_secret_copy_fresh():     # (root's folder moved on since it was listed)
+                        raise
+                    data = Path(e["copy"]).read_bytes()      # (your own copy of root's file, current when it was listed)
             except Exception as ex:
                 if "app" in cats and cfgbak_rebuildable(e):
                     # (a root job's own script, root-only on purpose, on a run without your password: made from the
@@ -30785,7 +30867,7 @@ MODULES_DIR = CONFIG_DIR / "modules"
 # id: (title, file in the repo's modules/ folder, sha256 of that file for THIS version, required modules, view)
 MODULE_INDEX: dict[str, dict] = {
     "container_common": {"title": "Containers — shared screens", "file": "container_common.py",
-                         "sha256": "e83987f4083c15e288f6123258ced603b3f7c10f2cb0627fe2e9f37734a0343b", "requires": [], "view": "",
+                         "sha256": "b7927e45c22dec78cc7d3cf1d7e879d1664c7dc2823c3d73d320f92db1b6c1c1", "requires": [], "view": "",
                          "about": "Used by the Docker and Podman modules; installed with them."},
     "docker": {"title": "Docker", "file": "docker.py", "sha256": "8ad13ec31cab29bd39b36f8efd549ae1a0896e94ad7fede61532b7397cc36465", "requires": ["container_common"],
                "view": "view-docker", "about": "Containers, compose stacks, images, volumes, networks, clean-up."},
@@ -30800,7 +30882,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "3f3302d67407fb9112f042b5b9fd66994987c3cbb007289f8c6702e9a3c9407a", "requires": [],
+                  "sha256": "7dc82922b91a1143532c5ef4e0a001af10d20a63a6524f1e38746a13e17c3a21", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -30846,7 +30928,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 14, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 14, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 15, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 15, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 
@@ -50774,6 +50856,19 @@ def _any_dest_on(kind: str, job: dict) -> bool:
     return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
 
 
+def doctor_br_secret_copy_rows(state: dict) -> list[dict]:
+    """A scheduled config backup with 🔒 passwords, and imported plans whose password files only root can read: without a
+    current copy of your own (BR_SECRET_COPY), each night's backup leaves them out."""
+    plans = state.get("backrest_jobs") or []
+    nightly = [j for j in state.get("cfgbak_jobs") or [] if "secrets" in set(j.get("cats") or [])]
+    if not plans or not nightly or br_secret_copy_fresh():
+        return []
+    return [{"sev": "⚠️", "job": "Config backup", "kind": "all", "ref": {}, "action": "brsecretcopy",
+             "problem": f"the scheduled config backup can't hold the passwords of your {len(plans)} imported plan(s): only root can "
+                        "read them, and your own copy of them is missing or older than root's",
+             "fix": "Copy them now (asks for your password once; kept current while the app has it)"}]
+
+
 def doctor_rclone_rows(state: dict) -> list[dict]:
     """rclone settings known to break scheduled jobs or cost money later (read from your rclone.conf; nothing secret
     is shown)."""
@@ -51245,6 +51340,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if not (pi and pi[0] == "nosystemd") and "lingering is off" not in w:
             out.append({"sev": "⚠️", "job": "This system", "kind": "all", "ref": {}, "action": "", "problem": w, "fix": ""})
     out.extend(doctor_rclone_rows(state))
+    out.extend(doctor_br_secret_copy_rows(state))
     if any(m.get("enabled", True) for m in state.get("monitors", [])) or (state.get("status_web") or {}).get("enabled"):
         _ok, _why = uptime_timer_file_ok()
         if not _ok:   # (the every-minute run can't load the add-on: nothing is watched — it alerts once a day too)
@@ -54999,6 +55095,7 @@ class BackupManagerApp(App):
         self.set_interval(2.0, self._engine_live_tick)
         self.set_timer(3.0, self._br_conf_startup_check)
         self.set_timer(5.0, self._cfgbak_orphan_check)
+        self.set_interval(30.0, self._br_secret_copy_tick)     # (the nightly config backup's copy of root's plan files)
         self.call_after_refresh(self._modules_startup)
         self.call_after_refresh(self._plugins_startup)
         if not DEMO and not SELF_TEST and "PYTEST_CURRENT_TEST" not in os.environ:   # (leftovers never fill a disk: in the background)
@@ -55448,13 +55545,31 @@ class BackupManagerApp(App):
                             "try again.")
             return False
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            self._sudo_given_at = time.monotonic()
             return True
         with self.suspend():
             print("\n>>> Root privileges are needed for this operation.\n")
             if distro_family() == "suse":   # (older openSUSE installs set sudo to ask for root's own password)
                 print("    (openSUSE may ask for the ROOT password here, not yours.)\n")
             ok = subprocess.run(["sudo", "-v"]).returncode == 0
+        if ok:
+            self._sudo_given_at = time.monotonic()
         return ok
+
+    def _br_secret_copy_tick(self) -> None:
+        """Your copy of root's files for imported plans (for the nightly config backup) kept current - only within ten minutes
+        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged)."""
+        if not self.state.get("backrest_jobs") or time.monotonic() - getattr(self, "_sudo_given_at", -1e9) > 600 \
+                or br_secret_copy_fresh():
+            return
+        self._br_secret_copy_work()
+
+    @work(thread=True, exclusive=True, group="br-secret-copy")
+    def _br_secret_copy_work(self) -> None:
+        if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
+            ok, msg = br_secret_copy_refresh()
+            if not ok:
+                debug_swallowed(f"br_secret_copy_refresh: {msg}")
 
     def refresh_zfs_tables(self) -> None:
         zpt = self.query_one("#zfs-pools-table", DataTable)
@@ -67732,6 +67847,14 @@ class BackupManagerApp(App):
             return
         if act == "rewrite-all":
             self._settings_format_rewrite()
+            return
+        if act == "brsecretcopy":
+            if self._prime_sudo():
+                ok, msg = br_secret_copy_refresh()
+                self._result("🔒 Imported plans' passwords", ok, (f"{msg}. The scheduled config backup holds them from now on; "
+                             "the copy is in a folder only you can read, and it's kept current while the app has your password."
+                             if ok else f"They couldn't be copied: {msg}."))
+                self._doctor_refresh_safe()
             return
         if act == "sudocheck":     # (sudo asked once: the Doctor can then look at root's files of every root job)
             if self._prime_sudo():

@@ -74,7 +74,12 @@ def env(tmp_path, monkeypatch):
             return {x.name: x.read_text() for x in secret.iterdir()}
         finally:
             os.chmod(secret, 0)
-    e.put, e.files = put, files
+    def changed():
+        """Root's folder changed after the home copy was made (a password written again): the copy is stale, so a night
+        without sudo really leaves the files out."""
+        t = secret.stat().st_mtime_ns + 5_000_000_000
+        os.utime(secret, ns=(t, t))
+    e.put, e.files, e.changed = put, files, changed
     os.chmod(secret, 0)
     yield e
     os.chmod(secret, 0o700)
@@ -146,6 +151,7 @@ def test_the_whole_archive_is_not_rotated_away(env):
     assert ok and not BM.read_cfgbak_status(j)["warned"] and (env.out / whole).exists(), lines
     assert any(f["path"].endswith("photos.pass") for f in BM.read_config_backup(env.out / whole)[0]["files"])
     env.nosudo.touch()
+    env.changed()
     for _ in range(3):
         wait_second()
         run(env, j)
@@ -487,6 +493,7 @@ def test_a_whole_run_by_hand_doesnt_start_the_alerts_again(env):
     run(env)
     assert not BM.read_cfgbak_status({"name": "nightly"})["warned"]
     env.nosudo.touch()
+    env.changed()
     run(env)
     assert BM.read_cfgbak_status({"name": "nightly"})["warned"] and len(env.posted) == 1, "the same files: said before"
 

@@ -236,6 +236,14 @@
         if act == "rewrite-all":
             self._settings_format_rewrite()
             return
+        if act == "brsecretcopy":
+            if self._prime_sudo():
+                ok, msg = br_secret_copy_refresh()
+                self._result("🔒 Imported plans' passwords", ok, (f"{msg}. The scheduled config backup holds them from now on; "
+                             "the copy is in a folder only you can read, and it's kept current while the app has your password."
+                             if ok else f"They couldn't be copied: {msg}."))
+                self._doctor_refresh_safe()
+            return
         if act == "sudocheck":     # (sudo asked once: the Doctor can then look at root's files of every root job)
             if self._prime_sudo():
                 self._doctor_refresh_safe()

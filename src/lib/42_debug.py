@@ -1219,6 +1219,19 @@ def _any_dest_on(kind: str, job: dict) -> bool:
     return any(not d.get("disabled") for d in (br_dests(job) if kind == "backrest" else restic_repos(job)))
 
 
+def doctor_br_secret_copy_rows(state: dict) -> list[dict]:
+    """A scheduled config backup with 🔒 passwords, and imported plans whose password files only root can read: without a
+    current copy of your own (BR_SECRET_COPY), each night's backup leaves them out."""
+    plans = state.get("backrest_jobs") or []
+    nightly = [j for j in state.get("cfgbak_jobs") or [] if "secrets" in set(j.get("cats") or [])]
+    if not plans or not nightly or br_secret_copy_fresh():
+        return []
+    return [{"sev": "⚠️", "job": "Config backup", "kind": "all", "ref": {}, "action": "brsecretcopy",
+             "problem": f"the scheduled config backup can't hold the passwords of your {len(plans)} imported plan(s): only root can "
+                        "read them, and your own copy of them is missing or older than root's",
+             "fix": "Copy them now (asks for your password once; kept current while the app has it)"}]
+
+
 def doctor_rclone_rows(state: dict) -> list[dict]:
     """rclone settings known to break scheduled jobs or cost money later (read from your rclone.conf; nothing secret
     is shown)."""
@@ -1690,6 +1703,7 @@ def doctor_checks(state: dict) -> list[dict]:
         if not (pi and pi[0] == "nosystemd") and "lingering is off" not in w:
             out.append({"sev": "⚠️", "job": "This system", "kind": "all", "ref": {}, "action": "", "problem": w, "fix": ""})
     out.extend(doctor_rclone_rows(state))
+    out.extend(doctor_br_secret_copy_rows(state))
     if any(m.get("enabled", True) for m in state.get("monitors", [])) or (state.get("status_web") or {}).get("enabled"):
         _ok, _why = uptime_timer_file_ok()
         if not _ok:   # (the every-minute run can't load the add-on: nothing is watched — it alerts once a day too)

@@ -339,6 +339,28 @@ def _no_alert_address_left():
             f.write_bytes(text)
 
 
+@pytest.fixture(autouse=True)
+def _no_old_settings_left():
+    """Settings with jobs that a test saved without the format stamp: the next test's app asked "📦 Settings from an older version"
+    2.5 s after it started, over whatever that test was doing (the markers test, 2026-12-23; the Programs page's tick and the
+    stop-a-sync test on GitHub, 2026-12-25). Stamped before and after each test; a test about that question writes its own."""
+    def stamp():
+        mod = sys.modules.get("bm_under_test")
+        f = Path(mod.STATE_FILE) if mod else None
+        if not (f and "bm-test-home" in str(f) and f.is_file()):
+            return
+        try:
+            st = json.loads(f.read_text())
+        except (OSError, ValueError):
+            return
+        if isinstance(st, dict) and st.get("settings_format") != mod.SETTINGS_FORMAT:
+            st["settings_format"] = mod.SETTINGS_FORMAT
+            f.write_text(json.dumps(st, indent=2))
+    stamp()
+    yield
+    stamp()
+
+
 def _patient_pauses() -> None:
     """A pause in a screen test counts only the time the app could work. (GitHub, 2026-12-20: computers so busy that a button still
     had to be scrolled to after 0.6 s; right later, so red for nothing.) A slice that ends late wasn't quiet; 20 s more at most."""

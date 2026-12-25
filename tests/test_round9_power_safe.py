@@ -341,10 +341,12 @@ def test_a_run_is_ok_once_its_on_the_disk(tmp_path, monkeypatch, mode, tool):
 def test_a_disk_that_never_answers(tmp_path, monkeypatch):
     _needs("rsync")
     s = Sync(tmp_path, monkeypatch, "oneway", "rsync", files=5)
-    _sync_tool(tmp_path, s.script, '[[ "$1" == -f ]] && { trap "" TERM; exec sleep 20; }')
+    _sync_tool(tmp_path, s.script, '[[ "$1" == -f ]] && { trap "" TERM; exec sleep 60; }')
     t = time.time()
     assert s.run(BM_FLUSH_SECS="1") not in (0, 7), s.out
-    assert time.time() - t < 15 and "didn't have it all after" in s.log() and s.state()[1] == "error"
+    # (well before the disk would answer: a run that waited for it takes 60 s; 15 s was too little for a computer out of
+    # memory, 2026-12-25)
+    assert time.time() - t < 45 and "didn't have it all after" in s.log() and s.state()[1] == "error"
     (tmp_path / "bin/sync").unlink()
     assert s.run() == 0, s.out            # (and what still hangs holds none of the run's locks)
     assert s.state()[1] == "ok"

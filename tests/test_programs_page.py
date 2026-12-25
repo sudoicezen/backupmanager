@@ -81,7 +81,12 @@ def test_tick_several_and_press_one_button(monkeypatch):
             t.focus()
             t.move_cursor(row=0)
             await pilot.press("space")
-            assert str(t.get_row_at(0)[0]) == "☑" and not go_btn.disabled and "(1)" in str(go_btn.label)
+            for _ in range(30):        # (a slow computer draws the tick a moment later: GitHub, Python 3.10, 2026-12-25)
+                if str(t.get_row_at(0)[0]) == "☑" and not go_btn.disabled:
+                    break
+                await pilot.pause(0.1)
+            assert str(t.get_row_at(0)[0]) == "☑" and not go_btn.disabled and "(1)" in str(go_btn.label), (
+                app.screen, [str(x.render())[:200] for x in app.screen.query("Label")][:2])
             t.move_cursor(row=names.index("borg"))
             await pilot.press("space")
             assert app.prog_ticked == {"restic"}, "one that would break your jobs can't be ticked"

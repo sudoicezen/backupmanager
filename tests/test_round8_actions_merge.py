@@ -287,6 +287,9 @@ async def test_submenu_and_row_picker_refuse_another_row(bm, tmp_path, monkeypat
 
 # ----- 5: stopping a running sync -----
 async def test_stop_this_sync_stops_this_one(bm, monkeypatch):
+    # (no real syncs: on GitHub an rclone another test had left running was listed, ended, and the stop then said "the sync you
+    # had chosen just ended" for 15 s, 2026-12-25)
+    monkeypatch.setattr(bm, "get_active_sync_jobs", lambda *a, **k: [])
     app = bm.BackupManagerApp()
     async with app.run_test(size=(140, 45)) as pilot:
         await _ready(app, pilot)

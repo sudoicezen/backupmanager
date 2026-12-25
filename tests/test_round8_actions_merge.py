@@ -294,6 +294,13 @@ async def test_stop_this_sync_stops_this_one(bm, monkeypatch):
         app._switch_to_view("view-syncs")
         await pilot.pause(0.5)
         await _close(app, pilot)
+        # (a look for running syncs started as the app opened can end late on a slow computer and put the real list, none, over
+        # the test's: it failed that way on GitHub, 2026-12-24, and once on the laptop VM, 2026-12-20. Wait for it first.)
+        for _ in range(300):
+            if not any(w.group == "active-jobs" and not w.is_finished for w in app.workers):
+                break
+            await pilot.pause(0.1)
+        await pilot.pause(0.2)
 
         def run(pid):
             return {"pid": pid, "source": f"/src{pid}", "dest": "/d", "progress": "", "speed": "", "eta": "", "elapsed": "", "activity": ""}

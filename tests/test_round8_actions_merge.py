@@ -307,16 +307,29 @@ async def test_stop_this_sync_stops_this_one(bm, monkeypatch):
         stopped, said = [], []
         monkeypatch.setattr(app, "stop_jobs_worker", lambda jobs: stopped.extend(j["pid"] for j in jobs))
         monkeypatch.setattr(app, "_result", lambda title, ok, x: said.append(x))
+        status = []
+        real_status = app.set_status
+        monkeypatch.setattr(app, "set_status", lambda x, *a, **k: (status.append(x), real_status(x, *a, **k)))
         t = app.query_one("#active-jobs-table", bm.DataTable)
         for left, want in (([102, 103], [102]), ([101, 103], [])):
             app._render_active_jobs([run(p) for p in (101, 102, 103)])
             t.move_cursor(row=1)
+            await pilot.pause(0.1)
+            at = t.cursor_row
             app._open_actions_menu("view-syncs", title="≡ x", table_id="active-jobs-table")
-            await pilot.pause(0.3)
+            for _ in range(50):         # (its own menu: GitHub's slow computer, 2026-12-24/25)
+                await pilot.pause(0.1)
+                if isinstance(app.screen, bm.ActionMenuModal):
+                    break
+            menu = app.screen
+            assert isinstance(menu, bm.ActionMenuModal), (menu, status[-3:])
             app._render_active_jobs([run(p) for p in left])
-            app.screen.dismiss("btn-stop-active-job")
-            await pilot.pause(0.5)
-            assert stopped == want
+            menu.dismiss("btn-stop-active-job")
+            for _ in range(50):         # (the choice reaches the button as a message: no fixed pause)
+                await pilot.pause(0.1)
+                if stopped or said or any("ended by itself" in x or "Select" in x for x in status):
+                    break
+            assert stopped == want, (at, t.cursor_row, [j["pid"] for j in app.active_jobs], status[-3:], said)
             stopped.clear()
         assert said and "102" in said[-1]
 

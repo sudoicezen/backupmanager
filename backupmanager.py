@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.23.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.25.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -54277,21 +54277,30 @@ class BackupManagerApp(App):
     def _start_freeze_watchdog(self) -> None:
         """Background thread: if the UI loop stops ticking, record where every thread is stuck."""
         self.set_interval(1.0, self._beat)
+        import weakref
+        ref = weakref.ref(self)
 
         def watch() -> None:
+            # (it holds the app only weakly and ends with it: it kept every app alive, and in a process that runs several, as the
+            # tests do, they piled up (a 4.7 GB test worker, 2026-12-25); an app that had ended was also reported as frozen)
+            app = None
             while True:
+                app = None          # (not held while it sleeps)
                 time.sleep(1.0)
-                lag = time.monotonic() - self._heartbeat
-                if self._in_suspend or lag < self.FREEZE_THRESHOLD_SECONDS or self._freeze_started is not None:
+                app = ref()
+                if app is None or not app.is_running:
+                    return
+                lag = time.monotonic() - app._heartbeat
+                if app._in_suspend or lag < app.FREEZE_THRESHOLD_SECONDS or app._freeze_started is not None:
                     continue
-                self._freeze_started = self._heartbeat
+                app._freeze_started = app._heartbeat
                 if SELF_TEST:       # (a slow computer, said on screen; no report written)
                     continue
                 try:
-                    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                    with open(self.FREEZE_LOG, "a") as fh:
+                    app.FREEZE_LOG.parent.mkdir(parents=True, exist_ok=True)
+                    with open(app.FREEZE_LOG, "a") as fh:
                         fh.write(f"\n===== UI unresponsive for {lag:.1f}s at {datetime.now():%Y-%m-%d %H:%M:%S} "
-                                 f"(view: {self.current_view}) =====\n")
+                                 f"(view: {app.current_view}) =====\n")
                         fh.flush()
                         faulthandler.dump_traceback(file=fh, all_threads=True)
                 except Exception:
@@ -56964,8 +56973,7 @@ class BackupManagerApp(App):
         old = self.active_jobs or []
         pid = old[prev_row]["pid"] if prev_row is not None and 0 <= prev_row < len(old) else None
         self.active_jobs = jobs
-        if pid and pid not in [j["pid"] for j in jobs]:      # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
-            self._active_ended = (pid, time.monotonic())
+        ended = pid if pid and pid not in [j["pid"] for j in jobs] else None   # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
         ajt.clear()
 
         if not self.active_jobs:
@@ -56985,9 +56993,10 @@ class BackupManagerApp(App):
             )
 
         # (on the same sync, not the same line: one above it ended, and "stop" then stopped another)
-        row = next((i for i, j in enumerate(jobs) if j["pid"] == pid), prev_row)
-        if row is not None and 0 <= row < len(self.active_jobs):
-            ajt.move_cursor(row=row)
+        ajt.move_cursor(row=next((i for i, j in enumerate(jobs) if j["pid"] == pid), prev_row))     # (the table keeps it on a row)
+        if ended:   # (and the one the cursor landed on instead: once you pick a sync yourself, "stop" stops that one, 2026-12-25;
+            # read from the table: when the last row ended, the cursor moved up onto another sync by itself)
+            self._active_ended = (ended, time.monotonic(), jobs[ajt.cursor_row]["pid"])
 
     @work
     async def stop_jobs_worker(self, jobs_to_stop: list[dict]) -> None:
@@ -78692,20 +78701,18 @@ class BackupManagerApp(App):
 
         # --- SYNCS & ACTIVE JOBS ---
         elif bid == "btn-stop-active-job":
-            ajt = self.query_one("#active-jobs-table", DataTable)
+            row = self.query_one("#active-jobs-table", DataTable).cursor_row
+            gone, at, landed = getattr(self, "_active_ended", (0, 0.0, None))
+            self._active_ended = (0, 0.0, None)
+            now_on = self.active_jobs[row]["pid"] if 0 <= row < len(self.active_jobs) else None
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return True
-            gone, at = getattr(self, "_active_ended", (0, 0.0))
-            self._active_ended = (0, 0.0)
-            if gone and time.monotonic() - at < 15:
+            elif gone and time.monotonic() - at < 15 and now_on == landed:
                 self.set_status(f"The sync you had chosen (PID {gone}) just ended by itself, so nothing was stopped. Choose another one to stop it.")
-                return True
-            if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
-                target_job = self.active_jobs[ajt.cursor_row]
-                self.stop_jobs_worker([target_job])
-            else:
+            elif now_on is None:
                 self.set_status("Select an active job row first.")
+            else:
+                self.stop_jobs_worker([self.active_jobs[row]])
 
         elif bid == "btn-stop-all-jobs":
             if not self.active_jobs:

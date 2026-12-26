@@ -358,6 +358,21 @@ Which ideas were mine, which were Claude's, what Claude got wrong, and how that 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.25.1
+
+**Stop works on the sync you pick, also just after another one ended.** When the sync you had chosen on the Syncs page
+ended by itself, "Safely Stop" refused for 15 seconds, so it wouldn't stop the one that moved into its row. It also
+refused the sync you then picked yourself. Now it refuses only while the cursor is still where the app put it.
+And when the sync in the last row ended, the cursor moved up onto another one, and Stop stopped that one without a word.
+Now it refuses that too.
+
+- **The freeze watchdog ends with the app.** A small helper that writes a report when the screen stops answering held
+  on to the app for good. You never noticed (closing the app ends it), but the tests start many apps in one process, and
+  each stayed in memory. A test worker grew to 4.7 GB. After an app had ended it could also write a false "the screen was
+  unresponsive" report.
+- **Tests:** a test no longer gets another test's leftovers: the "settings from an older version" question, a sync that's
+  really running, or a clock limit too tight for a busy computer.
+
 ### 2026.12.23.1
 
 **The scheduled config backup now holds your imported Backrest plans' passwords.** Only root can read them, and a
@@ -445,14 +460,6 @@ app closed. Nothing was saved, and nothing was lost.
 
 **The Setup Doctor no longer calls healthy syncs broken.** Since 2026.12.20.1 it showed red rows for a sync that has nothing to skip: a file was
 "empty" and the sync "doesn't run". It did run. You don't have to do anything: the rows go away with this update. Your jobs stay as they are.
-
-### 2026.12.20.3
-
-**Saving a one-way sync could close the app.** Before it's saved, you're shown what it would copy and delete. With small folders that look
-was sometimes over before its window had opened, and then the whole app stopped. Nothing was copied or deleted, but the sync wasn't
-saved either. If that happened to you, set it up again.
-
-On a slow computer, a long question could open at its last lines. It now always opens at the first. Your jobs stay as they are.
 <!-- recent-changes:end -->
 
 ## License

@@ -1007,8 +1007,7 @@
         old = self.active_jobs or []
         pid = old[prev_row]["pid"] if prev_row is not None and 0 <= prev_row < len(old) else None
         self.active_jobs = jobs
-        if pid and pid not in [j["pid"] for j in jobs]:      # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
-            self._active_ended = (pid, time.monotonic())
+        ended = pid if pid and pid not in [j["pid"] for j in jobs] else None   # (the chosen one ended by itself: "stop" mustn't take the one now in its row)
         ajt.clear()
 
         if not self.active_jobs:
@@ -1028,9 +1027,10 @@
             )
 
         # (on the same sync, not the same line: one above it ended, and "stop" then stopped another)
-        row = next((i for i, j in enumerate(jobs) if j["pid"] == pid), prev_row)
-        if row is not None and 0 <= row < len(self.active_jobs):
-            ajt.move_cursor(row=row)
+        ajt.move_cursor(row=next((i for i, j in enumerate(jobs) if j["pid"] == pid), prev_row))     # (the table keeps it on a row)
+        if ended:   # (and the one the cursor landed on instead: once you pick a sync yourself, "stop" stops that one, 2026-12-25;
+            # read from the table: when the last row ended, the cursor moved up onto another sync by itself)
+            self._active_ended = (ended, time.monotonic(), jobs[ajt.cursor_row]["pid"])
 
     @work
     async def stop_jobs_worker(self, jobs_to_stop: list[dict]) -> None:

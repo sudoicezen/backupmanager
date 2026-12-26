@@ -2224,6 +2224,7 @@ def test_root_question_before_everything_is_written(monkeypatch):
     async def check(app, pilot):
         monkeypatch.setattr(BM, "read_bytes_maybe_root", lambda p: None)
         BM.ROOT_CMDS_OK.clear()
+        app.state["backrest_jobs"] = []      # (only its own job: a plan another test saved is asked about too)
         app.state["syncs"] = [{"id": "r1", "label": "Root one", "source": "/a", "dest": "/b", "trigger": "cron-root", "mode": "copy",
                                "pre_steps": [{"type": "command", "command": "echo [bold]hi"}]}]
         ran = []

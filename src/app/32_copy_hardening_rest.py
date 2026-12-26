@@ -1703,20 +1703,18 @@
 
         # --- SYNCS & ACTIVE JOBS ---
         elif bid == "btn-stop-active-job":
-            ajt = self.query_one("#active-jobs-table", DataTable)
+            row = self.query_one("#active-jobs-table", DataTable).cursor_row
+            gone, at, landed = getattr(self, "_active_ended", (0, 0.0, None))
+            self._active_ended = (0, 0.0, None)
+            now_on = self.active_jobs[row]["pid"] if 0 <= row < len(self.active_jobs) else None
             if not self.active_jobs:
                 self.set_status("No active sync jobs are currently running.")
-                return True
-            gone, at = getattr(self, "_active_ended", (0, 0.0))
-            self._active_ended = (0, 0.0)
-            if gone and time.monotonic() - at < 15:
+            elif gone and time.monotonic() - at < 15 and now_on == landed:
                 self.set_status(f"The sync you had chosen (PID {gone}) just ended by itself, so nothing was stopped. Choose another one to stop it.")
-                return True
-            if ajt.cursor_row is not None and 0 <= ajt.cursor_row < len(self.active_jobs):
-                target_job = self.active_jobs[ajt.cursor_row]
-                self.stop_jobs_worker([target_job])
-            else:
+            elif now_on is None:
                 self.set_status("Select an active job row first.")
+            else:
+                self.stop_jobs_worker([self.active_jobs[row]])
 
         elif bid == "btn-stop-all-jobs":
             if not self.active_jobs:

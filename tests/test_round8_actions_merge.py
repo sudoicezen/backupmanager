@@ -337,6 +337,130 @@ async def test_stop_this_sync_stops_this_one(bm, monkeypatch):
         assert said and "102" in said[-1]
 
 
+async def test_stop_after_the_chosen_sync_ended_stops_the_one_you_pick_next(bm, monkeypatch):
+    """The sync you had chosen ends by itself: "stop" refuses the one the cursor landed on, but not one you then pick yourself
+    (2026-12-25: it refused everything for 15 s)."""
+    monkeypatch.setattr(bm, "get_active_sync_jobs", lambda *a, **k: [])
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        monkeypatch.setattr(app, "refresh_active_jobs_table", lambda: None)
+        app._switch_to_view("view-syncs")
+        await pilot.pause(0.5)
+        await _close(app, pilot)
+        stopped, status = [], []
+        monkeypatch.setattr(app, "stop_jobs_worker", lambda jobs: stopped.extend(j["pid"] for j in jobs))
+        monkeypatch.setattr(app, "set_status", lambda x, *a, **k: status.append(x))
+
+        def run(pid):
+            return {"pid": pid, "source": f"/src{pid}", "dest": "/d", "progress": "", "speed": "", "eta": "", "elapsed": "", "activity": ""}
+        t = app.query_one("#active-jobs-table", bm.DataTable)
+        app._render_active_jobs([run(p) for p in (101, 102, 103)])
+        t.move_cursor(row=0)
+        await pilot.pause(0.1)
+        app._render_active_jobs([run(p) for p in (102, 103)])     # (101 ended; the cursor is now on 102)
+        await pilot.pause(0.1)
+        app._handle_remote_mount_button("btn-stop-active-job")    # (the page keeps it in ≡ Actions: not on screen to press)
+        await pilot.pause(0.3)
+        assert stopped == [] and any("ended by itself" in x for x in status), (stopped, status)
+        app._render_active_jobs([run(p) for p in (101, 102, 103)])
+        t.move_cursor(row=0)
+        await pilot.pause(0.1)
+        app._render_active_jobs([run(p) for p in (102, 103)])
+        t.move_cursor(row=1)                                      # (you pick 103 yourself)
+        await pilot.pause(0.1)
+        app._handle_remote_mount_button("btn-stop-active-job")    # (the page keeps it in ≡ Actions: not on screen to press)
+        for _ in range(30):
+            await pilot.pause(0.1)
+            if stopped:
+                break
+        assert stopped == [103], (stopped, status)
+
+
+async def test_the_cursor_stays_on_the_sync_you_chose(bm, monkeypatch):
+    """One above it ended: the cursor follows your sync to its new row. The last row ended: the table moved the cursor up onto
+    another sync by itself, and "stop" stopped that one without a word (2026-12-25)."""
+    monkeypatch.setattr(bm, "get_active_sync_jobs", lambda *a, **k: [])
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        monkeypatch.setattr(app, "refresh_active_jobs_table", lambda: None)
+        app._switch_to_view("view-syncs")
+        await pilot.pause(0.5)
+        await _close(app, pilot)
+        stopped, status = [], []
+        monkeypatch.setattr(app, "stop_jobs_worker", lambda jobs: stopped.extend(j["pid"] for j in jobs))
+        monkeypatch.setattr(app, "set_status", lambda x, *a, **k: status.append(x))
+
+        def run(pid):
+            return {"pid": pid, "source": f"/src{pid}", "dest": "/d", "progress": "", "speed": "", "eta": "", "elapsed": "", "activity": ""}
+        t = app.query_one("#active-jobs-table", bm.DataTable)
+
+        async def press():
+            stopped.clear()
+            status.clear()
+            app._handle_remote_mount_button("btn-stop-active-job")
+            for _ in range(30):
+                await pilot.pause(0.1)
+                if stopped or status:
+                    break
+        app._render_active_jobs([run(p) for p in (101, 102, 103, 104)])
+        t.move_cursor(row=2)
+        app._render_active_jobs([run(p) for p in (102, 103, 104)])     # (101 ended, above yours)
+        assert t.cursor_row == 1
+        await press()
+        assert stopped == [103], (stopped, status)
+        app._render_active_jobs([run(p) for p in (101, 102, 103)])
+        t.move_cursor(row=2)
+        app._render_active_jobs([run(p) for p in (101, 102)])          # (yours, 103, the last row, ended)
+        await press()
+        assert stopped == [] and any("ended by itself" in x for x in status), (stopped, status)
+        app._render_active_jobs([])
+        await press()
+        assert stopped == [] and any("No active sync" in x for x in status), (stopped, status)
+
+
+async def test_the_freeze_watchdog_says_a_freeze_once_and_a_healthy_app_never(bm, tmp_path):
+    """Healthy must look healthy; a freeze is written once, with where the screen's own thread was stuck, and again the next time."""
+    import time
+    app = bm.BackupManagerApp()
+    app.FREEZE_LOG = tmp_path / "new" / "folder" / "freeze.log"    # (its folder is made)
+    app.FREEZE_THRESHOLD_SECONDS = 3.0
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        await pilot.pause(3.0)
+        assert not app.FREEZE_LOG.exists() and app._freeze_started is None, "a healthy app was reported as frozen"
+        for n in (1, 2):
+            time.sleep(5.0)             # (the screen's loop stuck)
+            log = app.FREEZE_LOG.read_text() if app.FREEZE_LOG.exists() else ""
+            assert log.count("UI unresponsive") == n, log
+            assert "test_the_freeze_watchdog_says" in log, "only the watchdog's own thread was written down"
+            await pilot.pause(1.5)      # (beats again: the next freeze is news)
+            assert app._freeze_started is None
+
+
+async def test_the_freeze_watchdog_ends_with_its_app(bm):
+    """It held its app for good: in a process that runs several apps (the tests) they piled up, 4.7 GB in one worker."""
+    import gc
+    import threading
+    import weakref
+    app = bm.BackupManagerApp()
+    async with app.run_test(size=(140, 45)) as pilot:
+        await _ready(app, pilot)
+        mine = [t for t in threading.enumerate() if t.name == "freeze-watchdog"]
+        assert mine and all(t.daemon for t in mine), "it must never hold up the program's exit"
+    ref = weakref.ref(app)
+    del app
+    import asyncio
+    for _ in range(40):
+        await asyncio.sleep(0.1)
+        if not any(t.is_alive() for t in mine):
+            break
+    assert not any(t.is_alive() for t in mine), "the watchdog of an app that ended still runs"
+    gc.collect()
+    assert ref() is None or not ref().is_running
+
+
 # ----- 6: a file back from a ZFS / Btrfs snapshot -----
 async def test_snapshot_restore_into_a_folder_that_cannot_be_made(bm, tmp_path, monkeypatch):
     app = bm.BackupManagerApp()

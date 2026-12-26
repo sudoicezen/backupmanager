@@ -312,6 +312,7 @@ def test_allow_this_one_too(tmp_path, monkeypatch):
         async with app.run_test(size=(140, 50)) as pilot:
             await close_popups(app, pilot)
             app.state["syncs"] = [job]
+            app.state["backrest_jobs"] = []      # (a plan another test saved, with a root command not agreed to, was asked about too: 2026-12-25)
             went, said = [], []
             monkeypatch.setattr(BM, "log_activity", lambda *a, **k: said.append(a))
             app._root_commands_first(True, lambda: went.append(len(BM.ROOT_RCLONE_OK)))

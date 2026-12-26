@@ -4913,7 +4913,7 @@ def test_two_way_baseline_compares_in_any_language(tmp_path):
     r = subprocess.run(["bash", job["script_path"]], capture_output=True, text=True, timeout=300, env=env)
     assert subprocess.run(["rclone", "cat", "vlang:trip"], env=env, capture_output=True, text=True).stdout == "N", (r.stdout + r.stderr)[-1200:]
     assert (BM.sync_hold(job) or {}).get("kind") == "join", (r.returncode, (r.stdout + r.stderr)[-1500:], "".join(
-        x.read_text()[-2500:] for x in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log")))
+        x.read_text(errors="replace")[-2500:] for x in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log")))
 
 
 def test_kept_copies_on_a_disk_with_a_space_in_its_name(tmp_path):
@@ -5726,7 +5726,7 @@ def test_one_yes_never_lets_the_other_through(tmp_path, tool):
         for f in files[30:50]:
             f.unlink()
         r, _said = run(max_delete_pct=25, max_delete="")
-        assert r.returncode != 0 and "32 of the 82 files" in "".join(p.read_text() for p in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log"))
+        assert r.returncode != 0 and "32 of the 82 files" in "".join(p.read_text(errors="replace") for p in Path(BM.sync_run_dirs(job)["log"]).glob("sync-*.log"))
 
 
 @pytest.mark.parametrize("eng", ["restic", "borg", "kopia", "tar"])

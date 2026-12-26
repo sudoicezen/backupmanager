@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [Stop refuses only while the cursor stays where the app put it (decided 2026-12-25)](#stop-refuses-only-while-the-cursor-stays-where-the-app-put-it-decided-2026-12-25)
 - [The nightly config backup holds the imported plans' passwords from a copy of your own (owner, 2026-12-23)](#the-nightly-config-backup-holds-the-imported-plans-passwords-from-a-copy-of-your-own-owner-2026-12-23)
 - [A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)](#a-stacks-other-settings-files-are-edited-in-the-docker-add-on-owner-2026-12-22)
 - [A device's config, locked with a password to send by email (owner, 2026-12-22)](#a-devices-config-locked-with-a-password-to-send-by-email-owner-2026-12-22)
@@ -139,6 +140,22 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+
+## Stop refuses only while the cursor stays where the app put it (decided 2026-12-25)
+
+**What:** when the sync you had chosen ends by itself, "Safely Stop" still refuses the sync the cursor moved onto, for 15
+seconds (so it never stops one you didn't choose). It no longer refuses once you pick a row yourself: the app remembers
+which sync it put the cursor on and refuses only while the cursor is still there.
+The app reads where the cursor really is: when the last row ends, the table moves the cursor up onto another sync by itself.
+That case had slipped through (found on 2026-12-25 while checking which broken lines no test noticed).
+
+**Why:** found by a test on GitHub, where an rclone left by another test ended just before the test pressed Stop: every
+stop was refused for 15 seconds. The same happens to anyone whose sync ends while they pick another.
+
+**Also, the freeze watchdog** holds the app weakly and ends when the app has ended. For users nothing changes (closing the
+app ends the process). In the tests every app stayed in memory: one worker reached 4.7 GB and the computer ran out of swap.
+
+**For existing users:** nothing to do.
 
 ## The nightly config backup holds the imported plans' passwords from a copy of your own (owner, 2026-12-23)
 

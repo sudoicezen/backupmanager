@@ -922,21 +922,30 @@ class BackupManagerApp(App):
     def _start_freeze_watchdog(self) -> None:
         """Background thread: if the UI loop stops ticking, record where every thread is stuck."""
         self.set_interval(1.0, self._beat)
+        import weakref
+        ref = weakref.ref(self)
 
         def watch() -> None:
+            # (it holds the app only weakly and ends with it: it kept every app alive, and in a process that runs several, as the
+            # tests do, they piled up (a 4.7 GB test worker, 2026-12-25); an app that had ended was also reported as frozen)
+            app = None
             while True:
+                app = None          # (not held while it sleeps)
                 time.sleep(1.0)
-                lag = time.monotonic() - self._heartbeat
-                if self._in_suspend or lag < self.FREEZE_THRESHOLD_SECONDS or self._freeze_started is not None:
+                app = ref()
+                if app is None or not app.is_running:
+                    return
+                lag = time.monotonic() - app._heartbeat
+                if app._in_suspend or lag < app.FREEZE_THRESHOLD_SECONDS or app._freeze_started is not None:
                     continue
-                self._freeze_started = self._heartbeat
+                app._freeze_started = app._heartbeat
                 if SELF_TEST:       # (a slow computer, said on screen; no report written)
                     continue
                 try:
-                    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-                    with open(self.FREEZE_LOG, "a") as fh:
+                    app.FREEZE_LOG.parent.mkdir(parents=True, exist_ok=True)
+                    with open(app.FREEZE_LOG, "a") as fh:
                         fh.write(f"\n===== UI unresponsive for {lag:.1f}s at {datetime.now():%Y-%m-%d %H:%M:%S} "
-                                 f"(view: {self.current_view}) =====\n")
+                                 f"(view: {app.current_view}) =====\n")
                         fh.flush()
                         faulthandler.dump_traceback(file=fh, all_threads=True)
                 except Exception:

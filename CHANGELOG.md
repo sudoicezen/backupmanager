@@ -5,7 +5,7 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
-### 2026.12.25.1
+### 2026.12.27.1
 
 **Stop works on the sync you pick, also just after another one ended.** When the sync you had chosen on the Syncs page
 ended by itself, "Safely Stop" refused for 15 seconds, so it wouldn't stop the one that moved into its row. It also

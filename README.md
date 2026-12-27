@@ -358,7 +358,7 @@ Which ideas were mine, which were Claude's, what Claude got wrong, and how that 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
-### 2026.12.25.1
+### 2026.12.27.1
 
 **Stop works on the sync you pick, also just after another one ended.** When the sync you had chosen on the Syncs page
 ended by itself, "Safely Stop" refused for 15 seconds, so it wouldn't stop the one that moved into its row. It also

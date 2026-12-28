@@ -744,7 +744,9 @@ def excl_text(items) -> str:
 # Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes; a failure alert says what to do next.
 # Format 47 (after 2026.12.21.1): a restic copy destination names one snapshot without the job's tag (restic 0.20 refused both
 #   together: every copy after the first was a failure, and the next run copied everything again).
-SETTINGS_FORMAT = 47
+# Format 48 (after 2026.12.28.1): a Backrest plan's run notes (containers to start again, "after" actions) go to root's
+#   plan-notes folder, not beside its passwords (the config backup's copy of them looked out of date after every run).
+SETTINGS_FORMAT = 48
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {
@@ -4057,6 +4059,9 @@ def zpool_importable() -> tuple[list[dict], str]:
 # carries on incrementally: nothing is uploaded twice and the history stays in one line.
 # =========================================================================================
 BR_SECRET_DIR = Path("/etc/backupmanager/backrest")
+# what a plan's run notes while it runs (containers its steps stopped, its "after" actions): never beside its passwords, whose
+# folder's change time says when the config backup's copy of them is out of date (2026-12-28)
+BR_NOTES_DIR = Path("/var/lib/backupmanager/plan-notes")
 BR_CACHE_DIR = "/var/cache/backupmanager/restic"
 BR_LOG_DIR = Path("/var/log/backupmanager")
 BR_SKIPPED_DIR = BR_LOG_DIR / "skipped"   # 📄 what a plan's run didn't back up (root's copy; yours comes with the alert)
@@ -4656,9 +4661,9 @@ def br_script(job: dict) -> str:
                       # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
                       # wait for the end of the backup, as always)
                       # (.held: one that was off is looked at now too - started while the snapshot is copied, it does no harm)
-                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.held" ]]; then\n'
-                      '            [[ -s "${PRE_HOOK%.pre.sh}.resume" ]] && echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
-                      '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "$RESUME_F" || -s "${RESUME_F%.resume}.held" ]]; then\n'
+                      '            [[ -s "$RESUME_F" ]] && echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
+                      '            bm_resume_containers "$RESUME_F"\n'
                       '        fi\n'
                       '    else\n'
                       '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'
@@ -4820,7 +4825,7 @@ bm_wd_log() {{ echo "$(date): $*" >> "$LOG"; }}
 bm_watchdog bm_wd_log   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
-{pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
+{pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh')), str(BR_NOTES_DIR)).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}
@@ -34468,7 +34473,7 @@ def pre_hook_path(kind: str, job: dict) -> Path:
 # again too early is said.
 RESUME_BASH = r"""bm_ct_notes() {   # bm_ct_notes FILE.resume resume|held → the other jobs' notes of that kind
     local d x
-    for d in "${1%/*}" @@BR_DIR@@ @@LIB_DIR@@; do
+    for d in "${1%/*}" @@BR_DIR@@ @@NOTES_DIR@@ @@LIB_DIR@@; do
         [[ "$d" == "${1%/*}" || $EUID -eq 0 ]] || continue
         for x in "$d"/*."$2"; do [[ -f "$x" && "$x" != "${1%.resume}.$2" ]] && printf '%s\n' "$x"; done
     done
@@ -34571,7 +34576,8 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
     fi
     return 0
 }
-""".replace("@@BR_DIR@@", shlex.quote(str(BR_SECRET_DIR))).replace("@@LIB_DIR@@", shlex.quote(str(ROOT_LIB_DIR)))
+""".replace("@@BR_DIR@@", shlex.quote(str(BR_SECRET_DIR))).replace("@@LIB_DIR@@", shlex.quote(str(ROOT_LIB_DIR))) \
+    .replace("@@NOTES_DIR@@", shlex.quote(str(BR_NOTES_DIR)))
 
 
 HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a container stands still until the job ends
@@ -34650,16 +34656,30 @@ def left_stopped() -> list[dict]:
     return sorted(out, key=lambda x: x["job"])     # (stable: each job's in the order to start them)
 
 
-def pre_hook_bash(hook: str) -> str:
-    """The lines a backup script runs before backing up (only does something if the hook file exists)."""
+def pre_hook_bash(hook: str, notes_dir: str = "") -> str:
+    """The lines a backup script runs before backing up (only does something if the hook file exists). NOTES_DIR: where
+    the run's notes go (containers to start again, "after" actions) when not beside the steps; notes an older version left
+    there are moved over first, so what a run that was cut off stopped is still started again."""
     limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
     resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
+    if notes_dir:
+        stem = os.path.basename(hook)[:-len(".pre.sh")] if hook.endswith(".pre.sh") else os.path.basename(hook)
+        notes = f"""RESUME_F={shlex.quote(notes_dir + "/" + stem + ".resume")}
+if mkdir -p -m 700 -- "${{RESUME_F%/*}}" 2>/dev/null; then
+    for _x in resume held after vm-commit.sh; do
+        if [[ -e "${{PRE_HOOK%.pre.sh}}.$_x" && ! -e "${{RESUME_F%.resume}}.$_x" ]]; then mv -f -- "${{PRE_HOOK%.pre.sh}}.$_x" "${{RESUME_F%.resume}}.$_x"; fi
+    done
+else RESUME_F="${{PRE_HOOK%.pre.sh}}.resume"; fi     # (no folder for them: beside the steps, as before)
+export BM_RESUME_FILE="$RESUME_F" BM_AFTER_FILE="${{RESUME_F%.resume}}.after\""""
+    else:
+        notes = 'RESUME_F="${PRE_HOOK%.pre.sh}.resume"; unset BM_RESUME_FILE BM_AFTER_FILE'
     return f"""# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
 PRE_HOOK="{hook}"
+{notes}
 # Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
 {resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
 _BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_exit ${{_BM_T#trap -- }}"
-trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
+trap 'bm_resume_containers "$RESUME_F"; if [[ -s "${{RESUME_F%.resume}}.after" ]]; then bash "${{RESUME_F%.resume}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{RESUME_F%.resume}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
 [[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
 [[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
 # (after the lines above: a run these conditions skip still starts again what a killed one left stopped)

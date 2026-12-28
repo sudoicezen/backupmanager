@@ -765,7 +765,7 @@ def test_from_a_snapshot_a_container_started_later_is_no_warning(kind):
         sh = BM.sync_view_vals({"id": "x"}, True)["RUN_ONCE"].replace('if ! bm_root_read_ok "$SOURCE"; then', "if false; then").replace("$EUID -eq 0", "1 -eq 1")
     part = sh[sh.index("if declare -F bm_resume_containers"):].split("\n        fi\n")[0] + "\nfi" if kind == "plan" else \
         sh[sh.index('if [[ -n "${PRE_HOOK:-}" ]]'):].split("\n                fi\n")[0] + "\nfi"
-    r = subprocess.run(["bash", "-c", 'D=$(mktemp -d); PRE_HOOK="$D/a.pre.sh"; echo "1 2" > "$D/a.held"; log_msg() { echo "$*"; }\n'
+    r = subprocess.run(["bash", "-c", 'D=$(mktemp -d); PRE_HOOK="$D/a.pre.sh"; RESUME_F="$D/a.resume"; echo "1 2" > "$D/a.held"; log_msg() { echo "$*"; }\n'
                         'bm_resume_containers() { echo "ASKED ${1##*/}"; }\n' + part + '\nrm -rf "$D"'], capture_output=True, text=True)
     assert r.stdout.strip() == "ASKED a.resume" and not r.stderr, (r.stdout, r.stderr, part)
 

@@ -301,6 +301,10 @@ PYEOF
         # (and an "after" action — e.g. sending a woken NAS back to sleep — runs at the END, not right after the snapshot)
         printf 'ls "%s/repo/config" >/dev/null 2>&1 && touch "%s/aftered"\n' "$WORK" "$WORK" > "$WORK/etc/backrest/bmchk.after"
         bash "$WORK/plan.sh" > "$WORK/plan.log" 2>&1
+        # (left beside the passwords by an older version: moved to the plan's notes folder, and done from there)
+        [[ ! -e "$WORK/etc/backrest/bmchk.resume" && ! -e "$WORK/etc/backrest/bmchk.after" ]] \
+            && ok "plan from a snapshot ($MODE): notes an older version left beside the passwords were taken over" \
+            || bad "plan from a snapshot ($MODE): old notes left beside the passwords"
         [[ -f "$WORK/aftered" ]] && ok "plan from a snapshot ($MODE): the steps' after action ran at the end" \
             || bad "plan from a snapshot ($MODE): the after action didn't run"
         [[ -f "$WORK/resumed" ]] && grep -q "started again now - the snapshot holds it" "$WORK/plan.log" \

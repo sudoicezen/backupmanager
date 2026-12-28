@@ -192,6 +192,12 @@ job (`CAP_DAC_READ_SEARCH`, below) for this. Weighed again before building it, i
   of the changes): the check runs only when a config backup holds passwords (nothing else reads the copy, so nobody
   else gets one made by itself), and after a failed copy waits ten minutes instead of 30 seconds (each try is a line
   in the system's log).
+- **A plan's run notes have their own folder (the owner, 2026-12-28):** a plan whose steps stop containers wrote its notes
+  (what to start again, "after" actions) beside its passwords, so the folder changed every night and the copy never counted
+  as current: those passwords were left out (said, never a false ✅). They now go to `/var/lib/backupmanager/plan-notes/`
+  (root's, 0700); a run first moves over notes an older version left, so a container a cut-off run stopped is still started
+  again. Settings format 48: plans' scripts are written again (the usual one-time question). A hand edit of a password
+  file in place (`sudo nano`) still isn't seen until the next refresh.
 - **Never a stale copy:** every write into root's folder ends with a rename there (`ROOT_INSTALL_SH`), and so does a
   delete, so the folder's change time (with its inode) says when it moved on. The copy is stamped with it, only when the
   folder didn't change while it was read; the nightly backup uses the copy only while the stamp matches, also checked

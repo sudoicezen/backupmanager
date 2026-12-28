@@ -7,6 +7,9 @@
 # carries on incrementally: nothing is uploaded twice and the history stays in one line.
 # =========================================================================================
 BR_SECRET_DIR = Path("/etc/backupmanager/backrest")
+# what a plan's run notes while it runs (containers its steps stopped, its "after" actions): never beside its passwords, whose
+# folder's change time says when the config backup's copy of them is out of date (2026-12-28)
+BR_NOTES_DIR = Path("/var/lib/backupmanager/plan-notes")
 BR_CACHE_DIR = "/var/cache/backupmanager/restic"
 BR_LOG_DIR = Path("/var/log/backupmanager")
 BR_SKIPPED_DIR = BR_LOG_DIR / "skipped"   # 📄 what a plan's run didn't back up (root's copy; yours comes with the alert)
@@ -606,9 +609,9 @@ def br_script(job: dict) -> str:
                       # (only containers / VMs: the steps' "after" actions — like sending a woken NAS back to sleep —
                       # wait for the end of the backup, as always)
                       # (.held: one that was off is looked at now too - started while the snapshot is copied, it does no harm)
-                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "${PRE_HOOK%.pre.sh}.resume" || -s "${PRE_HOOK%.pre.sh}.held" ]]; then\n'
-                      '            [[ -s "${PRE_HOOK%.pre.sh}.resume" ]] && echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
-                      '            bm_resume_containers "${PRE_HOOK%.pre.sh}.resume"\n'
+                      '        if declare -F bm_resume_containers >/dev/null && [[ -s "$RESUME_F" || -s "${RESUME_F%.resume}.held" ]]; then\n'
+                      '            [[ -s "$RESUME_F" ]] && echo "    (what the pre-backup steps paused is started again now - the snapshot holds it)"\n'
+                      '            bm_resume_containers "$RESUME_F"\n'
                       '        fi\n'
                       '    else\n'
                       '        echo "⚠️ No snapshot this time ($BM_VIEW_WHY) - the live files are backed up instead"\n'
@@ -770,7 +773,7 @@ bm_wd_log() {{ echo "$(date): $*" >> "$LOG"; }}
 bm_watchdog bm_wd_log   # ⏱ a step where nothing moves for 30 minutes is stopped (never a long backup that's moving)
 DRY=""; [ "$1" = "--dry-run" ] && DRY="--dry-run"
 echo "=== $(date) - backing up {_bash_dq(where)} (Backrest plan {_bash_dq(job['plan_id'])}) ==="
-{pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh'))).replace('log_line "', 'echo "$(date): ')}
+{pre_hook_bash(str(BR_SECRET_DIR / (job['name'] + '.pre.sh')), str(BR_NOTES_DIR)).replace('log_line "', 'echo "$(date): ')}
 {('mkdir -p ' + mkdirs + '   # empty mount points; they stay empty outside the backup') if mkdirs else ':'}
 FAILED=0; WARNED=0; OFF=0
 RESD=$(mktemp -d) || {{ echo "ERROR: couldn't make a temporary folder"; bm_outbox "❌ Backup failed on $(uname -n)" 15158332 "{_bash_dq(job['plan_id'])}: couldn't make a temporary folder (is the disk full?) - nothing was backed up." fail; exit 1; }}; RES="$RESD/results"; : > "$RES"   # one line per destination for the alert{view_start}

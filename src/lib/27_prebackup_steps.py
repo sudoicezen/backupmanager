@@ -36,7 +36,7 @@ def pre_hook_path(kind: str, job: dict) -> Path:
 # again too early is said.
 RESUME_BASH = r"""bm_ct_notes() {   # bm_ct_notes FILE.resume resume|held → the other jobs' notes of that kind
     local d x
-    for d in "${1%/*}" @@BR_DIR@@ @@LIB_DIR@@; do
+    for d in "${1%/*}" @@BR_DIR@@ @@NOTES_DIR@@ @@LIB_DIR@@; do
         [[ "$d" == "${1%/*}" || $EUID -eq 0 ]] || continue
         for x in "$d"/*."$2"; do [[ -f "$x" && "$x" != "${1%.resume}.$2" ]] && printf '%s\n' "$x"; done
     done
@@ -139,7 +139,8 @@ bm_resume_containers() {   # start / unpause the containers the pre-steps stoppe
     fi
     return 0
 }
-""".replace("@@BR_DIR@@", shlex.quote(str(BR_SECRET_DIR))).replace("@@LIB_DIR@@", shlex.quote(str(ROOT_LIB_DIR)))
+""".replace("@@BR_DIR@@", shlex.quote(str(BR_SECRET_DIR))).replace("@@LIB_DIR@@", shlex.quote(str(ROOT_LIB_DIR))) \
+    .replace("@@NOTES_DIR@@", shlex.quote(str(BR_NOTES_DIR)))
 
 
 HOLD_BASH = r"""bm_hold() {   # bm_hold CLI NAME stop|pause [OPTIONS of stop]: a container stands still until the job ends
@@ -218,16 +219,30 @@ def left_stopped() -> list[dict]:
     return sorted(out, key=lambda x: x["job"])     # (stable: each job's in the order to start them)
 
 
-def pre_hook_bash(hook: str) -> str:
-    """The lines a backup script runs before backing up (only does something if the hook file exists)."""
+def pre_hook_bash(hook: str, notes_dir: str = "") -> str:
+    """The lines a backup script runs before backing up (only does something if the hook file exists). NOTES_DIR: where
+    the run's notes go (containers to start again, "after" actions) when not beside the steps; notes an older version left
+    there are moved over first, so what a run that was cut off stopped is still started again."""
     limits = hook[:-len(".pre.sh")] + ".limits.sh" if hook.endswith(".pre.sh") else hook + ".limits.sh"
     resume = RESUME_BASH.replace('echo "', 'echo >>"${RUN_LOG:-/dev/stderr}" "')
+    if notes_dir:
+        stem = os.path.basename(hook)[:-len(".pre.sh")] if hook.endswith(".pre.sh") else os.path.basename(hook)
+        notes = f"""RESUME_F={shlex.quote(notes_dir + "/" + stem + ".resume")}
+if mkdir -p -m 700 -- "${{RESUME_F%/*}}" 2>/dev/null; then
+    for _x in resume held after vm-commit.sh; do
+        if [[ -e "${{PRE_HOOK%.pre.sh}}.$_x" && ! -e "${{RESUME_F%.resume}}.$_x" ]]; then mv -f -- "${{PRE_HOOK%.pre.sh}}.$_x" "${{RESUME_F%.resume}}.$_x"; fi
+    done
+else RESUME_F="${{PRE_HOOK%.pre.sh}}.resume"; fi     # (no folder for them: beside the steps, as before)
+export BM_RESUME_FILE="$RESUME_F" BM_AFTER_FILE="${{RESUME_F%.resume}}.after\""""
+    else:
+        notes = 'RESUME_F="${PRE_HOOK%.pre.sh}.resume"; unset BM_RESUME_FILE BM_AFTER_FILE'
     return f"""# Steps that run before the backup (database dumps…) — backupmanager: ≡ Actions → Pre-backup Steps.
 PRE_HOOK="{hook}"
+{notes}
 # Containers a step stopped for a consistent copy are started again when this script ends, however it ends.
 {resume}_bm_prev_exit() {{ _BM_PREV_EXIT=$1; }}
 _BM_PREV_EXIT=""; _BM_T="$(trap -p EXIT)"; [[ -n "$_BM_T" ]] && eval "_bm_prev_exit ${{_BM_T#trap -- }}"
-trap 'bm_resume_containers "${{PRE_HOOK%.pre.sh}}.resume"; if [[ -s "${{PRE_HOOK%.pre.sh}}.after" ]]; then bash "${{PRE_HOOK%.pre.sh}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{PRE_HOOK%.pre.sh}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
+trap 'bm_resume_containers "$RESUME_F"; if [[ -s "${{RESUME_F%.resume}}.after" ]]; then bash "${{RESUME_F%.resume}}.after" >>"${{RUN_LOG:-/dev/null}}" 2>&1; rm -f "${{RESUME_F%.resume}}.after"; fi; [[ -n "$_BM_PREV_EXIT" ]] && eval "$_BM_PREV_EXIT"' EXIT
 [[ -z "$(trap -p TERM)" ]] && trap 'exit 143' TERM
 [[ -z "$(trap -p INT)" ]] && trap 'exit 130' INT
 # (after the lines above: a run these conditions skip still starts again what a killed one left stopped)

@@ -122,7 +122,9 @@ def excl_text(items) -> str:
 # Format 46 (after 2026.12.20.2): the small calls to a cloud (marker, lock, kept folders) give up after two minutes; a failure alert says what to do next.
 # Format 47 (after 2026.12.21.1): a restic copy destination names one snapshot without the job's tag (restic 0.20 refused both
 #   together: every copy after the first was a failure, and the next run copied everything again).
-SETTINGS_FORMAT = 47
+# Format 48 (after 2026.12.28.1): a Backrest plan's run notes (containers to start again, "after" actions) go to root's
+#   plan-notes folder, not beside its passwords (the config backup's copy of them looked out of date after every run).
+SETTINGS_FORMAT = 48
 LOADED_SETTINGS_FORMAT = SETTINGS_FORMAT     # (what the settings on disk said when loaded; set by load_state)
 
 DEFAULT_STATE = {

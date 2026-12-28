@@ -257,3 +257,29 @@ def test_a_hung_sudo_makes_no_copy_and_no_crash(world, monkeypatch):
     world["ok"].touch()
     ok, why = BM.br_secret_copy_refresh()
     assert not ok and "sudo" in why and not BM.br_secret_copy_fresh()
+
+
+def test_a_plans_run_notes_stay_out_of_the_passwords_folder(tmp_path):
+    """The owner, 2026-12-28: a plan whose steps stop containers changed root's passwords folder every run, so the config
+    backup's copy of them never counted as current. Its notes go to their own folder; ones an older version left beside
+    the steps are moved there first and still done (a container a cut-off run stopped is started again)."""
+    steps, notes = tmp_path / "etc-backrest", tmp_path / "plan-notes"
+    steps.mkdir()
+    (steps / "p1.resume").write_text(f"-c bash touch {tmp_path}/started\n")
+    (steps / "p1.after").write_text(f"touch {tmp_path}/after\n")
+    before = os.stat(steps).st_mtime_ns
+    script = "RUN_LOG=/dev/null\nlog_line() { :; }\n" + BM.pre_hook_bash(str(steps / "p1.pre.sh"), str(notes)) + \
+        '\necho "$RESUME_F"\n'
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip() == str(notes / "p1.resume")
+    assert (tmp_path / "started").exists() and (tmp_path / "after").exists(), r.stderr
+    assert sorted(os.listdir(steps)) == [] and stat.S_IMODE(os.stat(notes).st_mode) == 0o700
+    # a run with nothing left over doesn't touch the passwords folder at all
+    before = os.stat(steps).st_mtime_ns
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and os.stat(steps).st_mtime_ns == before, r.stderr
+    # every plan's script is written so
+    job = {"name": "p1", "plan_id": "p1", "uri": "/srv/repo", "env": {}, "paths": ["/data"], "tags": [], "excludes": [],
+           "iexcludes": [], "flags": [], "repo_flags": [], "retention": {}, "host": "h", "webhook": ""}
+    assert f"RESUME_F={BM.BR_NOTES_DIR}/p1.resume" in BM.br_script(job)

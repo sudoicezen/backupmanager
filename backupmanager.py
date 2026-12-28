@@ -29412,6 +29412,8 @@ def br_secret_copy_refresh() -> tuple[bool, str]:
             return False, "root's folder changed while it was copied"
         BR_SECRET_COPY_STAMP.write_text(mark + "\n")
         os.chmod(BR_SECRET_COPY_STAMP, 0o600)
+    except subprocess.TimeoutExpired:     # (a hung sudo: no copy, and the config backup goes on without it)
+        return False, "sudo didn't answer"
     except OSError as e:
         return False, e.strerror or str(e)
     return True, f"{len(names)} file(s) copied"
@@ -37590,8 +37592,11 @@ QUIET_KINDS = {"check": "no regular repository check", "drill": "no restore dril
                "offsite": "no off-site copy", "copies": "fewer than 3 copies", "samedisk": "every copy on the same disk"}
 
 
-def quiet_of(job: dict) -> set[str]:
-    return {k for k in job.get("quiet") or [] if k in QUIET_KINDS}
+def quiet_of(job: dict, *also: dict) -> set[str]:
+    """The reminders JOB was told not to give. A 🔕 for "no check" / "no drill" ends when one is set up (on JOB or a job in
+    ALSO that does its checks): from then on a failed or overdue drill or check is a problem, never a silenced tip."""
+    on = {w for w in ("check", "drill") for x in (job, *also) if isinstance(x.get(w), dict) and x[w].get("enabled")}
+    return {k for k in job.get("quiet") or [] if k in QUIET_KINDS and k not in on}
 
 
 def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
@@ -37632,7 +37637,7 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
                               "name": j.get("plan_id") or j["name"], "dest": r, "place": copy_place(r, src),
                               "versioned": True, "last": h.get("last_success"), "stale": bool(h.get("stale")),
                               "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl,
-                              "quiet": quiet_of(j)})
+                              "quiet": quiet_of(j, owner)})
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
@@ -37682,7 +37687,10 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
         versioned = any(c["versioned"] for c in cps)
         problems, silenced = [], []
         # (what a backup job of it was told not to remind you of: 🔕 on the home page's "why"; never a failure or a late backup)
-        quiet = set().union(*(c.get("quiet") or set() for c in cps))
+        # a folder's tip is silenced only when every backup with history of it was told so: one job's 🔕 never hides
+        # what another job of the same folder (or of a folder around it) didn't choose
+        vcs = [c for c in cps if c["versioned"]]
+        quiet = set.intersection(*(set(c.get("quiet") or ()) for c in vcs)) if vcs else set()
 
         def want(text: str, key: str = "") -> None:
             (silenced if key and key in quiet else problems).append(text)
@@ -37696,13 +37704,14 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             want("only mirrored (no history)")
         if not fresh:
             want("no recent successful backup")
-        if not verified and not drilled:
+        if versioned and not verified and not drilled:     # (a sync has nothing to drill: "only mirrored" says what's missing)
             want("never proven restorable", "drill")
         if drilled and now - drilled >= 90 * 86400 and verified != "check":
             want("last restore drill over 90 days ago", "drill")
         grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
         out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
                     "verified": verified, "problems": problems, "silenced": silenced, "grade": grade, "drilled": drilled,
+                    "versioned": versioned,
                     "checked": checked})
     return out, repo_dirs
 
@@ -38629,7 +38638,7 @@ def home_check_cell(r: dict) -> str:
     """The home page's "Repository check" cell: a job with no check set up says so (🔕 when you chose not to be reminded)."""
     c, j = r["check"], r["job"]
     if c in ("", "never checked") and not (isinstance(j.get("check"), dict) and j["check"].get("enabled")):
-        return "not set up" + (" 🔕" if "check" in (j.get("quiet") or []) else "")
+        return "not set up" + (" 🔕" if "check" in quiet_of(j) else "")
     return c
 
 
@@ -55658,8 +55667,13 @@ class BackupManagerApp(App):
 
     def _br_secret_copy_tick(self) -> None:
         """Your copy of root's files for imported plans (for the nightly config backup) kept current - only within ten minutes
-        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged)."""
-        if not self.state.get("backrest_jobs") or time.monotonic() - getattr(self, "_sudo_given_at", -1e9) > 600 \
+        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged).
+        Only for a config backup that holds passwords (nothing else reads the copy), and after a failed try not again for
+        ten minutes."""
+        now = time.monotonic()
+        if not self.state.get("backrest_jobs") or now - getattr(self, "_sudo_given_at", -1e9) > 600 \
+                or now - getattr(self, "_br_secret_copy_failed_at", -1e9) < 600 \
+                or not any("secrets" in (j.get("cats") or []) for j in self.state.get("cfgbak_jobs", [])) \
                 or br_secret_copy_fresh():
             return
         self._br_secret_copy_work()
@@ -55669,6 +55683,7 @@ class BackupManagerApp(App):
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
             ok, msg = br_secret_copy_refresh()
             if not ok:
+                self._br_secret_copy_failed_at = time.monotonic()
                 debug_swallowed(f"br_secret_copy_refresh: {msg}")
 
     def refresh_zfs_tables(self) -> None:
@@ -68587,7 +68602,8 @@ class BackupManagerApp(App):
                       (f"✅ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") and
                        r["verified"] == "drill" else
                        f"⚠️ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") else
-                       "◐ check only — no restore drill" if r["verified"] == "check" else "❌ never"),
+                       "◐ check only — no restore drill" if r["verified"] == "check" else
+                       "❌ never" if r.get("versioned", True) else "— a sync can't be drilled"),
                       ", ".join(sorted({f"{c['kind']} {c['name']}" for c in r["copies"]}))[:70])
         if not rows:
             t.add_row("🔴", "Nothing is backed up yet", "", "", "", "", "", "add a backup job, or see the list below")
@@ -68624,7 +68640,10 @@ class BackupManagerApp(App):
             lines += ["", "To reach 3-2-1:" if r["problems"] else "Meets 3-2-1. 👍"] + \
                 [f"  – {p}" for p in r["problems"]]
             if "never proven restorable" in r["problems"]:
-                lines.append("    → run a 🧪 Restore Drill on one of its jobs (and schedule it monthly)")
+                lines.append("    → on one of its backup jobs' pages: 🧪 Restore Drill… — ▶ now, or ⏱ on a schedule (monthly)")
+            if "only mirrored (no history)" in r["problems"]:
+                lines.append("    → a sync keeps no history and has no restore drill: ➕ Add another backup of it (restic, "
+                             "Borg or Kopia keep history, and a drill can prove they come back)")
             if "no off-site copy" in r["problems"]:
                 lines.append("    → add a second destination on a remote (🗂️ Destinations… on the job), or a new job")
             if r.get("silenced"):     # (a job of it was told not to remind you: 🔕 on the home page's "why")

@@ -678,7 +678,7 @@ def home_check_cell(r: dict) -> str:
     """The home page's "Repository check" cell: a job with no check set up says so (🔕 when you chose not to be reminded)."""
     c, j = r["check"], r["job"]
     if c in ("", "never checked") and not (isinstance(j.get("check"), dict) and j["check"].get("enabled")):
-        return "not set up" + (" 🔕" if "check" in (j.get("quiet") or []) else "")
+        return "not set up" + (" 🔕" if "check" in quiet_of(j) else "")
     return c
 
 

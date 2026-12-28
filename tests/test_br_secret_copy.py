@@ -222,3 +222,38 @@ def test_the_doctors_fix_copies_them(world):
     assert said and said[-1][0] and "holds them from now on" in said[-1][1], said
     assert refreshed and BM.br_secret_copy_fresh() and BM.doctor_br_secret_copy_rows(w["state"]) == []
     assert (w["copy"] / "p1.pass").read_text() == "PLAN-ONE-PASSWORD\n"
+
+
+def test_the_timer_copies_only_for_a_config_backup_with_passwords_and_rests_after_a_failure(world, monkeypatch):
+    """The 30-second check (review, 2026-12-28): no config backup holding 🔒 passwords → no copy of root's passwords is
+    made in your home by itself; a copy that failed isn't tried again (sudo in the system log) for ten minutes."""
+    tries = []
+    fake = types.SimpleNamespace(state=world["state"], _sudo_given_at=time.monotonic(),
+                                 _br_secret_copy_work=lambda: tries.append(1))
+    tick = lambda: BM.BackupManagerApp._br_secret_copy_tick(fake)     # noqa: E731
+    world["state"]["cfgbak_jobs"][0]["cats"] = ["app"]
+    tick()
+    assert tries == [] and not world["copy"].exists()
+    world["state"]["cfgbak_jobs"][0]["cats"] = ["app", "secrets"]
+    tick()
+    assert tries == [1]
+    fake._br_secret_copy_failed_at = time.monotonic()
+    tick()
+    assert tries == [1]
+    fake._br_secret_copy_failed_at = time.monotonic() - 601
+    tick()
+    assert tries == [1, 1]
+
+
+def test_a_hung_sudo_makes_no_copy_and_no_crash(world, monkeypatch):
+    """`sudo cat` that never answers (review, 2026-12-28): no copy, a reason, and the config backup goes on."""
+    real = subprocess.run
+
+    def run(cmd, *a, **k):
+        if isinstance(cmd, list) and cmd[:3] == ["sudo", "-n", "cat"]:
+            raise subprocess.TimeoutExpired(cmd, 15)
+        return real(cmd, *a, **k)
+    monkeypatch.setattr(subprocess, "run", run)
+    world["ok"].touch()
+    ok, why = BM.br_secret_copy_refresh()
+    assert not ok and "sudo" in why and not BM.br_secret_copy_fresh()

@@ -2837,6 +2837,8 @@ def br_secret_copy_refresh() -> tuple[bool, str]:
             return False, "root's folder changed while it was copied"
         BR_SECRET_COPY_STAMP.write_text(mark + "\n")
         os.chmod(BR_SECRET_COPY_STAMP, 0o600)
+    except subprocess.TimeoutExpired:     # (a hung sudo: no copy, and the config backup goes on without it)
+        return False, "sudo didn't answer"
     except OSError as e:
         return False, e.strerror or str(e)
     return True, f"{len(names)} file(s) copied"

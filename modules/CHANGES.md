@@ -118,6 +118,7 @@ versions in backupmanager 2026.12.10.254.
 
 ## WireGuard (`wireguard`)
 
+- **16** (2026-12-28) — ⚙ Settings shows the same ⚠️ as a new server when NAT is turned on there: this computer becomes a router for the tunnel, and IP forwarding stays on until a restart after the tunnel stops.
 - **15** (2026-12-23) — 🔒 a device's config can be saved as a copy locked with a password (gpg, AES-256), to send by email: the app makes a password of 7 everyday words and shows it once, to be told by phone or text, never in the same email. 📥 Import Config… opens such a .gpg file with its password; without the app, `gpg -d` does.
 - **14** (2026-12-21) — NAT's network interface is picked from a list of this computer's own (each with its address; the one to the internet first), and can be changed later in ⚙ Settings. A typed name that isn't there is refused: NAT did nothing with one, without a word. A tunnel saved with such a name says so on the page.
 - **13** (2026-12-20) — a found tunnel that was started or stopped shows it after a refresh.

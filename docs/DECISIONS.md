@@ -154,7 +154,8 @@ I Protected?, and is still listed there as 🔕 with a way back ("🔔 Remind me
 or keep an off-site copy, and a reminder they can't answer teaches them to ignore every mark.
 
 **Given up / limits:** a failure or a late backup can never be silenced (safety first; the owner agreed, 2026-12-27): only
-things you chose not to set up. A folder's 💡 is silenced when any backup job of it was told so. Turning off "late" alerts stays in ✅ What's Checked.
+things you chose not to set up. A folder's 💡 is silenced only when every backup with history of it was told so (until 2026-12-28: any one of them, so one job's 🔕 hid what another job of the folder never chose). A 🔕 for "no check" or "no drill" ends once one is set up: from then on a drill or check that failed or never passed is a problem, never a silenced tip (found by the review of 2026-12-28: a failed drill could leave 🛟 at ✅). Turning off "late" alerts stays in ✅ What's Checked.
+A folder that only a sync covers is never told to run a restore drill (a sync has none; a user found the Doctor asking for one, 2026-12-28): it's told it has no history, and to add a backup that keeps history, which a drill can then prove.
 Existing users: nothing changes until they choose 🔕; no job file is written again.
 
 ## Stop refuses only while the cursor stays where the app put it (decided 2026-12-25)
@@ -187,7 +188,10 @@ job (`CAP_DAC_READ_SEARCH`, below) for this. Weighed again before building it, i
 - **Chosen:** a copy of those files that only you can read (`~/.config/backupmanager/backrest-secrets/`, folder 0700,
   files 0600), made with sudo whenever the app has your password: listing the config backup's files with sudo (Run Now,
   its page), the Doctor's fix, and a check every 30 seconds while the app was given your password in the last ten
-  minutes. That check never asks and never tries sudo otherwise (each `sudo -n` is logged).
+  minutes. That check never asks and never tries sudo otherwise (each `sudo -n` is logged). Since 2026-12-28 (a review
+  of the changes): the check runs only when a config backup holds passwords (nothing else reads the copy, so nobody
+  else gets one made by itself), and after a failed copy waits ten minutes instead of 30 seconds (each try is a line
+  in the system's log).
 - **Never a stale copy:** every write into root's folder ends with a rename there (`ROOT_INSTALL_SH`), and so does a
   delete, so the folder's change time (with its inode) says when it moved on. The copy is stamped with it, only when the
   folder didn't change while it was read; the nightly backup uses the copy only while the stamp matches, also checked

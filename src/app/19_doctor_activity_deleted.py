@@ -811,7 +811,8 @@
                       (f"✅ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") and
                        r["verified"] == "drill" else
                        f"⚠️ drill {fmt_age((time.time() - r['drilled']) / 86400)}" if r.get("drilled") else
-                       "◐ check only — no restore drill" if r["verified"] == "check" else "❌ never"),
+                       "◐ check only — no restore drill" if r["verified"] == "check" else
+                       "❌ never" if r.get("versioned", True) else "— a sync can't be drilled"),
                       ", ".join(sorted({f"{c['kind']} {c['name']}" for c in r["copies"]}))[:70])
         if not rows:
             t.add_row("🔴", "Nothing is backed up yet", "", "", "", "", "", "add a backup job, or see the list below")
@@ -848,7 +849,10 @@
             lines += ["", "To reach 3-2-1:" if r["problems"] else "Meets 3-2-1. 👍"] + \
                 [f"  – {p}" for p in r["problems"]]
             if "never proven restorable" in r["problems"]:
-                lines.append("    → run a 🧪 Restore Drill on one of its jobs (and schedule it monthly)")
+                lines.append("    → on one of its backup jobs' pages: 🧪 Restore Drill… — ▶ now, or ⏱ on a schedule (monthly)")
+            if "only mirrored (no history)" in r["problems"]:
+                lines.append("    → a sync keeps no history and has no restore drill: ➕ Add another backup of it (restic, "
+                             "Borg or Kopia keep history, and a drill can prove they come back)")
             if "no off-site copy" in r["problems"]:
                 lines.append("    → add a second destination on a remote (🗂️ Destinations… on the job), or a new job")
             if r.get("silenced"):     # (a job of it was told not to remind you: 🔕 on the home page's "why")

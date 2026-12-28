@@ -766,6 +766,8 @@ def test_nat_interface_in_the_forms(monkeypatch):
     modal, cb = app.windows[-1]
     v = _answers(modal)
     assert v["wan"] == "bridge0"
+    router = "makes this computer a router"     # (a network change: said in both forms, review 2026-12-28)
+    assert any(router in str(f.get("value")) for f in modal.fields if f["kind"] == "note")
     validate = modal.validate
     assert validate(_answers(modal, nat=True)) is None
     assert "br0" in validate(_answers(modal, nat=True, wan="__other", wan_other="br0"))
@@ -784,6 +786,7 @@ def test_nat_interface_in_the_forms(monkeypatch):
     modal, cb = app.windows[-1]
     v = _answers(modal)
     assert (v["wan"], v["wan_other"], v["nat"]) == ("__other", "br0", True)
+    assert any(router in str(f.get("value")) for f in modal.fields if f["kind"] == "note")
     validate = modal.validate
     assert "br0" in validate(v)
     cb(_answers(modal, wan="bridge0"))

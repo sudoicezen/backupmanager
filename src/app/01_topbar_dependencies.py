@@ -132,8 +132,13 @@
 
     def _br_secret_copy_tick(self) -> None:
         """Your copy of root's files for imported plans (for the nightly config backup) kept current - only within ten minutes
-        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged)."""
-        if not self.state.get("backrest_jobs") or time.monotonic() - getattr(self, "_sudo_given_at", -1e9) > 600 \
+        of the app having been given your password: it never asks, and never tries sudo on its own (each try is logged).
+        Only for a config backup that holds passwords (nothing else reads the copy), and after a failed try not again for
+        ten minutes."""
+        now = time.monotonic()
+        if not self.state.get("backrest_jobs") or now - getattr(self, "_sudo_given_at", -1e9) > 600 \
+                or now - getattr(self, "_br_secret_copy_failed_at", -1e9) < 600 \
+                or not any("secrets" in (j.get("cats") or []) for j in self.state.get("cfgbak_jobs", [])) \
                 or br_secret_copy_fresh():
             return
         self._br_secret_copy_work()
@@ -143,6 +148,7 @@
         if subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode == 0:
             ok, msg = br_secret_copy_refresh()
             if not ok:
+                self._br_secret_copy_failed_at = time.monotonic()
                 debug_swallowed(f"br_secret_copy_refresh: {msg}")
 
     def refresh_zfs_tables(self) -> None:

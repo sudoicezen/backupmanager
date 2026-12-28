@@ -232,3 +232,49 @@ def test_a_healthy_backups_window_says_nothing_needs_you(tmp_path, monkeypatch, 
             labels = [lbl for lbl, _v in box.items]
             assert not any("Set up" in lbl for lbl in labels) and "Could be safer" not in box.title_text, (labels, box.title_text)
     asyncio.run(run())
+
+
+def test_a_drill_set_up_later_is_never_silenced_by_the_old_choice(tmp_path, ran):
+    """🔕 "no restore drill", then a drill was set up and never passed (failed or not run yet): the old choice no longer
+    hides it, not on 🛟 Am I Protected? nor in the window (whose 🔔 couldn't undo it any more), and the same for a check."""
+    j = _job(tmp_path, quiet=list(BM.QUIET_KINDS), drill={"enabled": True, "schedule": "monthly"},
+             check={"enabled": True, "schedule": "weekly"})
+    st = _state(j)
+    assert BM.quiet_of(j) == {"offsite", "copies", "samedisk"}
+    card = BM.recovery_scorecard(st)[0][0]
+    assert "never proven restorable" in card["problems"] and "never proven restorable" not in card["silenced"], card
+    assert card["grade"] != "✅", card
+    _row, why = _why(st)
+    assert not [x for x in why if x["key"] in ("drill", "check")], why
+    j["drill"]["enabled"] = j["check"]["enabled"] = False       # switched off again: the choice made then counts again
+    assert BM.quiet_of(j) == set(BM.QUIET_KINDS)
+
+
+def test_one_jobs_silence_never_hides_another_jobs_reminder(tmp_path, ran):
+    """Two backups of the same folder (and one of a folder inside it): a tip is silenced only when every one chose so."""
+    a = _job(tmp_path, quiet=["offsite", "drill"])
+    b = {**_job(tmp_path), "name": "photos-b", "repo": str(tmp_path / "repo-b")}
+    st = {**_state(a), "restic_jobs": [a, b]}
+    card = BM.recovery_scorecard(st)[0][0]
+    assert {"no off-site copy", "never proven restorable"} <= set(card["problems"]) and not card["silenced"], card
+    b["quiet"] = ["offsite"]
+    card = BM.recovery_scorecard(st)[0][0]
+    assert card["silenced"] == ["no off-site copy"] and "never proven restorable" in card["problems"], card
+    sub = tmp_path / "photos" / "2026"
+    sub.mkdir()
+    c = {**_job(tmp_path), "name": "photos-2026", "repo": str(tmp_path / "repo-c"), "source": str(sub), "sources": [str(sub)]}
+    st["restic_jobs"].append(c)
+    inner = next(r for r in BM.recovery_scorecard(st)[0] if r["path"].endswith("2026"))
+    assert "no off-site copy" in inner["problems"] and not inner["silenced"], inner
+
+
+def test_a_folder_only_a_sync_covers_is_never_told_to_run_a_drill(tmp_path):
+    """A sync has no restore drill (a user, 2026-12-28: "the doctor suggests a sync needs a restore drill, but I see nowhere
+    to do one"): what's missing is a backup with history, and that's what 🛟 says, not "never proven restorable"."""
+    src = tmp_path / "music"
+    src.mkdir()
+    st = {"restic_jobs": [], "backup_jobs": [], "backrest_jobs": [],
+          "syncs": [{"id": "music", "source": str(src), "dest": "gd:music", "mode": "oneway"}]}
+    card = BM.recovery_scorecard(st)[0][0]
+    assert "only mirrored (no history)" in card["problems"] and card["versioned"] is False, card
+    assert not [p for p in card["problems"] + card["silenced"] if "drill" in p or "restorable" in p], card

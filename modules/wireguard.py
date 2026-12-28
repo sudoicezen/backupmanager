@@ -1264,6 +1264,10 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
              "value": pick, "options": [*choices, ("✏️ Another name (type it below)", "__other")]},
             {"kind": "input", "id": "wan_other", "label": "…its name, only with ✏️ Another name:",
              "value": wan if pick == "__other" else ""},
+            # (with the fields in both forms, new server and ⚙ Settings: turning NAT on later is the same network change)
+            {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
+                                      "devices can reach everything it can. IP forwarding stays on until reboot "
+                                      "after the tunnel stops.[/yellow]"},
         ]
 
     @staticmethod
@@ -1296,9 +1300,6 @@ class _ModuleAppMethods:     # (methods of BackupManagerApp — copied onto it w
                                                          "(used in their configs; forward the UDP port on your router):",
              "value": socket.getfqdn() if "." in socket.getfqdn() else ""},
             *self._wg_wan_fields(False, wan),
-            {"kind": "note", "value": "[yellow]⚠️ NAT / forwarding makes this computer a router for the tunnel: "
-                                      "devices can reach everything it can. IP forwarding stays on until reboot "
-                                      "after the tunnel stops.[/yellow]"},
             *([{"kind": "note", "value": f"[bold yellow]⚠️ Firewall:[/bold yellow] {fw} is running and may block "
                                          "the WireGuard port. It's left alone unless you tick the box; the rule "
                                          "isn't removed when you delete the tunnel."},

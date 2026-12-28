@@ -1157,6 +1157,10 @@ async def test_a_restic_job_keeps_the_name_typed_in_its_form(tmp_path):
     got = []
     app = BM.BackupManagerApp()
     async with app.run_test(size=(140, 60)) as pilot:
+        # (only its own jobs: in a kept home a "docs" job another test saved made the form refuse the name, rightly, 2026-12-27)
+        for k in ("restic_jobs", "backup_jobs", "backrest_jobs", "syncs", "cfgbak_jobs"):
+            app.state[k] = []
+
         async def through(existing, fill=None):
             form = BM.ResticJobModal(existing) if existing else BM.ResticJobModal()
             app.push_screen(form, got.append)
@@ -1167,9 +1171,13 @@ async def test_a_restic_job_keeps_the_name_typed_in_its_form(tmp_path):
                     w.text = v
                 else:
                     w.value = v
+            n = len(got)
             form.query_one("#save", Button).press()
-            await pilot.pause(0.6)
-            assert got and got[-1], "the form didn't save"
+            for _ in range(60):      # (no fixed pause: a busy computer)
+                await pilot.pause(0.1)
+                if len(got) > n:
+                    break
+            assert got and got[-1], ("the form didn't save", [x.message for x in app._notifications])
             return got[-1]
         new = await through(None, {"#r-name": "docs", "#r-src": str(src), "#r-repo": str(tmp_path / "repo")})
         assert new["name"] == "docs" and new["sources"] == [str(src)]

@@ -30,6 +30,7 @@
         except Exception:
             return
         t.clear()
+        self.home_rows = rows      # (a click on one: 🩺 why it has its mark)
         nbad = 0
         nok = 0
         for r in rows:
@@ -43,7 +44,7 @@
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
             t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else
                       fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
-                      r["check"] or "—", size)
+                      home_check_cell(r), size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
         # (one plain story: "all fine" only when nothing is red anywhere — the jobs ran fine is a different thing
@@ -64,6 +65,69 @@
         elif rows and not nbad and nok == len(rows) and rec and any(rec):
             head += "   ·   🛟 protected"
         lbl.update(head)
+
+    def _home_health_why(self, r: dict) -> None:
+        """Why this backup has its mark, in plain words: ❌ fix it, ⚠️ have a look, 💡 could be safer (fine if you chose it: 🔕 don't
+        remind me), ✅ fine. Opened by a click on its row on the home page."""
+        self.set_status(f"🩺 Looking at {r['name']}…")
+
+        def work_() -> None:
+            try:
+                card, _rd = recovery_scorecard(self.state)
+            except Exception as e:  # noqa: BLE001
+                debug_swallowed("home why: scorecard")
+                card = []
+                self.call_from_thread(self.set_status, f"⚠️ The folders' copies couldn't be looked at: {e}")
+            try:
+                late = sync_overdue({**self.state, "syncs": []})
+            except Exception:  # noqa: BLE001
+                debug_swallowed("home why: overdue")
+                late = []
+            self.call_from_thread(self._home_health_why_show, r, health_reasons(r, card, late))
+        self.run_worker(work_, thread=True, group="home-why", exclusive=True)
+
+    def _home_health_why_show(self, r: dict, reasons: list[dict]) -> None:
+        j, kind = r["job"], r["kind_raw"]
+        heads = {"bad": "Fix this:", "look": "Have a look:", "tip": "Could be safer (fine if you chose it):", "info": "", "ok": ""}
+        lines = [f"{health_flag(r)} {r['name']} ({r['kind']})"]
+        for level in ("bad", "look", "info", "ok", "tip"):
+            mine = [x for x in reasons if x["level"] == level and not x["silenced"]]
+            if mine:
+                lines += [""] + ([heads[level]] if heads[level] else []) + [f"  {x['text']}" for x in mine]
+        hushed = [x for x in reasons if x["silenced"]]
+        if hushed:
+            lines += ["", "🔕 Not reminded (you chose that):"] + [f"  {QUIET_KINDS[x['key']]}" for x in hushed]
+        if not any(x["level"] in ("bad", "look", "tip") and not x["silenced"] for x in reasons):
+            lines += ["", "Nothing here needs you."]
+        items = []
+        if any(x["key"] == "drill" and not x["silenced"] for x in reasons):
+            items.append(("🧪 Set up a restore drill…", lambda: self._drill_dialog(kind, j)))
+        if any(x["key"] == "check" and not x["silenced"] for x in reasons):
+            items.append(("🔍 Set up a repository check…", lambda: self._check_dialog(kind, j)))
+
+        def hush(key: str, on: bool) -> None:
+            q = [k for k in j.get("quiet") or [] if k != key] + ([key] if on else [])
+            if q:
+                j["quiet"] = q
+            else:
+                j.pop("quiet", None)
+            save_state(self.state)
+            self.set_status(f"🔕 {r['name']}: no more reminders about {QUIET_KINDS[key]}." if on else
+                            f"🔔 {r['name']}: reminders about {QUIET_KINDS[key]} are back.")
+            self._home_health_refresh()
+            self._home_health_why(r)
+        seen = set()
+        for x in reasons:
+            if x["key"] and x["key"] not in seen:
+                seen.add(x["key"])
+                items.append((f"🔔 Remind me again: {QUIET_KINDS[x['key']]}" if x["silenced"] else
+                              f"🔕 Don't remind me: {QUIET_KINDS[x['key']]}",
+                              lambda k=x["key"], on=not x["silenced"]: hush(k, on)))
+        items.append(("🛟 Am I Protected? (every folder)", lambda: self._switch_to_view("view-recovery")))
+        self.set_status("")
+        import textwrap
+        # (your own names and folders shown as they are: a "[" in one is no markup; long lines wrapped to a readable width)
+        self._menu_fns("\n".join(shown_exactly(w) for ln in lines for w in (textwrap.wrap(ln, 88, subsequent_indent="    ") or [""])), items)
 
     def _home_syncs_render(self, syncs: list) -> None:
         try:

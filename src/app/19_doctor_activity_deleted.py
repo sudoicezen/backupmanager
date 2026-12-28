@@ -851,6 +851,9 @@
                 lines.append("    → run a 🧪 Restore Drill on one of its jobs (and schedule it monthly)")
             if "no off-site copy" in r["problems"]:
                 lines.append("    → add a second destination on a remote (🗂️ Destinations… on the job), or a new job")
+            if r.get("silenced"):     # (a job of it was told not to remind you: 🔕 on the home page's "why")
+                lines += ["", "🔕 Not reminded (you chose that on the home page — click the backup there to change it):"] + \
+                    [f"  – {p}" for p in r["silenced"]]
             self._show_text(f"🛟 {r['path']}", "\n".join(lines))
         return [("🔍 What protects it, and what's missing", details),
                 ("➕ Add another backup of it…", lambda: self._offer_backup_for([r["path"]], os.path.basename(r["path"])))]

@@ -674,6 +674,15 @@ def health_flag(r: dict) -> str:
     return "○" if r["last_time"] is None else "✅"
 
 
+def home_check_cell(r: dict) -> str:
+    """The home page's "Repository check" cell: a job with no check set up says so (🔕 when you chose not to be reminded)."""
+    c = r.get("check") or ""
+    j = r.get("job") or {}
+    if c in ("", "never checked") and not (isinstance(j.get("check"), dict) and j["check"].get("enabled")):
+        return "not set up" + (" 🔕" if "check" in (j.get("quiet") or []) else "")
+    return c
+
+
 def health_cell(r: dict) -> str:
     """Short text for a jobs table: ✅ ok 5h ago / ⚠️ overdue / ❌ last run failed / ○ never run."""
     f = health_flag(r)

@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "2026.12.27.1"  # shown in the title bar and by --version; the release date + that day's count
+APP_VERSION = "2026.12.28.1"  # shown in the title bar and by --version; the release date + that day's count
 CLI_HELP = """backupmanager — command line (the full program: run it without arguments)
 
   backupmanager.py status [--json]     health of everything: monitors, backups, space
@@ -33283,6 +33283,10 @@ work, and tells you when something goes wrong. Everything it makes keeps working
 
 Your backups and syncs are listed under them; something running shows on top.
 
+**Click a backup** (or Enter on it) to see why it has its mark: ❌ fix this, ⚠️ have a look, 💡 could be safer.
+A 💡 is fine if you chose it (no restore drill, no off-site copy…): **🔕 Don't remind me** there, and it stops counting.
+A failed or late backup is always said.
+
 ## Everything else
 - **≡ Menu** (or `m`), by topic: alerts, syncs, snapshots, disks, add-ons… **❓ Help** (`F1`) explains any page.
 - **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.
@@ -37580,6 +37584,16 @@ def _norm(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
 
 
+# What a backup job may be told not to remind you of (🔕, the home page's "why this mark"): things you chose not to set up.
+# A failed run, a late backup or a check that found problems is never among them.
+QUIET_KINDS = {"check": "no regular repository check", "drill": "no restore drill (never proven restorable)",
+               "offsite": "no off-site copy", "copies": "fewer than 3 copies", "samedisk": "every copy on the same disk"}
+
+
+def quiet_of(job: dict) -> set[str]:
+    return {k for k in job.get("quiet") or [] if k in QUIET_KINDS}
+
+
 def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
     """One row per protected folder: every copy of it, how many / where / how fresh / verified.
     Also returns the local folders that hold backups (so they aren't suggested as 'unprotected')."""
@@ -37617,7 +37631,8 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
                     add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind,
                               "name": j.get("plan_id") or j["name"], "dest": r, "place": copy_place(r, src),
                               "versioned": True, "last": h.get("last_success"), "stale": bool(h.get("stale")),
-                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl})
+                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl,
+                              "quiet": quiet_of(j)})
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
@@ -37665,26 +37680,89 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             ("check" if checked and now - checked < 35 * 86400 else "")
         total = 1 + len(cps)
         versioned = any(c["versioned"] for c in cps)
-        problems = []
+        problems, silenced = [], []
+        # (what a backup job of it was told not to remind you of: 🔕 on the home page's "why"; never a failure or a late backup)
+        quiet = set().union(*(c.get("quiet") or set() for c in cps))
+
+        def want(text: str, key: str = "") -> None:
+            (silenced if key and key in quiet else problems).append(text)
         if total < 3:
-            problems.append(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)")
+            want(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)", "copies")
         if media < 2:
-            problems.append("every copy is on the same disk")
+            want("every copy is on the same disk", "samedisk")
         if not offsite:
-            problems.append("no off-site copy")
+            want("no off-site copy", "offsite")
         if not versioned:
-            problems.append("only mirrored (no history)")
+            want("only mirrored (no history)")
         if not fresh:
-            problems.append("no recent successful backup")
+            want("no recent successful backup")
         if not verified and not drilled:
-            problems.append("never proven restorable")
+            want("never proven restorable", "drill")
         if drilled and now - drilled >= 90 * 86400 and verified != "check":
-            problems.append("last restore drill over 90 days ago")
+            want("last restore drill over 90 days ago", "drill")
         grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
         out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
-                    "verified": verified, "problems": problems, "grade": grade, "drilled": drilled,
+                    "verified": verified, "problems": problems, "silenced": silenced, "grade": grade, "drilled": drilled,
                     "checked": checked})
     return out, repo_dirs
+
+
+def health_reasons(row: dict, card: list[dict], late: list[str]) -> list[dict]:
+    """Why a backup job on the home page has its mark, one line each: ❌ fix it, ⚠️ have a look, 💡 could be safer (fine if
+    you chose it, and can be 🔕 silenced), ✅ what's fine. ROW is its backup_health row, CARD recovery_scorecard's rows, LATE
+    sync_overdue's lines."""
+    j, kind, name = row["job"], row["kind_raw"], row["name"]
+    quiet = quiet_of(j)
+    out: list[dict] = []
+
+    def say(level: str, text: str, key: str = "") -> None:
+        out.append({"level": level, "text": text, "key": key, "silenced": bool(key and key in quiet)})
+    when = (lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)))
+    if row.get("off"):
+        say("info", "⏸ Not watched: it's switched off in ✅ What's Checked, or its timer is off. It never shows as late.")
+    if row["last_ok"] is False:
+        say("bad", f"❌ Its last run failed ({when(row['last_time'])}). The reason is in its log: 📜 Logs, or ≡ Actions on its page.")
+    if row.get("needs_repair"):
+        say("bad", "❌ Its repository's index is damaged. Open its page: ≡ Actions → Repair.")
+    if row.get("broken"):
+        say("bad", f"❌ {row['broken']}. 🩺 Setup Doctor writes it again.")
+    for part in (row.get("check") or "").split(" · "):
+        if "❌" in part:
+            say("bad", f"❌ {'The last restore drill' if part.startswith('drill') else 'The last repository check'}: "
+                       f"{part.replace('❌', '').strip()}. Your backup may not come back whole: look at its log.")
+    if row.get("stale"):
+        say("look", "⚠️ No successful backup " + (f"for {fmt_age(row['age'])}" if row.get("age") is not None else "yet") +
+            f", and it should run {row.get('schedule') or 'on its schedule'}. Is the computer off at that time, or a disk away?")
+    if row.get("running"):
+        say("info", f"⏳ It's running now (started {fmt_age((time.time() - row['running']) / 86400)}): a first copy can take long.")
+    if row.get("warned"):
+        say("look", "⚠️ Its last run left some files out (they couldn't be read). The list: 📄 Logs › Skipped files.")
+    for x in late:
+        if x.startswith(f"{name} (its "):
+            say("look", f"⚠️ {x[len(name) + 1:]}: it's set up but hasn't finished in time.")
+    for part in (row.get("check") or "").split(" · "):
+        if "unfinished" in part or "not tested" in part or "in use each time" in part:
+            say("look", f"⚠️ {'Restore drill' if part.startswith('drill') else 'Repository check'}: {part}.")
+    has = {w: isinstance(j.get(w), dict) and bool(j[w].get("enabled")) for w in ("check", "drill")}
+    if kind in ("restic", "borg", "kopia", "tar", "backrest"):
+        if not has["check"]:
+            say("tip", "💡 No regular repository check. A check finds damaged data in the backup before you need it. "
+                       "Fine to skip if you check it another way.", "check")
+        if not has["drill"]:
+            say("tip", "💡 No restore drill. A drill brings a few files back and compares them: the only real proof your "
+                       "backup comes back. Fine to skip if you test restores yourself.", "drill")
+    mine = [r for r in card if any(c["name"] == name and c["kind"] == row["kind"] for c in r["copies"])]
+    for text, key, why in (("no off-site copy", "offsite", "every copy is in this building: a fire, a flood or a theft takes them all"),
+                           ("every copy is on the same disk", "samedisk", "one broken disk takes the files and their backup"),
+                           ("cop", "copies", "3 copies (the files and 2 backups) is the usual advice")):
+        hit = [r["path"] for r in mine if any(text in p and (key != "copies" or p.startswith("only")) for p in r["problems"] + r["silenced"])]
+        if hit:
+            shown = ", ".join(hit[:3]) + (f" and {len(hit) - 3} more" if len(hit) > 3 else "")
+            what = text if key != "copies" else "fewer than 3 copies"
+            say("tip", f"💡 {shown}: {what} ({why}). Fine if you chose it.", key)
+    if not any(x["level"] in ("bad", "look") for x in out) and row["last_ok"] and not row.get("off"):
+        say("ok", f"✅ Its last run worked ({when(row['last_time'])})." + "".join(f" {x}." for x in (row.get("check") or "").split(" · ") if "✅" in x))
+    return out
 
 
 def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> list[dict]:
@@ -38545,6 +38623,15 @@ def health_flag(r: dict) -> str:
     if r.get("running"):   # (past its time, but its script is at work — a first copy that takes days)
         return "⏳"
     return "○" if r["last_time"] is None else "✅"
+
+
+def home_check_cell(r: dict) -> str:
+    """The home page's "Repository check" cell: a job with no check set up says so (🔕 when you chose not to be reminded)."""
+    c = r.get("check") or ""
+    j = r.get("job") or {}
+    if c in ("", "never checked") and not (isinstance(j.get("check"), dict) and j["check"].get("enabled")):
+        return "not set up" + (" 🔕" if "check" in (j.get("quiet") or []) else "")
+    return c
 
 
 def health_cell(r: dict) -> str:
@@ -55319,6 +55406,11 @@ class BackupManagerApp(App):
         ta.scroll_end(animate=False)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "home-health":      # (a backup on the home page: why it has its mark)
+            rows = getattr(self, "home_rows", None) or []
+            if 0 <= event.cursor_row < len(rows):
+                self._home_health_why(rows[event.cursor_row])
+            return
         try:
             row_vals = event.data_table.get_row(event.row_key)
             row_text = " | ".join(str(v) for v in row_vals)
@@ -61586,6 +61678,7 @@ class BackupManagerApp(App):
         except Exception:
             return
         t.clear()
+        self.home_rows = rows      # (a click on one: 🩺 why it has its mark)
         nbad = 0
         nok = 0
         for r in rows:
@@ -61599,7 +61692,7 @@ class BackupManagerApp(App):
             size = (human_size(r["size"]) + (f" ({r['growth']})" if r["growth"] else "")) if r["size"] else "—"
             t.add_row(flag, r["name"], r["kind"], "just created — first run to come" if r.get("new") else
                       fmt_age(r["age"]) + (" — overdue" if r["stale"] else ""), last_run,
-                      r["check"] or "—", size)
+                      home_check_cell(r), size)
         t.display = bool(rows)
         rec = getattr(self, "rec_home", None)
         # (one plain story: "all fine" only when nothing is red anywhere — the jobs ran fine is a different thing
@@ -61620,6 +61713,69 @@ class BackupManagerApp(App):
         elif rows and not nbad and nok == len(rows) and rec and any(rec):
             head += "   ·   🛟 protected"
         lbl.update(head)
+
+    def _home_health_why(self, r: dict) -> None:
+        """Why this backup has its mark, in plain words: ❌ fix it, ⚠️ have a look, 💡 could be safer (fine if you chose it: 🔕 don't
+        remind me), ✅ fine. Opened by a click on its row on the home page."""
+        self.set_status(f"🩺 Looking at {r['name']}…")
+
+        def work_() -> None:
+            try:
+                card, _rd = recovery_scorecard(self.state)
+            except Exception as e:  # noqa: BLE001
+                debug_swallowed("home why: scorecard")
+                card = []
+                self.call_from_thread(self.set_status, f"⚠️ The folders' copies couldn't be looked at: {e}")
+            try:
+                late = sync_overdue({**self.state, "syncs": []})
+            except Exception:  # noqa: BLE001
+                debug_swallowed("home why: overdue")
+                late = []
+            self.call_from_thread(self._home_health_why_show, r, health_reasons(r, card, late))
+        self.run_worker(work_, thread=True, group="home-why", exclusive=True)
+
+    def _home_health_why_show(self, r: dict, reasons: list[dict]) -> None:
+        j, kind = r["job"], r["kind_raw"]
+        heads = {"bad": "Fix this:", "look": "Have a look:", "tip": "Could be safer (fine if you chose it):", "info": "", "ok": ""}
+        lines = [f"{health_flag(r)} {r['name']} ({r['kind']})"]
+        for level in ("bad", "look", "info", "ok", "tip"):
+            mine = [x for x in reasons if x["level"] == level and not x["silenced"]]
+            if mine:
+                lines += [""] + ([heads[level]] if heads[level] else []) + [f"  {x['text']}" for x in mine]
+        hushed = [x for x in reasons if x["silenced"]]
+        if hushed:
+            lines += ["", "🔕 Not reminded (you chose that):"] + [f"  {QUIET_KINDS[x['key']]}" for x in hushed]
+        if not any(x["level"] in ("bad", "look", "tip") and not x["silenced"] for x in reasons):
+            lines += ["", "Nothing here needs you."]
+        items = []
+        if any(x["key"] == "drill" and not x["silenced"] for x in reasons):
+            items.append(("🧪 Set up a restore drill…", lambda: self._drill_dialog(kind, j)))
+        if any(x["key"] == "check" and not x["silenced"] for x in reasons):
+            items.append(("🔍 Set up a repository check…", lambda: self._check_dialog(kind, j)))
+
+        def hush(key: str, on: bool) -> None:
+            q = [k for k in j.get("quiet") or [] if k != key] + ([key] if on else [])
+            if q:
+                j["quiet"] = q
+            else:
+                j.pop("quiet", None)
+            save_state(self.state)
+            self.set_status(f"🔕 {r['name']}: no more reminders about {QUIET_KINDS[key]}." if on else
+                            f"🔔 {r['name']}: reminders about {QUIET_KINDS[key]} are back.")
+            self._home_health_refresh()
+            self._home_health_why(r)
+        seen = set()
+        for x in reasons:
+            if x["key"] and x["key"] not in seen:
+                seen.add(x["key"])
+                items.append((f"🔔 Remind me again: {QUIET_KINDS[x['key']]}" if x["silenced"] else
+                              f"🔕 Don't remind me: {QUIET_KINDS[x['key']]}",
+                              lambda k=x["key"], on=not x["silenced"]: hush(k, on)))
+        items.append(("🛟 Am I Protected? (every folder)", lambda: self._switch_to_view("view-recovery")))
+        self.set_status("")
+        import textwrap
+        # (your own names and folders shown as they are: a "[" in one is no markup; long lines wrapped to a readable width)
+        self._menu_fns("\n".join(shown_exactly(w) for ln in lines for w in (textwrap.wrap(ln, 88, subsequent_indent="    ") or [""])), items)
 
     def _home_syncs_render(self, syncs: list) -> None:
         try:
@@ -68472,6 +68628,9 @@ class BackupManagerApp(App):
                 lines.append("    → run a 🧪 Restore Drill on one of its jobs (and schedule it monthly)")
             if "no off-site copy" in r["problems"]:
                 lines.append("    → add a second destination on a remote (🗂️ Destinations… on the job), or a new job")
+            if r.get("silenced"):     # (a job of it was told not to remind you: 🔕 on the home page's "why")
+                lines += ["", "🔕 Not reminded (you chose that on the home page — click the backup there to change it):"] + \
+                    [f"  – {p}" for p in r["silenced"]]
             self._show_text(f"🛟 {r['path']}", "\n".join(lines))
         return [("🔍 What protects it, and what's missing", details),
                 ("➕ Add another backup of it…", lambda: self._offer_backup_for([r["path"]], os.path.basename(r["path"])))]

@@ -141,6 +141,16 @@ def _norm(p: str) -> str:
     return os.path.realpath(os.path.expanduser(p)).rstrip("/") or "/"
 
 
+# What a backup job may be told not to remind you of (🔕, the home page's "why this mark"): things you chose not to set up.
+# A failed run, a late backup or a check that found problems is never among them.
+QUIET_KINDS = {"check": "no regular repository check", "drill": "no restore drill (never proven restorable)",
+               "offsite": "no off-site copy", "copies": "fewer than 3 copies", "samedisk": "every copy on the same disk"}
+
+
+def quiet_of(job: dict) -> set[str]:
+    return {k for k in job.get("quiet") or [] if k in QUIET_KINDS}
+
+
 def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
     """One row per protected folder: every copy of it, how many / where / how fresh / verified.
     Also returns the local folders that hold backups (so they aren't suggested as 'unprotected')."""
@@ -178,7 +188,8 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
                     add(src, {"kind": "restic (Backrest)" if kind == "backrest" else kind,
                               "name": j.get("plan_id") or j["name"], "dest": r, "place": copy_place(r, src),
                               "versioned": True, "last": h.get("last_success"), "stale": bool(h.get("stale")),
-                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl})
+                              "failed": h.get("last_ok") is False, "drill": drill, "check": check, "excl": excl,
+                              "quiet": quiet_of(j)})
     for j in state.get("syncs", []):
         if j.get("mode") not in ("oneway", "copy"):
             continue
@@ -226,26 +237,89 @@ def recovery_scorecard(state: dict) -> tuple[list[dict], set[str]]:
             ("check" if checked and now - checked < 35 * 86400 else "")
         total = 1 + len(cps)
         versioned = any(c["versioned"] for c in cps)
-        problems = []
+        problems, silenced = [], []
+        # (what a backup job of it was told not to remind you of: 🔕 on the home page's "why"; never a failure or a late backup)
+        quiet = set().union(*(c.get("quiet") or set() for c in cps))
+
+        def want(text: str, key: str = "") -> None:
+            (silenced if key and key in quiet else problems).append(text)
         if total < 3:
-            problems.append(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)")
+            want(f"only {total} cop{'y' if total == 1 else 'ies'} (3 recommended)", "copies")
         if media < 2:
-            problems.append("every copy is on the same disk")
+            want("every copy is on the same disk", "samedisk")
         if not offsite:
-            problems.append("no off-site copy")
+            want("no off-site copy", "offsite")
         if not versioned:
-            problems.append("only mirrored (no history)")
+            want("only mirrored (no history)")
         if not fresh:
-            problems.append("no recent successful backup")
+            want("no recent successful backup")
         if not verified and not drilled:
-            problems.append("never proven restorable")
+            want("never proven restorable", "drill")
         if drilled and now - drilled >= 90 * 86400 and verified != "check":
-            problems.append("last restore drill over 90 days ago")
+            want("last restore drill over 90 days ago", "drill")
         grade = "✅" if not problems else ("🔴" if (not fresh or total < 2) else "🟡")
         out.append({**r, "total": total, "media": media, "offsite": offsite, "newest": newest, "fresh": fresh,
-                    "verified": verified, "problems": problems, "grade": grade, "drilled": drilled,
+                    "verified": verified, "problems": problems, "silenced": silenced, "grade": grade, "drilled": drilled,
                     "checked": checked})
     return out, repo_dirs
+
+
+def health_reasons(row: dict, card: list[dict], late: list[str]) -> list[dict]:
+    """Why a backup job on the home page has its mark, one line each: ❌ fix it, ⚠️ have a look, 💡 could be safer (fine if
+    you chose it, and can be 🔕 silenced), ✅ what's fine. ROW is its backup_health row, CARD recovery_scorecard's rows, LATE
+    sync_overdue's lines."""
+    j, kind, name = row["job"], row["kind_raw"], row["name"]
+    quiet = quiet_of(j)
+    out: list[dict] = []
+
+    def say(level: str, text: str, key: str = "") -> None:
+        out.append({"level": level, "text": text, "key": key, "silenced": bool(key and key in quiet)})
+    when = (lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)))
+    if row.get("off"):
+        say("info", "⏸ Not watched: it's switched off in ✅ What's Checked, or its timer is off. It never shows as late.")
+    if row["last_ok"] is False:
+        say("bad", f"❌ Its last run failed ({when(row['last_time'])}). The reason is in its log: 📜 Logs, or ≡ Actions on its page.")
+    if row.get("needs_repair"):
+        say("bad", "❌ Its repository's index is damaged. Open its page: ≡ Actions → Repair.")
+    if row.get("broken"):
+        say("bad", f"❌ {row['broken']}. 🩺 Setup Doctor writes it again.")
+    for part in (row.get("check") or "").split(" · "):
+        if "❌" in part:
+            say("bad", f"❌ {'The last restore drill' if part.startswith('drill') else 'The last repository check'}: "
+                       f"{part.replace('❌', '').strip()}. Your backup may not come back whole: look at its log.")
+    if row.get("stale"):
+        say("look", "⚠️ No successful backup " + (f"for {fmt_age(row['age'])}" if row.get("age") is not None else "yet") +
+            f", and it should run {row.get('schedule') or 'on its schedule'}. Is the computer off at that time, or a disk away?")
+    if row.get("running"):
+        say("info", f"⏳ It's running now (started {fmt_age((time.time() - row['running']) / 86400)}): a first copy can take long.")
+    if row.get("warned"):
+        say("look", "⚠️ Its last run left some files out (they couldn't be read). The list: 📄 Logs › Skipped files.")
+    for x in late:
+        if x.startswith(f"{name} (its "):
+            say("look", f"⚠️ {x[len(name) + 1:]}: it's set up but hasn't finished in time.")
+    for part in (row.get("check") or "").split(" · "):
+        if "unfinished" in part or "not tested" in part or "in use each time" in part:
+            say("look", f"⚠️ {'Restore drill' if part.startswith('drill') else 'Repository check'}: {part}.")
+    has = {w: isinstance(j.get(w), dict) and bool(j[w].get("enabled")) for w in ("check", "drill")}
+    if kind in ("restic", "borg", "kopia", "tar", "backrest"):
+        if not has["check"]:
+            say("tip", "💡 No regular repository check. A check finds damaged data in the backup before you need it. "
+                       "Fine to skip if you check it another way.", "check")
+        if not has["drill"]:
+            say("tip", "💡 No restore drill. A drill brings a few files back and compares them: the only real proof your "
+                       "backup comes back. Fine to skip if you test restores yourself.", "drill")
+    mine = [r for r in card if any(c["name"] == name and c["kind"] == row["kind"] for c in r["copies"])]
+    for text, key, why in (("no off-site copy", "offsite", "every copy is in this building: a fire, a flood or a theft takes them all"),
+                           ("every copy is on the same disk", "samedisk", "one broken disk takes the files and their backup"),
+                           ("cop", "copies", "3 copies (the files and 2 backups) is the usual advice")):
+        hit = [r["path"] for r in mine if any(text in p and (key != "copies" or p.startswith("only")) for p in r["problems"] + r["silenced"])]
+        if hit:
+            shown = ", ".join(hit[:3]) + (f" and {len(hit) - 3} more" if len(hit) > 3 else "")
+            what = text if key != "copies" else "fewer than 3 copies"
+            say("tip", f"💡 {shown}: {what} ({why}). Fine if you chose it.", key)
+    if not any(x["level"] in ("bad", "look") for x in out) and row["last_ok"] and not row.get("off"):
+        say("ok", f"✅ Its last run worked ({when(row['last_time'])})." + "".join(f" {x}." for x in (row.get("check") or "").split(" · ") if "✅" in x))
+    return out
 
 
 def find_unprotected(state: dict, protected: list[str], repo_dirs: set[str]) -> list[dict]:

@@ -1964,6 +1964,11 @@ class BackupManagerApp(App):
         ta.scroll_end(animate=False)
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
+        if event.data_table.id == "home-health":      # (a backup on the home page: why it has its mark)
+            rows = getattr(self, "home_rows", None) or []
+            if 0 <= event.cursor_row < len(rows):
+                self._home_health_why(rows[event.cursor_row])
+            return
         try:
             row_vals = event.data_table.get_row(event.row_key)
             row_text = " | ".join(str(v) for v in row_vals)

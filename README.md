@@ -358,7 +358,14 @@ Which ideas were mine, which were Claude's, what Claude got wrong, and how that 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
-### 2026.12.27.1
+### 2026.12.28.1
+
+**Click a backup on the home page to see why it has its mark.** It says, in plain words, what's wrong and how much it
+matters: ❌ fix this (a failed run, a damaged index, a check or restore drill that found problems), ⚠️ have a look (late,
+files left out), 💡 could be safer (no repository check, no restore drill, no off-site copy, fewer than 3 copies), and ✅
+what's fine. A 💡 is fine if you chose it: **🔕 Don't remind me** stops it counting for that job, and it's still listed
+as 🔕 with a way back. A failed or late backup can never be silenced. The check column now says "not set up" instead
+of "never checked" when a job has no check.
 
 **Stop works on the sync you pick, also just after another one ended.** When the sync you had chosen on the Syncs page
 ended by itself, "Safely Stop" refused for 15 seconds, so it wouldn't stop the one that moved into its row. It also

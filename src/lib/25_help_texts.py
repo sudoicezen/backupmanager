@@ -573,6 +573,10 @@ work, and tells you when something goes wrong. Everything it makes keeps working
 
 Your backups and syncs are listed under them; something running shows on top.
 
+**Click a backup** (or Enter on it) to see why it has its mark: ❌ fix this, ⚠️ have a look, 💡 could be safer.
+A 💡 is fine if you chose it (no restore drill, no off-site copy…): **🔕 Don't remind me** there, and it stops counting.
+A failed or late backup is always said.
+
 ## Everything else
 - **≡ Menu** (or `m`), by topic: alerts, syncs, snapshots, disks, add-ons… **❓ Help** (`F1`) explains any page.
 - **Ctrl+P**: type a few letters of anything (a page, a button, a job) and go straight there.

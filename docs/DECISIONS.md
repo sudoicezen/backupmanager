@@ -8,6 +8,7 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ## Contents
 
+- [A backup's mark explains itself, and what you chose not to set up can be silenced (a user, via the owner, 2026-12-27)](#a-backups-mark-explains-itself-and-what-you-chose-not-to-set-up-can-be-silenced-a-user-via-the-owner-2026-12-27)
 - [Stop refuses only while the cursor stays where the app put it (decided 2026-12-25)](#stop-refuses-only-while-the-cursor-stays-where-the-app-put-it-decided-2026-12-25)
 - [The nightly config backup holds the imported plans' passwords from a copy of your own (owner, 2026-12-23)](#the-nightly-config-backup-holds-the-imported-plans-passwords-from-a-copy-of-your-own-owner-2026-12-23)
 - [A stack's other settings files are edited in the Docker add-on (owner, 2026-12-22)](#a-stacks-other-settings-files-are-edited-in-the-docker-add-on-owner-2026-12-22)
@@ -140,6 +141,21 @@ date part stayed `2026.12.10` while the last number kept counting (to .254); fro
 
 ---
 
+## A backup's mark explains itself, and what you chose not to set up can be silenced (a user, via the owner, 2026-12-27)
+
+**What:** a click on a backup on the home page opens "why this mark": ❌ fix this (a failed run, a damaged index, a check or
+drill that found problems), ⚠️ have a look (late, files left out, a check or drill set up but not finished), 💡 could be safer
+(no repository check, no restore drill, no off-site copy, fewer than 3 copies, every copy on one disk), ✅ what's fine.
+Each 💡 has "🔕 Don't remind me" for that job: it's kept in the job (`quiet`), stops counting on the home page and in 🛟 Am
+I Protected?, and is still listed there as 🔕 with a way back ("🔔 Remind me again"). The home page's check column says
+"not set up" instead of "never checked" when there is no check.
+
+**Why:** a user found the marks unclear: they couldn't tell a real problem from advice. Some people choose not to run drills
+or keep an off-site copy, and a reminder they can't answer teaches them to ignore every mark.
+
+**Given up / limits:** a failure or a late backup can never be silenced (safety first; the owner agreed, 2026-12-27): only
+things you chose not to set up. A folder's 💡 is silenced when any backup job of it was told so. Turning off "late" alerts stays in ✅ What's Checked.
+Existing users: nothing changes until they choose 🔕; no job file is written again.
 
 ## Stop refuses only while the cursor stays where the app put it (decided 2026-12-25)
 

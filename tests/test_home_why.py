@@ -118,15 +118,117 @@ def test_click_a_backup_on_home_then_dont_remind_me_and_back(tmp_path, monkeypat
             assert "photos [b]" in str(box.query_one(".act-heading", BM.Label).render())
             labels = [lbl for lbl, _v in box.items]
             want = "🔕 Don't remind me: " + BM.QUIET_KINDS["drill"]
-            assert want in labels and "🧪 Set up a restore drill…" in labels, labels
+            assert want in labels and "🧪 Set up a restore drill…" in labels and "🔍 Set up a repository check…" in labels, labels
+            assert "💡 No restore drill" in box.title_text and "Nothing here needs you." not in box.title_text
             assert not any("🔕" in lbl and "fail" in lbl for lbl in labels)
             box.dismiss(dict(box.items)[want])
             box = await _menu(app, pilot, "🔕 Not reminded", box)
             assert j["quiet"] == ["drill"]
             labels = [lbl for lbl, _v in box.items]
-            assert "🧪 Set up a restore drill…" not in labels
+            assert "🧪 Set up a restore drill…" not in labels and "🔍 Set up a repository check…" in labels, labels
+            assert "💡 No restore drill" not in box.title_text and "💡 No regular repository check" in box.title_text
+            box.dismiss(dict(box.items)["🔕 Don't remind me: " + BM.QUIET_KINDS["check"]])     # (and the check: its entry goes too)
+            box = await _menu(app, pilot, "no regular repository check", box)
+            labels = [lbl for lbl, _v in box.items]
+            assert "🔍 Set up a repository check…" not in labels and j["quiet"] == ["drill", "check"], labels
+            box.dismiss(dict(box.items)["🔔 Remind me again: " + BM.QUIET_KINDS["check"]])
+            box = await _menu(app, pilot, "🔕 Not reminded", box)
+            labels = [lbl for lbl, _v in box.items]
             back = "🔔 Remind me again: " + BM.QUIET_KINDS["drill"]
             box.dismiss(dict(box.items)[back])
             box = await _menu(app, pilot, "Could be safer", box)
             assert "quiet" not in j and "🔕 Not reminded" not in box.title_text
+    asyncio.run(run())
+
+
+def _text(why, level=None, key=None):
+    return " | ".join(x["text"] for x in why if (level is None or x["level"] == level) and (key is None or x["key"] == key))
+
+
+def test_late_unfinished_and_failed_are_said_rightly(tmp_path, monkeypatch, ran):
+    j = _job(tmp_path)
+    st = _state(j)
+    ran.update(last_ok=None, last_time=None, last_success=None)
+    _row, why = _why(st)
+    assert "No successful backup yet" in _text(why, "look"), why
+    ran.update(last_ok=True, last_time=time.time() - 9 * 86400, last_success=time.time() - 9 * 86400)
+    _row, why = _why(st)
+    look = _text(why, "look")
+    assert "No successful backup for " in look and "yet" not in look and "daily" in look, look
+    monkeypatch.setattr(BM, "last_check_result", lambda kind, job: "⏳ unfinished check from 2026-12-20 03:00")
+    monkeypatch.setattr(BM, "last_drill_result", lambda kind, job: "drill 12-20: unfinished")
+    ran.update(last_time=time.time() - 3600, last_success=time.time() - 3600)
+    _row, why = _why(st)
+    look = _text(why, "look")
+    assert "Repository check: ⏳ unfinished" in look and "Restore drill: drill 12-20: unfinished" in look, look
+    assert not [x for x in why if x["level"] == "ok"], "a check that didn't finish isn't all fine"
+    ran.update(last_ok=False)
+    monkeypatch.setattr(BM, "last_check_result", lambda kind, job: "✅ OK on 2026-12-26 03:00")
+    monkeypatch.setattr(BM, "last_drill_result", lambda kind, job: "")
+    _row, why = _why(st)
+    assert "last run failed" in _text(why, "bad") and not [x for x in why if x["level"] == "ok"], why
+
+
+def test_a_jobs_tips_name_its_own_folders_and_count_the_rest(tmp_path, ran):
+    """Another job's folders aren't this job's business; more than three are counted, not listed."""
+    mine = [tmp_path / f"a{i}" for i in range(4)]
+    for d in [*mine, tmp_path / "other"]:
+        d.mkdir()
+    a = _job(tmp_path, sources=[str(d) for d in mine], source=str(mine[0]))
+    b = _job(tmp_path, name="other", sources=[str(tmp_path / "other")], source=str(tmp_path / "other"), repo=str(tmp_path / "r2"))
+    st = {**_state(a), "restic_jobs": [a, b]}
+    row = BM.backup_health(st)[0]
+    tip = _text(BM.health_reasons(row, BM.recovery_scorecard(st)[0], []), "tip", "offsite")
+    assert "a0" in tip and "and 1 more" in tip and "other" not in tip, tip
+    assert "fewer than 3 copies" in _text(BM.health_reasons(row, BM.recovery_scorecard(st)[0], []), "tip", "copies")
+
+
+def test_every_copy_on_one_disk_is_not_too_few_copies(tmp_path, monkeypatch, ran):
+    monkeypatch.setattr(BM, "copy_place", lambda dest, src: "same-disk")
+    a = _job(tmp_path)
+    b = _job(tmp_path, name="second", repo=str(tmp_path / "r2"))
+    st = {**_state(a), "restic_jobs": [a, b]}
+    card = BM.recovery_scorecard(st)[0][0]
+    assert card["total"] == 3 and "every copy is on the same disk" in card["problems"], card
+    _row, why = _why(st)
+    assert _text(why, "tip", "samedisk") and not _text(why, "tip", "copies"), why
+
+
+def test_an_old_drill_is_said_as_old_not_as_never(tmp_path, monkeypatch, ran):
+    when = {"drill": time.time() - 100 * 86400, "check": None}
+    monkeypatch.setattr(BM, "_log_time", lambda kind, job, what: when[what])
+    j = _job(tmp_path)
+    card = BM.recovery_scorecard(_state(j))[0][0]
+    assert "last restore drill over 90 days ago" in card["problems"] and "never proven restorable" not in card["problems"], card
+    assert "only 2 copies (3 recommended)" in card["problems"], card
+    j["quiet"] = ["drill"]
+    card = BM.recovery_scorecard(_state(j))[0][0]
+    assert "last restore drill over 90 days ago" in card["silenced"], card
+    when["check"] = time.time() - 86400          # (a recent check proves it can be read: an old drill is no problem then)
+    j.pop("quiet")
+    card = BM.recovery_scorecard(_state(j))[0][0]
+    assert not any("drill" in p or "proven" in p for p in card["problems"]), card
+
+
+def test_the_cell_of_a_check_set_up_but_never_run(tmp_path, ran):
+    j = _job(tmp_path, check={"enabled": True, "schedule": "weekly"})
+    assert BM.home_check_cell(BM.backup_health(_state(j))[0]) == "never checked"
+
+
+def test_a_healthy_backups_window_says_nothing_needs_you(tmp_path, monkeypatch, ran):
+    monkeypatch.setattr(BM, "last_check_result", lambda kind, job: "✅ OK on 2026-12-26 03:00")
+    monkeypatch.setattr(BM, "last_drill_result", lambda kind, job: "drill 12-20: ✅ 20 restored")
+    j = _job(tmp_path, check={"enabled": True, "schedule": "weekly"}, drill={"enabled": True, "schedule": "monthly"},
+             quiet=["offsite", "copies", "samedisk"])
+    monkeypatch.setattr(BM, "sync_overdue", lambda st: [])      # (its check and drill ran in time: no logs in a test)
+
+    async def run():
+        app = BM.BackupManagerApp()
+        async with app.run_test(size=(150, 50)) as pilot:
+            await close_popups(app, pilot)
+            app.state.update(_state(j))
+            app._home_health_why(BM.backup_health(app.state)[0])
+            box = await _menu(app, pilot, "Nothing here needs you.")
+            labels = [lbl for lbl, _v in box.items]
+            assert not any("Set up" in lbl for lbl in labels) and "Could be safer" not in box.title_text, (labels, box.title_text)
     asyncio.run(run())

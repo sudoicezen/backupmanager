@@ -37726,13 +37726,13 @@ def health_reasons(row: dict, card: list[dict], late: list[str]) -> list[dict]:
         say("bad", "❌ Its repository's index is damaged. Open its page: ≡ Actions → Repair.")
     if row.get("broken"):
         say("bad", f"❌ {row['broken']}. 🩺 Setup Doctor writes it again.")
-    for part in (row.get("check") or "").split(" · "):
+    for part in row["check"].split(" · "):
         if "❌" in part:
             say("bad", f"❌ {'The last restore drill' if part.startswith('drill') else 'The last repository check'}: "
                        f"{part.replace('❌', '').strip()}. Your backup may not come back whole: look at its log.")
     if row.get("stale"):
         say("look", "⚠️ No successful backup " + (f"for {fmt_age(row['age'])}" if row.get("age") is not None else "yet") +
-            f", and it should run {row.get('schedule') or 'on its schedule'}. Is the computer off at that time, or a disk away?")
+            f", and it should run {row['schedule']}. Is the computer off at that time, or a disk away?")
     if row.get("running"):
         say("info", f"⏳ It's running now (started {fmt_age((time.time() - row['running']) / 86400)}): a first copy can take long.")
     if row.get("warned"):
@@ -37740,7 +37740,7 @@ def health_reasons(row: dict, card: list[dict], late: list[str]) -> list[dict]:
     for x in late:
         if x.startswith(f"{name} (its "):
             say("look", f"⚠️ {x[len(name) + 1:]}: it's set up but hasn't finished in time.")
-    for part in (row.get("check") or "").split(" · "):
+    for part in row["check"].split(" · "):
         if "unfinished" in part or "not tested" in part or "in use each time" in part:
             say("look", f"⚠️ {'Restore drill' if part.startswith('drill') else 'Repository check'}: {part}.")
     has = {w: isinstance(j.get(w), dict) and bool(j[w].get("enabled")) for w in ("check", "drill")}
@@ -37761,7 +37761,7 @@ def health_reasons(row: dict, card: list[dict], late: list[str]) -> list[dict]:
             what = text if key != "copies" else "fewer than 3 copies"
             say("tip", f"💡 {shown}: {what} ({why}). Fine if you chose it.", key)
     if not any(x["level"] in ("bad", "look") for x in out) and row["last_ok"] and not row.get("off"):
-        say("ok", f"✅ Its last run worked ({when(row['last_time'])})." + "".join(f" {x}." for x in (row.get("check") or "").split(" · ") if "✅" in x))
+        say("ok", f"✅ Its last run worked ({when(row['last_time'])})." + "".join(f" {x}." for x in row["check"].split(" · ") if "✅" in x))
     return out
 
 
@@ -38627,8 +38627,7 @@ def health_flag(r: dict) -> str:
 
 def home_check_cell(r: dict) -> str:
     """The home page's "Repository check" cell: a job with no check set up says so (🔕 when you chose not to be reminded)."""
-    c = r.get("check") or ""
-    j = r.get("job") or {}
+    c, j = r["check"], r["job"]
     if c in ("", "never checked") and not (isinstance(j.get("check"), dict) and j["check"].get("enabled")):
         return "not set up" + (" 🔕" if "check" in (j.get("quiet") or []) else "")
     return c

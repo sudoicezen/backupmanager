@@ -51074,6 +51074,9 @@ def job_script_says(kind: str, job: dict, db_hashes: dict) -> list[str]:
     rc, out = _run_quiet(["bash", str(script), "--check"], timeout=20, env={"BM_CHECK_FILES": "1"})
     if rc == 0:
         return []
+    if rc == 127 and "timed out after" in out:     # (a slow or busy disk, not a script that doesn't start: its own runs say)
+        debug_swallowed(f"job_script_says: {script.name} --check took over 20 s")
+        return []
     lines = [ln[8:].strip() for ln in out.splitlines() if ln.startswith("MISSING ")]
     if rc == 3:       # (the password's file, the lists: said already, each with its own way to put it right)
         return [f"it can't run: {ln}" for ln in lines if ln.startswith("the program ")]

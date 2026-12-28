@@ -123,6 +123,11 @@ def test_the_doctor_asks_the_script(world, monkeypatch, e):      # noqa: F811
     monkeypatch.setattr(BM, "_hand_edited", lambda *_a: False)
     said = [p for p in red() if "its script doesn't start" in p]
     assert said and "it said nothing" not in said[0], said      # (bash's own words about the broken line are shown)
+    # a check that only ran out of time (a slow or busy disk) is no ❌ (review, 2026-12-28)
+    monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (127, f"Command {cmd!r} timed out after 20 seconds")
+                        if cmd[0] == "bash" else quiet(cmd, **k))
+    assert not [p for p in red() if "its script doesn't start" in p]
+    monkeypatch.setattr(BM, "_run_quiet", quiet)
     # one that doesn't have it, or was edited by hand, is never run
     asked.clear()
     script.write_text(text.replace(BM.CHECK_MODE_MARK, "if false; then"))

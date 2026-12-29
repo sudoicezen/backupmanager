@@ -127,6 +127,11 @@ def test_the_doctor_asks_the_script(world, monkeypatch, e):      # noqa: F811
     monkeypatch.setattr(BM, "_run_quiet", lambda cmd, **k: (127, f"Command {cmd!r} timed out after 20 seconds")
                         if cmd[0] == "bash" else quiet(cmd, **k))
     assert not [p for p in red() if "its script doesn't start" in p]
+    # …but only that: a 127 of its own (a program not found) or a script that prints those words and fails still says so
+    for rc, says in ((127, "line 9: restic: command not found"), (1, "the copy timed out after 20 seconds")):
+        monkeypatch.setattr(BM, "_run_quiet", lambda cmd, rc=rc, says=says, **k: (rc, says)
+                            if cmd[0] == "bash" else quiet(cmd, **k))
+        assert [p for p in red() if "its script doesn't start" in p and says in p], (rc, says)
     monkeypatch.setattr(BM, "_run_quiet", quiet)
     # one that doesn't have it, or was edited by hand, is never run
     asked.clear()

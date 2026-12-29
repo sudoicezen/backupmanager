@@ -358,6 +358,29 @@ Which ideas were mine, which were Claude's, what Claude got wrong, and how that 
 The newest releases are below; the full history is in [CHANGELOG.md](CHANGELOG.md).
 
 <!-- recent-changes:start -->
+### 2026.12.29.1
+
+**A restore drill that failed can't hide behind an old 🔕 any more.** If you had chosen "don't remind me" for a missing
+restore drill or repository check, and later set one up, that choice now ends: a drill that fails, or never passed,
+shows again. And one backup's 🔕 no longer silences the same reminder for another backup of the same folder.
+
+**A folder that only a sync covers is no longer told to run a restore drill.** A sync keeps no history, so there's
+nothing to drill. 🛟 Am I Protected? now says so, and suggests adding a backup that keeps history (restic, Borg or
+Kopia). Thanks to the user who reported it.
+
+**Backrest plans keep their run notes in their own folder.** A plan that stops containers before it runs left small
+notes beside its passwords. That made the nightly config backup think its copy of those passwords was out of date, so
+it left them out (it said so, it never showed a false ✅). The notes now live in a separate root-only folder, and old
+ones are moved there on the plan's next run. **After updating, the app asks once to write your job files again**;
+root jobs need your sudo password for that.
+
+- **The Doctor** no longer shows ❌ "doesn't start" when a backup script's own check only ran out of time on a slow or
+  busy disk.
+- **Imported plans' passwords** are copied for the config backup only when that backup keeps passwords, and after a
+  failed try it waits ten minutes. A copy that hangs on sudo no longer crashes.
+- **WireGuard add-on 16:** turning NAT on in ⚙ Settings now shows the same warning as the new-server form: this computer
+  becomes a router for the tunnel, and devices can reach everything it can.
+
 ### 2026.12.28.1
 
 **Click a backup on the home page to see why it has its mark.** It says, in plain words, what's wrong and how much it
@@ -459,14 +482,6 @@ Your job files are written again once, after you say yes (settings format 46); u
 Behind the scenes: every Monday GitHub now runs all the tests again and looks for new versions of rclone, restic, Borg, Kopia and
 Textual, and tells the maintainer when something needs a look. `docs/AI-TRANSPARENCY.md` says how this app is made with an AI, and
 what each side brought.
-
-### 2026.12.20.4
-
-**You can choose the folder for your config backup again.** When you pressed "📂 Browse for the folder…" in 💾 Back Up Config Now…, the whole
-app closed. Nothing was saved, and nothing was lost.
-
-**The Setup Doctor no longer calls healthy syncs broken.** Since 2026.12.20.1 it showed red rows for a sync that has nothing to skip: a file was
-"empty" and the sync "doesn't run". It did run. You don't have to do anything: the rows go away with this update. Your jobs stay as they are.
 <!-- recent-changes:end -->
 
 ## License

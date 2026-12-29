@@ -5,6 +5,29 @@ Every release of backupmanager, newest first. Versions are `YYYY.MM.DD.N`: the r
 
 Versions are dated (`YYYY.MM.DD.N`); check yours with `./backupmanager.py --version`.
 
+### 2026.12.29.1
+
+**A restore drill that failed can't hide behind an old 🔕 any more.** If you had chosen "don't remind me" for a missing
+restore drill or repository check, and later set one up, that choice now ends: a drill that fails, or never passed,
+shows again. And one backup's 🔕 no longer silences the same reminder for another backup of the same folder.
+
+**A folder that only a sync covers is no longer told to run a restore drill.** A sync keeps no history, so there's
+nothing to drill. 🛟 Am I Protected? now says so, and suggests adding a backup that keeps history (restic, Borg or
+Kopia). Thanks to the user who reported it.
+
+**Backrest plans keep their run notes in their own folder.** A plan that stops containers before it runs left small
+notes beside its passwords. That made the nightly config backup think its copy of those passwords was out of date, so
+it left them out (it said so, it never showed a false ✅). The notes now live in a separate root-only folder, and old
+ones are moved there on the plan's next run. **After updating, the app asks once to write your job files again**;
+root jobs need your sudo password for that.
+
+- **The Doctor** no longer shows ❌ "doesn't start" when a backup script's own check only ran out of time on a slow or
+  busy disk.
+- **Imported plans' passwords** are copied for the config backup only when that backup keeps passwords, and after a
+  failed try it waits ten minutes. A copy that hangs on sudo no longer crashes.
+- **WireGuard add-on 16:** turning NAT on in ⚙ Settings now shows the same warning as the new-server form: this computer
+  becomes a router for the tunnel, and devices can reach everything it can.
+
 ### 2026.12.28.1
 
 **Click a backup on the home page to see why it has its mark.** It says, in plain words, what's wrong and how much it

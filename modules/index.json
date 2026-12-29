@@ -1,6 +1,6 @@
 {
  "format": 1,
- "core": "2026.12.28.1",
+ "core": "2026.12.29.1",
  "modules": {
   "backrestimport.py": {
    "id": "backrestimport",
@@ -76,7 +76,7 @@
    "id": "wireguard",
    "version": 16,
    "sha256": "7e50fd127b04fe7d5c98756757111ba9ec18f8967b5deef1d28201900d109d0a",
-   "core_min": "2026.12.23.1",
+   "core_min": "2026.12.29.1",
    "notes": "Turning NAT on later in ⚙ Settings shows the same warning as for a new server: this computer becomes a router for the tunnel"
   }
  }

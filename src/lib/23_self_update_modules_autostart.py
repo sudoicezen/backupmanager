@@ -57,7 +57,7 @@ MODULE_INDEX: dict[str, dict] = {
               "about": "The disaster-recovery rehearsal: your setup rebuilt from your backups in a throw-away virtual "
                        "machine, to prove they really restore."},
     "wireguard": {"title": "WireGuard VPN", "file": "wireguard.py",
-                  "sha256": "7dc82922b91a1143532c5ef4e0a001af10d20a63a6524f1e38746a13e17c3a21", "requires": [],
+                  "sha256": "7e50fd127b04fe7d5c98756757111ba9ec18f8967b5deef1d28201900d109d0a", "requires": [],
                   "view": "", "kind": "namespace", "plugins": ["wireguard"],
                   "about": "Run a WireGuard server or connect to one, add devices (with QR codes), deploy configs to "
                            "your SSH hosts and choose which traffic uses the tunnel. Tunnels you've already set up "
@@ -103,7 +103,7 @@ NS_LOADED: set[str] = set()      # namespace modules that are loaded (their func
 # the script itself, used offline and on first install); tools/build.py refreshes them only when APP_VERSION changes.
 # A newer add-on is accepted when it's listed in a checkout's own modules/index.json next to the script, or when you
 # took it from ⬆ Check for Updates (its fingerprint then recorded in your settings: ADDON_ACCEPTED).
-MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 15, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 15, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
+MODULE_BASE_VERSIONS: dict[str, int] = {"container_common": 15, "docker": 1, "podman": 1, "vmlab": 9, "wireguard": 16, "firewall": 5, "sharing": 8, "backrestimport": 15, "disktools": 7, "remotehealth": 3, "uptime": 6}
 ADDON_ACCEPTED: dict[str, dict] = {}     # id → {"version", "sha256"}: add-on updates you took (from the settings)
 ADDON_INDEX_NAME = "modules/index.json"
 
